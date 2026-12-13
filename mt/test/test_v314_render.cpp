@@ -19,6 +19,58 @@
 #include <vector>
 #include <windows.h>
 
+namespace mts::v314 {
+void s6_resolve_smooth_config(int32_t* out_budget_ms, int32_t* out_hold_ms) noexcept;
+
+bool s6_eval_smooth_cam_trigger(
+    int64_t      now_qpc,
+    int64_t      sample_period_qpc,
+    int32_t      viewed_system_id,
+    const float* cam_vp,
+    const float* cam_pos,
+    bool         focused_or_inside,
+    bool         cam_locked,
+    bool         cam_input_active,
+    bool*        io_initialized,
+    int32_t*     io_last_viewed_sys,
+    float*       io_last_vp,
+    float*       io_last_pos,
+    int64_t*     io_last_sample_qpc,
+    bool*        out_is_sys_switch,
+    bool*        out_perceptible_cam_moved,
+    bool*        out_lock_suppressed) noexcept;
+
+bool s6_smooth_budget_should_defer(
+    int64_t   now_qpc,
+    int64_t   smooth_until_qpc,
+    int64_t   frame_period_qpc,
+    int64_t   sim_budget_qpc,
+    bool      is_single_player,
+    bool      window_active,
+    uint8_t   game_paused,
+    int32_t   game_speed,
+    uint8_t   in_midtick,
+    bool      upcoming_is_day_tick,
+    bool*     io_window_active,
+    int64_t*  io_window_start_qpc,
+    int64_t*  io_sim_used_qpc,
+    uint32_t* io_ticks_in_window,
+    uint32_t  rendered_since_tick,
+    int64_t   est_subtick_qpc,
+    int64_t   last_day_tick_qpc) noexcept;
+
+void s6_smooth_budget_record_tick(
+    int64_t   tick_start_qpc,
+    int64_t   tick_dur_qpc,
+    bool      was_day_tick,
+    bool*     io_window_active,
+    int64_t*  io_window_start_qpc,
+    int64_t*  io_sim_used_qpc,
+    uint32_t* io_ticks_in_window,
+    int64_t*  io_est_subtick_qpc,
+    int64_t*  io_last_day_tick_qpc) noexcept;
+} // namespace mts::v314
+
 namespace {
 
 int g_checks = 0;
@@ -320,6 +372,22 @@ void test_pe_static_verification() {
     CHECK(gal_v60 == pe.image_base + mts::v314::render_rva::kMapIconShouldCull,
           "CGalacticObjectMapIcon::vt[+0x60] == kMapIconShouldCull (0x%08x)",
           mts::v314::render_rva::kMapIconShouldCull);
+
+    // Verify S6R7 v3.14 AdvanceTick subtick counter [gs+8] and CCamera lock-on offsets (+0x288/+0x28c -> idler +0x470/+0x474)
+    {
+        uint8_t adv_inc[3] = {};
+        CHECK(pe.read_rva(0x00165ed0u, adv_inc, 3) &&
+                  adv_inc[0] == 0xffu && adv_inc[1] == 0x47u && adv_inc[2] == 0x08u,
+              "v3.14 AdvanceTick @ 0x00165ed0 executes 'inc dword ptr [rdi + 0x08]'");
+
+        uint8_t cam_lock_bytes[32] = {};
+        CHECK(pe.read_rva(0x00c286d2u, cam_lock_bytes, sizeof(cam_lock_bytes)) &&
+                  cam_lock_bytes[0] == 0x8bu && cam_lock_bytes[1] == 0x89u &&
+                  cam_lock_bytes[2] == 0x88u && cam_lock_bytes[3] == 0x02u &&
+                  cam_lock_bytes[18] == 0x8bu && cam_lock_bytes[19] == 0x93u &&
+                  cam_lock_bytes[20] == 0x8cu && cam_lock_bytes[21] == 0x02u,
+              "v3.14 CCamera lock-on @ 0x00c286d2 reads +0x288 / +0x28c (idler +0x470 / +0x474)");
+    }
 }
 
 // ============================================================================
@@ -1444,6 +1512,283 @@ void test_s6r6_and_s6r7() {
 }
 
 // ============================================================================
+// Test 6B: S6R7 Cumulative Frame-Budget Pacing, Lerp-Tail Kill & Lock-On Filter
+// ============================================================================
+
+void test_s6r7_cumulative_budget_and_camera_filters() {
+    SetEnvironmentVariableW(L"MTS_RENDER_SMOOTH_TICK_MS", nullptr);
+    SetEnvironmentVariableW(L"MTS_SMOOTH_INTERACT_TICK_MS", nullptr);
+    SetEnvironmentVariableW(L"MTS_RENDER_SMOOTH_MS", nullptr);
+    SetEnvironmentVariableW(L"MTS_SMOOTH_INTERACT_MS", nullptr);
+    {
+        int32_t b_ms = 0, h_ms = 0;
+        mts::v314::s6_resolve_smooth_config(&b_ms, &h_ms);
+        CHECK(b_ms == 10 && h_ms == 150,
+              "S6R7 default config resolves to 10ms sim budget and 150ms hold");
+
+        SetEnvironmentVariableW(L"MTS_SMOOTH_INTERACT_TICK_MS", L"14");
+        mts::v314::s6_resolve_smooth_config(&b_ms, &h_ms);
+        CHECK(b_ms == 14, "S6R7 falls back to MTS_SMOOTH_INTERACT_TICK_MS when primary unset");
+
+        SetEnvironmentVariableW(L"MTS_RENDER_SMOOTH_TICK_MS", L"8");
+        SetEnvironmentVariableW(L"MTS_SMOOTH_INTERACT_MS", L"200");
+        mts::v314::s6_resolve_smooth_config(&b_ms, &h_ms);
+        CHECK(b_ms == 8 && h_ms == 200,
+              "S6R7 MTS_RENDER_SMOOTH_TICK_MS takes priority over MTS_SMOOTH_INTERACT_TICK_MS");
+
+        SetEnvironmentVariableW(L"MTS_RENDER_SMOOTH_TICK_MS", L"50");
+        mts::v314::s6_resolve_smooth_config(&b_ms, &h_ms);
+        CHECK(b_ms == 16, "S6R7 clamps legacy 50ms budget safely to [1, 16]ms");
+
+        SetEnvironmentVariableW(L"MTS_RENDER_SMOOTH_TICK_MS", nullptr);
+        SetEnvironmentVariableW(L"MTS_SMOOTH_INTERACT_TICK_MS", nullptr);
+        SetEnvironmentVariableW(L"MTS_RENDER_SMOOTH_MS", nullptr);
+        SetEnvironmentVariableW(L"MTS_SMOOTH_INTERACT_MS", nullptr);
+    }
+
+    constexpr int64_t kFramePeriodUs = 16667; // 16.67 ms (60 Hz)
+    constexpr int64_t kBudgetUs      = 10000; // 10.00 ms cumulative sim budget
+    constexpr int64_t kSampleUs      = 14000; // 14.00 ms camera sample period
+
+    // (a) Fast 0.8 ms ticks run ~12 ticks per 16.67 ms window (>=10x over old 1-tick/frame gate!)
+    {
+        bool     win_active = false;
+        int64_t  win_start  = 0;
+        int64_t  sim_used   = 0;
+        uint32_t ticks_win  = 0u;
+        int64_t  est_sub    = 0;
+        int64_t  last_day   = 0;
+        uint32_t rendered   = 1u;
+        int64_t  now        = 0;
+
+        uint32_t ticks_w1    = 0u;
+        uint32_t deferred_w1 = 0u;
+        while (now < kFramePeriodUs) {
+            const bool defer = mts::v314::s6_smooth_budget_should_defer(
+                now, 100000, kFramePeriodUs, kBudgetUs,
+                true, true, 0u, 4, 0u, false,
+                &win_active, &win_start, &sim_used, &ticks_win,
+                rendered, est_sub, last_day);
+            if (!defer) {
+                const int64_t t_start = now;
+                now += 800;
+                mts::v314::s6_smooth_budget_record_tick(
+                    t_start, 800, false,
+                    &win_active, &win_start, &sim_used, &ticks_win, &est_sub, &last_day);
+                rendered = 0u;
+                ++ticks_w1;
+            } else {
+                ++deferred_w1;
+            }
+            now += 250;
+            ++rendered;
+        }
+        CHECK(ticks_w1 == 12u, "S6R7 (a): 0.8ms ticks execute 12 ticks in first 16.67ms window (>=10x vs 1)");
+        CHECK(sim_used <= kBudgetUs && deferred_w1 > 0u,
+              "S6R7 (a): remaining frame headroom yields smooth pure-render frames");
+
+        win_active = false; win_start = 0; sim_used = 0; ticks_win = 0u; est_sub = 0; last_day = 0;
+        uint32_t vsync_ticks = 0u;
+        uint32_t vsync_skips = 0u;
+        for (int f = 0; f < 10; ++f) {
+            const int64_t f_start = static_cast<int64_t>(f) * 16250;
+            const bool defer = mts::v314::s6_smooth_budget_should_defer(
+                f_start, 300000, kFramePeriodUs, kBudgetUs,
+                true, true, 0u, 4, 0u, false,
+                &win_active, &win_start, &sim_used, &ticks_win,
+                1u, est_sub, last_day);
+            if (!defer) {
+                mts::v314::s6_smooth_budget_record_tick(
+                    f_start, 840, false,
+                    &win_active, &win_start, &sim_used, &ticks_win, &est_sub, &last_day);
+                ++vsync_ticks;
+            } else {
+                ++vsync_skips;
+            }
+        }
+        CHECK(vsync_ticks == 10u && vsync_skips == 0u,
+              "S6R7 (a): zero 60Hz VSync resonance skips on 0.84ms ticks");
+    }
+
+    // (b) Heavy 25 ms late-game ticks still advance 1 tick per frame without extra 16ms dead-wait
+    {
+        bool     win_active = false;
+        int64_t  win_start  = 0;
+        int64_t  sim_used   = 0;
+        uint32_t ticks_win  = 0u;
+        int64_t  est_sub    = 0;
+        int64_t  last_day   = 0;
+        int64_t  now        = 0;
+        uint32_t heavy_ticks  = 0u;
+        uint32_t heavy_defers = 0u;
+        for (int f = 0; f < 10; ++f) {
+            const bool defer = mts::v314::s6_smooth_budget_should_defer(
+                now, 500000, kFramePeriodUs, kBudgetUs,
+                true, true, 0u, 4, 0u, false,
+                &win_active, &win_start, &sim_used, &ticks_win,
+                1u, est_sub, last_day);
+            if (!defer) {
+                const int64_t t_start = now;
+                now += 25000;
+                mts::v314::s6_smooth_budget_record_tick(
+                    t_start, 25000, false,
+                    &win_active, &win_start, &sim_used, &ticks_win, &est_sub, &last_day);
+                ++heavy_ticks;
+            } else {
+                ++heavy_defers;
+            }
+            now += 1000;
+        }
+        CHECK(heavy_ticks == 10u && heavy_defers == 0u,
+              "S6R7 (b): heavy 25ms late-game ticks advance 1 tick/frame with zero extra 16ms dead-wait");
+    }
+
+    // (c1) Asymptotic sub-pixel camera lerp tail stops arming S6R7 quickly
+    {
+        bool    cam_init     = false;
+        int32_t last_sys     = -2;
+        float   last_vp[16]  = {};
+        float   last_pos[3]  = {};
+        int64_t last_samp    = 0;
+
+        float vp[16]  = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,500.0f,1 };
+        float pos[3]  = { 0.0f, 0.0f, 500.0f };
+        const float target_z = 450.0f;
+        const float alpha    = (1.0f / 60.0f) / 0.15f;
+
+        bool is_sys = false, moved = false, lock_sup = false;
+        CHECK(!mts::v314::s6_eval_smooth_cam_trigger(
+                  0, kSampleUs, -1, vp, pos, true, false, false,
+                  &cam_init, &last_sys, last_vp, last_pos, &last_samp,
+                  &is_sys, &moved, &lock_sup),
+              "S6R7 (c1): initial camera snapshot does not trigger burst");
+
+        uint32_t early_triggers = 0u;
+        uint32_t tail_triggers  = 0u;
+        int64_t  smooth_until   = 0;
+        for (int f = 1; f <= 120; ++f) {
+            const int64_t t = static_cast<int64_t>(f) * kFramePeriodUs;
+            pos[2] = (1.0f - alpha) * pos[2] + alpha * target_z;
+            vp[14] = pos[2];
+            const bool trig = mts::v314::s6_eval_smooth_cam_trigger(
+                t, kSampleUs, -1, vp, pos, true, false, false,
+                &cam_init, &last_sys, last_vp, last_pos, &last_samp,
+                &is_sys, &moved, &lock_sup);
+            if (trig) {
+                if (t < 550000) ++early_triggers;
+                else            ++tail_triggers;
+                smooth_until = t + 150000;
+            }
+        }
+        CHECK(early_triggers >= 15u && tail_triggers == 0u,
+              "S6R7 (c1): perceptible threshold stops re-arming during 550ms..2000ms exponential lerp tail");
+        CHECK(smooth_until <= 700000,
+              "S6R7 (c1): 150ms hold expires by <=700ms after scroll notch (was ~1830ms)");
+    }
+
+    // (c2) Passive entity lock-on / fleet-follow drift does NOT arm S6R7 without user camera input
+    {
+        bool    cam_init     = false;
+        int32_t last_sys     = -2;
+        float   last_vp[16]  = {};
+        float   last_pos[3]  = {};
+        int64_t last_samp    = 0;
+        float   vp[16]       = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,200.0f,1 };
+        float   pos[3]       = { 0.0f, 0.0f, 200.0f };
+        bool is_sys = false, moved = false, lock_sup = false;
+
+        (void)mts::v314::s6_eval_smooth_cam_trigger(
+            0, kSampleUs, -1, vp, pos, true, true, false,
+            &cam_init, &last_sys, last_vp, last_pos, &last_samp,
+            &is_sys, &moved, &lock_sup);
+
+        uint32_t passive_triggers   = 0u;
+        uint32_t passive_suppressed = 0u;
+        for (int f = 1; f <= 100; ++f) {
+            const int64_t t = static_cast<int64_t>(f) * kFramePeriodUs;
+            pos[0] += 2.5f;
+            vp[12] -= 2.5f;
+            if (mts::v314::s6_eval_smooth_cam_trigger(
+                    t, kSampleUs, -1, vp, pos, true, true, false,
+                    &cam_init, &last_sys, last_vp, last_pos, &last_samp,
+                    &is_sys, &moved, &lock_sup)) {
+                ++passive_triggers;
+            }
+            if (lock_sup) ++passive_suppressed;
+        }
+        CHECK(passive_triggers == 0u && passive_suppressed == 100u,
+              "S6R7 (c2): passive fleet-follow lock-on drift causes 0 S6R7 triggers across 100 frames");
+
+        pos[2] -= 10.0f;
+        vp[14] -= 10.0f;
+        const bool active_locked_trig = mts::v314::s6_eval_smooth_cam_trigger(
+            101 * kFramePeriodUs, kSampleUs, -1, vp, pos, true, true, true,
+            &cam_init, &last_sys, last_vp, last_pos, &last_samp,
+            &is_sys, &moved, &lock_sup);
+        CHECK(active_locked_trig && !lock_sup,
+              "S6R7 (c2): active wheel/orbit input during fleet lock-on still enables 60 FPS smooth zoom");
+    }
+
+    // (d) Active user drag/zoom caps sim work to <=10 ms/frame (~60 FPS) + Day-tick 0 safety
+    {
+        bool     win_active = false;
+        int64_t  win_start  = 0;
+        int64_t  sim_used   = 0;
+        uint32_t ticks_win  = 0u;
+        int64_t  est_sub    = 0;
+        int64_t  last_day   = 0;
+        uint32_t rendered   = 1u;
+
+        int64_t  now = 0;
+        uint32_t total_ticks   = 0u;
+        uint32_t total_renders = 0u;
+        for (int w = 0; w < 5; ++w) {
+            const int64_t w_end = static_cast<int64_t>(w + 1) * kFramePeriodUs;
+            uint32_t ticks_this_win = 0u;
+            while (now < w_end) {
+                const bool defer = mts::v314::s6_smooth_budget_should_defer(
+                    now, 500000, kFramePeriodUs, kBudgetUs,
+                    true, true, 0u, 4, 0u, false,
+                    &win_active, &win_start, &sim_used, &ticks_win,
+                    rendered, est_sub, last_day);
+                if (!defer) {
+                    const int64_t ts = now;
+                    now += 4000;
+                    mts::v314::s6_smooth_budget_record_tick(
+                        ts, 4000, false,
+                        &win_active, &win_start, &sim_used, &ticks_win, &est_sub, &last_day);
+                    rendered = 0u;
+                    ++ticks_this_win;
+                    ++total_ticks;
+                }
+                now += 500;
+                ++rendered;
+                ++total_renders;
+            }
+            CHECK(ticks_this_win == 2u && sim_used <= kBudgetUs,
+                  "S6R7 (d): active drag caps 4ms ticks to <=8ms/frame (<=10ms budget) leaving >=60 FPS render headroom");
+        }
+        CHECK(total_ticks == 10u && total_renders >= 50u,
+              "S6R7 (d): continuous drag delivers smooth high-FPS camera frames while capping sim budget");
+
+        win_active = false; win_start = 0; sim_used = 0; ticks_win = 0u; est_sub = 800; last_day = 30000;
+        mts::v314::s6_smooth_budget_record_tick(0, 7200, false, &win_active, &win_start, &sim_used, &ticks_win, &est_sub, &last_day);
+        CHECK(mts::v314::s6_smooth_budget_should_defer(
+                  8000, 500000, kFramePeriodUs, kBudgetUs,
+                  true, true, 0u, 4, 0u, true,
+                  &win_active, &win_start, &sim_used, &ticks_win,
+                  1u, est_sub, last_day),
+              "S6R7 (d): heavy Day-tick 0 defers cleanly when sub-ticks already consumed frame budget");
+        CHECK(!mts::v314::s6_smooth_budget_should_defer(
+                  kFramePeriodUs, 500000, kFramePeriodUs, kBudgetUs,
+                  true, true, 0u, 4, 0u, true,
+                  &win_active, &win_start, &sim_used, &ticks_win,
+                  1u, est_sub, last_day),
+              "S6R7 (d): Day-tick 0 runs immediately at start of next frame window (never starves)");
+    }
+}
+
+// ============================================================================
 // Test 7: Safe Default-Disabled Runtime Lifecycle + JSON Output Check
 // ============================================================================
 
@@ -1474,6 +1819,7 @@ int main() {
     test_s6r4_dblclick_cache();
     test_s6r5_pace_state_machine();
     test_s6r6_and_s6r7();
+    test_s6r7_cumulative_budget_and_camera_filters();
     test_disabled_lifecycle();
 
     std::printf("[test_v314_render] %d/%d checks passed, %d failed\n",

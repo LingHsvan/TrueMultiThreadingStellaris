@@ -1,0 +1,32 @@
+# Auto-detect text files and normalize to LF in the repository index
+* text=auto eol=lf
+
+# Windows batch scripts & module-definition files MUST use CRLF (CP936 cmd.exe contract)
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.def text eol=crlf
+
+# POSIX shell scripts, Python, YAML, Markdown & C/C++/ASM source files use LF
+*.sh text eol=lf
+*.command text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+*.h text eol=lf
+*.hpp text eol=lf
+*.c text eol=lf
+*.cpp text eol=lf
+*.asm text eol=lf
+*.ps1 text eol=lf
+
+# Binary assets
+*.dll binary
+*.exe binary
+*.pdb binary
+*.lib binary
+*.obj binary
+*.sav binary
+*.zip binary

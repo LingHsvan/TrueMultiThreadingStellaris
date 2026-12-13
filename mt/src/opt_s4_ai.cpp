@@ -21,7 +21,7 @@ namespace mts {
 namespace {
 
 // ============================================================================
-// Audited Hook & Patch Verification Table (13 clean sites, 0 collisions)
+// Audited Hook & Patch Verification Table (14 clean sites, 0 collisions)
 // ============================================================================
 // Verified against D:\SteamLibrary\steamapps\common\Stellaris\stellaris.exe
 // Corona Borealis v4.6.2 (9281), ImageBase 0x140000000.
@@ -66,6 +66,7 @@ constexpr uint8_t kPatchSumCountryZeroSkip[29] = {
 constexpr uint8_t kSigTriggerEvaluate[12]        = { 0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x20,0x56,0x57 };
 constexpr uint8_t kSigAndTriggerEvalImpl[12]     = { 0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x48,0x89 };
 constexpr uint8_t kSigOrTriggerEvalImpl[12]      = { 0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c,0x24,0x10,0x48,0x89 };
+constexpr uint8_t kSigTriggerMgrValidate[12]     = { 0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x48,0x8b };
 
 constexpr S4AiVerifyEntry kS4AiVerifyTable[] = {
     { "S4A1_WorkerPopOrWait",        s4_ai_rva::kWorkerPopOrWait,        kSigWorkerPopOrWait,        sizeof(kSigWorkerPopOrWait),        false },
@@ -81,6 +82,7 @@ constexpr S4AiVerifyEntry kS4AiVerifyTable[] = {
     { "S4A6a_TriggerEvaluate",       s4_ai_rva::kTriggerEvaluate,        kSigTriggerEvaluate,        sizeof(kSigTriggerEvaluate),        false },
     { "S4A6b_AndTriggerEvalImpl",    s4_ai_rva::kAndTriggerEvalImpl,     kSigAndTriggerEvalImpl,     sizeof(kSigAndTriggerEvalImpl),     false },
     { "S4A6c_OrTriggerEvalImpl",     s4_ai_rva::kOrTriggerEvalImpl,      kSigOrTriggerEvalImpl,      sizeof(kSigOrTriggerEvalImpl),      false },
+    { "S4A6d_TriggerMgrValidate",    s4_ai_rva::kTriggerMgrValidate,     kSigTriggerMgrValidate,     sizeof(kSigTriggerMgrValidate),     false },
 };
 
 // ============================================================================
@@ -115,6 +117,7 @@ using PlanetAvailJobsFn    = int64_t* (__fastcall*)(void* planet, int64_t* out_v
 using NPlanetJobsAvailFn   = void     (__fastcall*)(void* ctx);
 
 using TriggerEvalFn        = uint8_t  (__fastcall*)(void* trig, void* scope);
+using TriggerMgrValidateFn = void     (__fastcall*)(void* mgr);
 
 // ============================================================================
 // Constants & Limits
@@ -165,6 +168,8 @@ struct alignas(128) S4AiThreadStats {
     uint64_t safepath_fallbacks      = 0;
     uint64_t bypass_canuse_calls     = 0;
     uint64_t bypass_canuse_hits      = 0;
+    uint64_t bypass_canuse_cross_hits= 0;
+    uint64_t bypass_canuse_scope_hits= 0;
 
     uint64_t fleetpath_calls         = 0;
     uint64_t fleetpath_cache_hits    = 0;
@@ -193,14 +198,6 @@ struct alignas(128) S4AiThreadStats {
 
     uint64_t verify_checks           = 0;
     uint64_t verify_mismatches       = 0;
-};
-
-struct S4AiBypassCache {
-    uint64_t    ai_epoch = 0;
-    const void* country  = nullptr;
-    uint32_t    gen      = 0;
-    uint32_t    slot_gen[kBypassCacheCap];
-    uint8_t     slot_val[kBypassCacheCap]; // 0 = false, 1 = true
 };
 
 // Lazily allocated (~1.1 MB) ONLY on threads that actually call S4A2 (0x00cbd3f0)
@@ -279,13 +276,16 @@ struct S4AiFleetPathScratch {
 };
 
 struct alignas(128) S4AiThreadSlot {
-    S4AiThreadStats      stats{};
-    uint32_t             verify_counter    = 0;
-    uint32_t             trig_verify_depth = 0;
-    S4AiPlanetModCache   planet_mod_cache{};
-    S4AiBypassCache      bypass_cache{};
-    S4AiSafePathScratch* safepath_sc = nullptr;
-    S4AiFleetPathScratch* fleetpath_sc = nullptr;
+    S4AiThreadStats       stats{};
+    uint32_t              verify_counter    = 0;
+    uint32_t              trig_verify_depth = 0;
+    uint32_t              search_depth      = 0;
+    uint64_t              search_seq        = 0;
+    uint64_t              search_epoch      = 0;
+    S4AiPlanetModCache    planet_mod_cache{};
+    S4AiBypassCache       bypass_cache{};
+    S4AiSafePathScratch*  safepath_sc       = nullptr;
+    S4AiFleetPathScratch* fleetpath_sc      = nullptr;
 };
 
 #pragma warning(pop)
@@ -341,6 +341,7 @@ struct S4AiState {
     TriggerEvalFn         orig_trigger_eval       = nullptr;
     TriggerEvalFn         orig_and_trigger_eval   = nullptr;
     TriggerEvalFn         orig_or_trigger_eval    = nullptr;
+    TriggerMgrValidateFn  orig_trigger_mgr_validate = nullptr;
 
     // Direct internal game helper pointers
     RingPopFn             fn_priv_ring_pop        = nullptr;
@@ -373,9 +374,12 @@ struct S4AiState {
     uintptr_t             va_trigger_chk_scope    = 0;
     uintptr_t             va_composite_check_sync = 0;
     bool                  enable_uaf_guard        = false;
+    bool                  trig_mgr_validate_hooked = false;
     uint32_t              check_sync_vt_patched   = 0;
     uintptr_t*            patched_check_sync_slots[256]{};
     std::atomic<uint32_t> uaf_children_sanitized{0};
+    std::atomic<uint32_t> uaf_mgr_triggers_skipped{0};
+    std::atomic<uint32_t> uaf_validate_av_caught{0};
     uint32_t              trig_vtables_indexed    = 0;
     uint32_t              trig_vtables_and        = 0;
     uint32_t              trig_vtables_or         = 0;
@@ -476,6 +480,33 @@ inline S4AiFleetPathScratch* ensure_fleetpath_scratch(S4AiThreadSlot* slot) noex
     slot->fleetpath_sc = static_cast<S4AiFleetPathScratch*>(mem);
     return slot->fleetpath_sc;
 }
+
+inline bool ensure_bypass_cache(S4AiThreadSlot* slot) noexcept {
+    if (!slot) return false;
+    if (slot->bypass_cache.entries) return true;
+    const DWORD saved_err = GetLastError();
+    const bool ok = slot->bypass_cache.init_heap();
+    SetLastError(saved_err);
+    return ok;
+}
+
+struct SearchScopeGuard {
+    S4AiThreadSlot* slot = nullptr;
+    explicit SearchScopeGuard(S4AiThreadSlot* s) noexcept : slot(s) {
+        if (slot) {
+            if (slot->search_depth++ == 0u) {
+                uint64_t next = ++slot->search_seq;
+                if (next == 0u) next = ++slot->search_seq;
+                slot->search_epoch = next;
+            }
+        }
+    }
+    ~SearchScopeGuard() noexcept {
+        if (slot && slot->search_depth > 0u) {
+            --slot->search_depth;
+        }
+    }
+};
 
 inline bool should_verify_sample(S4AiThreadSlot* slot) noexcept {
     const uint32_t every = g_s4a.verify_every;
@@ -676,48 +707,636 @@ uint8_t __fastcall detour_worker_pop_or_wait(uint8_t* worker, void** out_task) {
 }
 
 // ============================================================================
-// S4A2b: CBypass::CanCountryUse Per-Thread UpdateAI Epoch Cache (0x006f11c0)
+// S4A2b: CBypass::CanCountryUse Cross-Phase Self-Validating Cache (0x006f11c0)
 // ============================================================================
-inline uint8_t bypass_can_use_cached(const void* bp, const void* country, S4AiThreadSlot* slot, bool in_ai, uint64_t ai_epoch) noexcept {
-    S4AiThreadStats* const ts = slot ? &slot->stats : &g_s4a.overflow_stats;
-    ++ts->bypass_canuse_calls;
+inline uint64_t s4a_smix64(uint64_t z) noexcept {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
 
-    if (in_ai && slot != nullptr && bp != nullptr && country != nullptr) {
-        const uint32_t bp_idx = (*reinterpret_cast<const uint32_t*>(
-            static_cast<const uint8_t*>(bp) + s4_ai_rva::kBypassHandleOff)) & 0x00FFFFFFu;
-        if (bp_idx < kBypassCacheCap) {
-            S4AiBypassCache& bc = slot->bypass_cache;
-            if (bc.ai_epoch != ai_epoch || bc.country != country || bc.gen == 0u) {
-                bc.ai_epoch = ai_epoch;
-                bc.country  = country;
-                if (++bc.gen == 0u) {
-                    std::memset(bc.slot_gen, 0, sizeof(bc.slot_gen));
-                    bc.gen = 1u;
+inline uint8_t call_vt1_valid(const uint8_t* obj_or_iface) noexcept {
+    if (!obj_or_iface) return 0u;
+    const auto* const vt = *reinterpret_cast<void* const* const*>(obj_or_iface);
+    if (!vt) return 0u;
+    const auto fn = reinterpret_cast<uint8_t (__fastcall*)(const void*)>(vt[1]);
+    return fn ? fn(obj_or_iface) : 0u;
+}
+
+inline uint8_t call_vt88_valid(const uint8_t* obj) noexcept {
+    if (!obj) return 0u;
+    const auto* const vt = *reinterpret_cast<void* const* const*>(obj);
+    if (!vt) return 0u;
+    const auto fn = reinterpret_cast<uint8_t (__fastcall*)(const void*)>(vt[0x88u / 8u]);
+    return fn ? fn(obj) : 0u;
+}
+
+inline const TrigVtableEntry* trig_vt_lookup_fwd(uintptr_t vt) noexcept;
+
+inline uint64_t hash_prereq_tree_levels(const uint8_t* node, const uint8_t* country_b, uintptr_t exe_base, int depth, uint64_t h) noexcept {
+    if (!node || depth > 8) return h;
+    const int32_t cnt = *reinterpret_cast<const int32_t*>(node + 0x1c);
+    if (cnt <= 0 || cnt > 64) return h;
+    const void* const* const kids = *reinterpret_cast<const void* const* const*>(node + 0x10);
+    if (!kids) return h;
+
+    const int32_t  map_cnt = country_b ? *reinterpret_cast<const int32_t*>(country_b + s4_ai_rva::kCountryTechMapCntOff) : 0;
+    const int32_t* map_ptr = (country_b && map_cnt > 0) ? *reinterpret_cast<const int32_t* const*>(country_b + 0x1ad8u) : nullptr;
+    const uint8_t* vec_ptr = country_b ? *reinterpret_cast<const uint8_t* const*>(country_b + s4_ai_rva::kCountryTechVecPtrOff) : nullptr;
+    const int32_t  vec_cnt = country_b ? *reinterpret_cast<const int32_t*>(country_b + s4_ai_rva::kCountryTechVecCntOff) : 0;
+
+    for (int32_t i = 0; i < cnt; ++i) {
+        const auto* const child = static_cast<const uint8_t*>(kids[i]);
+        if (!child) continue;
+        const uintptr_t cvt = *reinterpret_cast<const uintptr_t*>(child);
+        if (cvt == exe_base + s4_ai_rva::kPrereqTechVtRva) {
+            const uint8_t* const tech_def = *reinterpret_cast<const uint8_t* const*>(child + 0x18);
+            const int32_t tech_id = tech_def ? *reinterpret_cast<const int32_t*>(tech_def + 8) : -1;
+            int32_t level = -1;
+            if (tech_id >= 0 && tech_id < map_cnt && map_ptr && vec_ptr) {
+                const int32_t vidx = map_ptr[tech_id];
+                if (vidx >= 0 && vidx < vec_cnt) {
+                    level = *reinterpret_cast<const int32_t*>(vec_ptr + static_cast<size_t>(vidx) * 40u + 8u);
                 }
             }
-            if (bc.slot_gen[bp_idx] == bc.gen) {
-                ++ts->bypass_canuse_hits;
-                const uint8_t cached = bc.slot_val[bp_idx];
-                if (should_verify_sample(slot)) {
-                    const uint8_t van = g_s4a.orig_bypass_can_use(bp, country);
-                    ++ts->verify_checks;
+            h = s4a_smix64(h ^ (static_cast<uint64_t>(static_cast<uint32_t>(tech_id)) |
+                                (static_cast<uint64_t>(static_cast<uint32_t>(level)) << 32)));
+        } else if (cvt == exe_base + s4_ai_rva::kPrereqListVtRva ||
+                   cvt == exe_base + s4_ai_rva::kPrereqOrListVtRva)
+        {
+            h = hash_prereq_tree_levels(child, country_b, exe_base, depth + 1, h);
+        }
+    }
+    return h;
+}
+
+inline bool is_prereq_tree_pure_live(const uint8_t* node, uintptr_t exe_base, int depth) noexcept {
+    if (!node || depth > 8) return false;
+    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(node);
+    const int32_t cnt = *reinterpret_cast<const int32_t*>(node + 0x1c);
+    if (cnt == 0) return true;
+    if (cnt < 0 || cnt > 64) return false;
+    if (vt != exe_base + s4_ai_rva::kPrereqListVtRva &&
+        vt != exe_base + s4_ai_rva::kPrereqOrListVtRva)
+    {
+        return false;
+    }
+    const void* const* const kids = *reinterpret_cast<const void* const* const*>(node + 0x10);
+    if (!kids) return false;
+    for (int32_t i = 0; i < cnt; ++i) {
+        const auto* const child = static_cast<const uint8_t*>(kids[i]);
+        if (!child) return false;
+        const uintptr_t cvt = *reinterpret_cast<const uintptr_t*>(child);
+        if (cvt == exe_base + s4_ai_rva::kPrereqTechVtRva) {
+            continue;
+        }
+        if (cvt == exe_base + s4_ai_rva::kPrereqListVtRva ||
+            cvt == exe_base + s4_ai_rva::kPrereqOrListVtRva)
+        {
+            if (!is_prereq_tree_pure_live(child, exe_base, depth + 1)) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+inline bool is_bypass_trigger_pure_live(const void* trig, int depth) noexcept {
+    if (!trig || depth > 16) return false;
+    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(trig);
+    if ((vt & 7u) != 0u ||
+        (g_s4a.rdata_lo != 0u && (vt < g_s4a.rdata_lo || vt + 24u * sizeof(uintptr_t) > g_s4a.rdata_hi)))
+    {
+        return false;
+    }
+    const TrigVtableEntry* const e = trig_vt_lookup_fwd(vt);
+    if (!e) return false;
+
+    const auto* const tb = static_cast<const uint8_t*>(trig);
+    if (tb[s4_ai_rva::kTrigFlagByteOff] != 0u ||
+        *reinterpret_cast<void* const*>(tb + s4_ai_rva::kTrigExtraScopeOff) != nullptr)
+    {
+        return false;
+    }
+
+    const uintptr_t base  = g_s4a.exe_base;
+    const uintptr_t fn_va = reinterpret_cast<uintptr_t>(e->eval_fn);
+    if (fn_va == base + s4_ai_rva::kAndTriggerEvalImpl ||
+        fn_va == base + s4_ai_rva::kOrTriggerEvalImpl  ||
+        fn_va == base + s4_ai_rva::kNorTriggerEvalImpl ||
+        fn_va == base + s4_ai_rva::kNandTriggerEvalImpl)
+    {
+        const int32_t cnt = *reinterpret_cast<const int32_t*>(tb + s4_ai_rva::kTrigChildrenCntOff);
+        if (cnt < 0 || cnt > 64) return false;
+        if (cnt == 0) return true;
+        void* const* const kids = *reinterpret_cast<void* const* const*>(tb + s4_ai_rva::kTrigChildrenDataOff);
+        if (!kids) return false;
+        for (int32_t i = 0; i < cnt; ++i) {
+            if (!is_bypass_trigger_pure_live(kids[i], depth + 1)) return false;
+        }
+        return true;
+    }
+    if (e->kind == kTrigKindScripted) {
+        const uint8_t mode = tb[s4_ai_rva::kTrigScriptedModeOff];
+        if (mode == 0u) return false;
+        return is_bypass_trigger_pure_live(
+            *reinterpret_cast<void* const*>(tb + s4_ai_rva::kTrigScriptedInnerOff), depth + 1);
+    }
+    return (fn_va == base + s4_ai_rva::kAlwaysTriggerEvalImpl) ||
+           (fn_va == base + s4_ai_rva::kIsCountryTypeEvalImpl);
+}
+
+inline bool is_bp_type_pure(const uint8_t* bp_type, const S4AiBypassEnv& env, S4AiBypassCache& cache) noexcept {
+    if (!bp_type) return false;
+    for (uint32_t i = 0u; i < S4AiBypassCache::kTypePurityCap; ++i) {
+        const auto& slot = cache.type_cache[i];
+        if (slot.bp_type == bp_type) {
+            return slot.state == 2u;
+        }
+        if (slot.bp_type == nullptr) break;
+    }
+
+    const int32_t trig1_cnt  = *reinterpret_cast<const int32_t*>(bp_type + s4_ai_rva::kBpTypeTrig1CntOff);
+    const int32_t trig2_cnt  = *reinterpret_cast<const int32_t*>(bp_type + s4_ai_rva::kBpTypeTrig2CntOff);
+    const int32_t prereq_cnt = *reinterpret_cast<const int32_t*>(bp_type + s4_ai_rva::kBpTypePrereqCntOff);
+
+    bool pure = false;
+    if (trig1_cnt == 0 && trig2_cnt == 0 && prereq_cnt == 0) {
+        pure = true;
+    } else if (!env.use_trig_table) {
+        pure = (trig1_cnt == 0 && trig2_cnt == 0 && env.allow_mock_tech_prereq);
+    } else if (g_s4a.exe_base != 0u) {
+        const bool prereq_ok = (prereq_cnt == 0) ||
+            is_prereq_tree_pure_live(bp_type + 0x80u, g_s4a.exe_base, 0);
+        const bool trig1_ok  = (trig1_cnt == 0) ||
+            is_bypass_trigger_pure_live(bp_type + s4_ai_rva::kBpTypeTrig1StructOff, 0);
+        const bool trig2_ok  = (trig2_cnt == 0) ||
+            is_bypass_trigger_pure_live(bp_type + s4_ai_rva::kBpTypeTrig2StructOff, 0);
+        pure = prereq_ok && trig1_ok && trig2_ok;
+    }
+
+    uint32_t dst = S4AiBypassCache::kTypePurityCap;
+    for (uint32_t i = 0u; i < S4AiBypassCache::kTypePurityCap; ++i) {
+        if (cache.type_cache[i].bp_type == nullptr) {
+            dst = i;
+            break;
+        }
+    }
+    if (dst == S4AiBypassCache::kTypePurityCap) {
+        dst = (cache.type_rr++) & (S4AiBypassCache::kTypePurityCap - 1u);
+    }
+    cache.type_cache[dst] = { bp_type, pure ? 2u : 1u };
+    return pure;
+}
+
+inline const uint8_t* lookup_relation_inline(
+    const uint8_t*       ctrl,
+    const uint8_t*       country_b,
+    uint32_t             country_h,
+    const S4AiBypassEnv& env) noexcept
+{
+    const uint8_t* diplo = *reinterpret_cast<const uint8_t* const*>(ctrl + s4_ai_rva::kCountryDiploObjOff);
+    if (!diplo || call_vt88_valid(diplo) == 0u) {
+        diplo = env.null_diplo_obj;
+    }
+    if (!diplo) return env.null_relation;
+    const uint8_t* const mgr_owner = *reinterpret_cast<const uint8_t* const*>(diplo + 0x10);
+    if (!mgr_owner) return env.null_relation;
+    const uint8_t* const map = mgr_owner + s4_ai_rva::kDiploMgrRelMapOff;
+    if (country_b == *reinterpret_cast<const void* const*>(map + 0x08)) {
+        return env.null_relation;
+    }
+    const uint8_t* const* const vals = *reinterpret_cast<const uint8_t* const* const*>(map + s4_ai_rva::kRelMapValsOff);
+    const uint32_t*       const keys = *reinterpret_cast<const uint32_t* const*>(map + s4_ai_rva::kRelMapKeysOff);
+    const int32_t               cnt  = *reinterpret_cast<const int32_t*>(map + s4_ai_rva::kRelMapCntOff);
+    if (cnt <= 0 || !keys || !vals) return env.null_relation;
+
+    int32_t lo    = 0;
+    int32_t count = cnt;
+    while (count > 0) {
+        const int32_t step = count >> 1;
+        const int32_t mid  = lo + step;
+        if (keys[mid] < country_h) {
+            lo = mid + 1;
+            count -= step + 1;
+        } else {
+            count = step;
+        }
+    }
+    if (lo >= cnt || keys[lo] != country_h) return env.null_relation;
+    return vals[lo] ? vals[lo] : env.null_relation;
+}
+
+inline void build_cross_phase_stamps(
+    const uint8_t*       bp_b,
+    const uint8_t*       bp_type,
+    const uint8_t*       country_b,
+    const S4AiBypassEnv& env,
+    uint64_t*            out_bp_sig0,
+    uint64_t*            out_bp_sig1,
+    uint64_t*            out_country_sig,
+    uint64_t*            out_diplo_sig,
+    bool*                out_diplo_ready) noexcept
+{
+    const uint32_t bp_handle     = *reinterpret_cast<const uint32_t*>(bp_b + s4_ai_rva::kBypassHandleOff);
+    const uint8_t  is_active     = bp_b[s4_ai_rva::kBypassActiveOff];
+    const int32_t  owner_type_60 = *reinterpret_cast<const int32_t*>(bp_b + s4_ai_rva::kBypassOwnerTypeOff);
+    const uint32_t owner_h_64    = *reinterpret_cast<const uint32_t*>(bp_b + s4_ai_rva::kBypassOwnerHandleOff);
+    const uint32_t ctrl_h_6c     = *reinterpret_cast<const uint32_t*>(bp_b + s4_ai_rva::kBypassCtrlCountryOff);
+    const uint32_t sys78_h       = *reinterpret_cast<const uint32_t*>(bp_b + s4_ai_rva::kBypassSystemOff);
+    const uint32_t sys18_h       = *reinterpret_cast<const uint32_t*>(bp_b + s4_ai_rva::kBypassSys18Off);
+
+    const uint8_t* const sys78 = resolve_pool_obj<s4_ai_rva::kGalObjHandleOff>(env.gal_pool, env.null_gal, sys78_h);
+    const uint32_t sys78_owner_h = sys78 ? *reinterpret_cast<const uint32_t*>(sys78 + s4_ai_rva::kGalObjOwnerCountryOff) : 0xFFFFFFFFu;
+    const uint8_t  sys78_valid   = sys78 ? call_vt1_valid(sys78) : 0u;
+
+    uint32_t mega_owner_h = 0xFFFFFFFFu;
+    uint32_t owner_h      = sys78_owner_h;
+    if (owner_type_60 == 6) {
+        const uint8_t* const mega = resolve_pool_obj<s4_ai_rva::kMegaHandleOff>(env.mega_pool, env.null_mega, owner_h_64);
+        if (!env.mega_pool || !mega || mega == env.null_mega) {
+            *out_diplo_ready = false;
+            return;
+        }
+        mega_owner_h = *reinterpret_cast<const uint32_t*>(mega + s4_ai_rva::kMegaOwnerCountryOff);
+        owner_h      = mega_owner_h;
+    }
+
+    const uint8_t* const owner = resolve_pool_obj<s4_ai_rva::kCountryHandleOff>(env.country_pool, env.null_country, owner_h);
+    const bool owner_valid = (owner != nullptr && call_vt1_valid(owner + s4_ai_rva::kCountryValidIfaceOff) != 0u);
+
+    const uint8_t* ctrl = resolve_pool_obj<s4_ai_rva::kCountryHandleOff>(env.country_pool, env.null_country, ctrl_h_6c);
+    bool ctrl_valid = (ctrl != nullptr && call_vt1_valid(ctrl + s4_ai_rva::kCountryValidIfaceOff) != 0u);
+    uint32_t sys18_ctrl_h = 0xFFFFFFFFu;
+    uint8_t  sys18_valid  = 0u;
+    if (!ctrl_valid) {
+        const uint8_t* const sys18 = resolve_pool_obj<s4_ai_rva::kGalObjHandleOff>(env.gal_pool, env.null_gal, sys18_h);
+        sys18_valid = sys18 ? call_vt1_valid(sys18) : 0u;
+        if (sys18_valid != 0u) {
+            sys18_ctrl_h = *reinterpret_cast<const uint32_t*>(sys18 + s4_ai_rva::kGalObjCtrlCountryOff);
+            ctrl         = resolve_pool_obj<s4_ai_rva::kCountryHandleOff>(env.country_pool, env.null_country, sys18_ctrl_h);
+            ctrl_valid   = (ctrl != nullptr && call_vt1_valid(ctrl + s4_ai_rva::kCountryValidIfaceOff) != 0u);
+        } else {
+            ctrl = nullptr;
+        }
+    }
+
+    *out_bp_sig0 = static_cast<uint64_t>(bp_handle)
+                 | (static_cast<uint64_t>(is_active) << 32)
+                 | (static_cast<uint64_t>(sys78_valid != 0u ? 1u : 0u) << 40)
+                 | (static_cast<uint64_t>(sys18_valid != 0u ? 1u : 0u) << 41)
+                 | (static_cast<uint64_t>(owner_type_60 == 6 ? 1u : 0u) << 42)
+                 | (static_cast<uint64_t>(bp_type[s4_ai_rva::kBpTypeEnabledOff] != 0u ? 1u : 0u) << 43)
+                 | (static_cast<uint64_t>(owner_h & 0xFFFFFu) << 44);
+
+    uint64_t bh = s4a_smix64(reinterpret_cast<uintptr_t>(bp_type) ^ static_cast<uint64_t>(bp_handle));
+    bh = s4a_smix64(bh ^ (static_cast<uint64_t>(static_cast<uint32_t>(owner_type_60)) | (static_cast<uint64_t>(owner_h_64) << 32)));
+    bh = s4a_smix64(bh ^ (static_cast<uint64_t>(ctrl_h_6c) | (static_cast<uint64_t>(sys78_h) << 32)));
+    bh = s4a_smix64(bh ^ (static_cast<uint64_t>(sys18_h) | (static_cast<uint64_t>(sys78_owner_h) << 32)));
+    bh = s4a_smix64(bh ^ (static_cast<uint64_t>(sys18_ctrl_h) | (static_cast<uint64_t>(mega_owner_h) << 32)));
+    *out_bp_sig1 = bh;
+
+    // Country & tech & exploration fingerprint
+    const uint32_t country_h    = *reinterpret_cast<const uint32_t*>(country_b + s4_ai_rva::kCountryHandleOff);
+    const uint8_t* ctype        = *reinterpret_cast<const uint8_t* const*>(country_b + s4_ai_rva::kCountryTypePtrOff);
+    const uint32_t ctype_flags  = ctype ? *reinterpret_cast<const uint32_t*>(ctype + s4_ai_rva::kCountryTypeFlagsOff) : 0u;
+    const void* const* usable_ptr = *reinterpret_cast<const void* const* const*>(country_b + s4_ai_rva::kCountryUsableBpPtrOff);
+    const uint32_t usable_cnt   = *reinterpret_cast<const uint32_t*>(country_b + s4_ai_rva::kCountryUsableBpCntOff);
+    const uint32_t* exp_ptr     = *reinterpret_cast<const uint32_t* const*>(country_b + s4_ai_rva::kCountryExpBpPtrOff);
+    const uint32_t exp_cnt      = *reinterpret_cast<const uint32_t*>(country_b + s4_ai_rva::kCountryExpBpCntOff);
+
+    uint8_t usable_has = 0u;
+    if (bp_type[s4_ai_rva::kBpTypeChkUsableOff] != 0u && ((ctype_flags >> 21) & 1u) != 0u) {
+        if (usable_cnt > 256u) {
+            *out_diplo_ready = false;
+            return;
+        }
+        if (usable_ptr) {
+            for (uint32_t i = 0u; i < usable_cnt; ++i) {
+                if (usable_ptr[i] == bp_type) {
+                    usable_has = 1u;
+                    break;
+                }
+            }
+        }
+    }
+
+    uint8_t exp_has = 0u;
+    if (bp_type[s4_ai_rva::kBpTypeReqExploredOff] != 0u && ((ctype_flags >> 21) & 1u) != 0u) {
+        if (exp_cnt > 1024u) {
+            *out_diplo_ready = false;
+            return;
+        }
+        if (exp_ptr) {
+            for (uint32_t i = 0u; i < exp_cnt; ++i) {
+                if (exp_ptr[i] == bp_handle) {
+                    exp_has = 1u;
+                    break;
+                }
+            }
+        }
+    }
+
+    const uint32_t exp_last     = (exp_cnt > 0u && exp_ptr) ? exp_ptr[exp_cnt - 1u] : 0u;
+    const int32_t  prereq_cnt   = *reinterpret_cast<const int32_t*>(bp_type + s4_ai_rva::kBpTypePrereqCntOff);
+    const uint8_t* tech_obj     = *reinterpret_cast<const uint8_t* const*>(country_b + s4_ai_rva::kCountryTechObjOff);
+    const uintptr_t tech_vt     = tech_obj ? *reinterpret_cast<const uintptr_t*>(tech_obj) : 0u;
+    const uint8_t tech_valid    = (prereq_cnt > 0 && tech_obj && tech_vt != 0u) ? call_vt88_valid(tech_obj) : 1u;
+    const uint8_t* tech_vec_ptr = *reinterpret_cast<const uint8_t* const*>(country_b + s4_ai_rva::kCountryTechVecPtrOff);
+    const uint32_t tech_vec_cnt = *reinterpret_cast<const uint32_t*>(country_b + s4_ai_rva::kCountryTechVecCntOff);
+    const void*    tech_map_ptr = *reinterpret_cast<const void* const*>(country_b + 0x1ad8u);
+    const uint32_t tech_map_cnt = *reinterpret_cast<const uint32_t*>(country_b + s4_ai_rva::kCountryTechMapCntOff);
+    const int32_t  tech_last_lv = (tech_vec_cnt > 0u && tech_vec_ptr)
+        ? *reinterpret_cast<const int32_t*>(tech_vec_ptr + static_cast<size_t>(tech_vec_cnt - 1u) * 40u + 8u)
+        : -1;
+
+    uint64_t ch = s4a_smix64(reinterpret_cast<uintptr_t>(ctype) ^ (static_cast<uint64_t>(country_h) | (static_cast<uint64_t>(ctype_flags) << 32)));
+    ch = s4a_smix64(ch ^ reinterpret_cast<uintptr_t>(usable_ptr) ^ (static_cast<uint64_t>(usable_cnt) | (static_cast<uint64_t>(usable_has) << 32)));
+    ch = s4a_smix64(ch ^ reinterpret_cast<uintptr_t>(exp_ptr) ^ (static_cast<uint64_t>(exp_cnt) | (static_cast<uint64_t>(exp_last) << 32) | (static_cast<uint64_t>(exp_has) << 63)));
+    ch = s4a_smix64(ch ^ reinterpret_cast<uintptr_t>(tech_obj) ^ tech_vt ^ (static_cast<uint64_t>(tech_valid) << 62));
+    ch = s4a_smix64(ch ^ reinterpret_cast<uintptr_t>(tech_vec_ptr) ^ reinterpret_cast<uintptr_t>(tech_map_ptr));
+    ch = s4a_smix64(ch ^ (static_cast<uint64_t>(tech_vec_cnt) | (static_cast<uint64_t>(tech_map_cnt) << 32)));
+    ch = s4a_smix64(ch ^ static_cast<uint64_t>(static_cast<uint32_t>(tech_last_lv)));
+    if (prereq_cnt > 0 && env.use_trig_table && g_s4a.exe_base != 0u) {
+        ch = hash_prereq_tree_levels(bp_type + 0x80u, (tech_valid != 0u) ? country_b : nullptr, g_s4a.exe_base, 0, ch);
+    }
+    *out_country_sig = ch;
+
+    // Pairwise diplomacy / access / hostility fingerprint
+    bool     diplo_ready      = true;
+    uint16_t access_u16       = 0u;
+    uint8_t  hostile_owner_u8 = 0u;
+    uint8_t  hostile_ctrl_u8  = 0u;
+    uint32_t rel_bits         = 0u;
+
+    const bool check_access  = (bp_type[s4_ai_rva::kBpTypeCheckAccessOff] != 0u);
+    const bool check_hostile = (bp_type[s4_ai_rva::kBpTypeCheckHostileOff] != 0u);
+
+    if (owner_valid && owner != country_b) {
+        if (check_access) {
+            if (sys78_valid == 0u) {
+                access_u16 = 0xFFFEu;
+            } else {
+                const uint32_t sys78_idx = sys78_h & 0x00FFFFFFu;
+                const int32_t acc_cnt = *reinterpret_cast<const int32_t*>(country_b + s4_ai_rva::kCountryAccessCntOff);
+                if (static_cast<int32_t>(sys78_idx) < acc_cnt) {
+                    const uint16_t* const acc_ptr = *reinterpret_cast<const uint16_t* const*>(country_b + s4_ai_rva::kCountryAccessDataOff);
+                    if (acc_ptr) {
+                        access_u16 = acc_ptr[sys78_idx];
+                    } else {
+                        diplo_ready = false;
+                    }
+                } else {
+                    diplo_ready = false;
+                }
+            }
+        }
+        if (check_hostile) {
+            const uint32_t country_idx = country_h & 0x00FFFFFFu;
+            const int32_t hos_cnt = *reinterpret_cast<const int32_t*>(owner + s4_ai_rva::kCountryHostileCntOff);
+            if (static_cast<int32_t>(country_idx) < hos_cnt) {
+                const uint8_t* const hos_ptr = *reinterpret_cast<const uint8_t* const*>(owner + s4_ai_rva::kCountryHostileDataOff);
+                if (hos_ptr) {
+                    hostile_owner_u8 = hos_ptr[country_idx];
+                } else {
+                    diplo_ready = false;
+                }
+            } else {
+                diplo_ready = false;
+            }
+        }
+    }
+
+    if (ctrl_valid && ctrl != country_b) {
+        const uint32_t ctrl_h   = *reinterpret_cast<const uint32_t*>(ctrl + s4_ai_rva::kCountryHandleOff);
+        const uint32_t ctrl_idx = ctrl_h & 0x00FFFFFFu;
+        const int32_t hos_cnt = *reinterpret_cast<const int32_t*>(country_b + s4_ai_rva::kCountryHostileCntOff);
+        if (static_cast<int32_t>(ctrl_idx) < hos_cnt) {
+            const uint8_t* const hos_ptr = *reinterpret_cast<const uint8_t* const*>(country_b + s4_ai_rva::kCountryHostileDataOff);
+            if (hos_ptr) {
+                hostile_ctrl_u8 = hos_ptr[ctrl_idx];
+            } else {
+                diplo_ready = false;
+            }
+        } else {
+            diplo_ready = false;
+        }
+        const uint8_t* const rel = lookup_relation_inline(ctrl, country_b, country_h, env);
+        if (rel) {
+            const uint32_t f     = *reinterpret_cast<const uint32_t*>(rel + s4_ai_rva::kRelFlagsOff);
+            const int32_t  truce = *reinterpret_cast<const int32_t*>(rel + s4_ai_rva::kRelTruceOff);
+            rel_bits = (f & 0xC008u) | ((truce == 0) ? 1u : 0u);
+        } else {
+            diplo_ready = false;
+        }
+    }
+
+    *out_diplo_sig = static_cast<uint64_t>(access_u16)
+                   | (static_cast<uint64_t>(hostile_owner_u8) << 16)
+                   | (static_cast<uint64_t>(hostile_ctrl_u8) << 24)
+                   | (static_cast<uint64_t>(rel_bits) << 32)
+                   | (static_cast<uint64_t>(owner_valid ? 1u : 0u) << 48)
+                   | (static_cast<uint64_t>(ctrl_valid ? 1u : 0u) << 49)
+                   | (static_cast<uint64_t>(check_access ? 1u : 0u) << 50)
+                   | (static_cast<uint64_t>(check_hostile ? 1u : 0u) << 51);
+    *out_diplo_ready = diplo_ready;
+}
+
+inline uint8_t bypass_can_use_cached_core(
+    const void*           bp,
+    const void*           country,
+    S4AiBypassCache*      cache,
+    const S4AiBypassEnv&  env,
+    bool                  in_ai,
+    uint64_t              ai_epoch,
+    uint32_t              search_depth,
+    uint64_t              search_epoch,
+    S4AiBypassOrigFn      orig_fn,
+    bool                  do_verify,
+    S4AiThreadStats*      ts,
+    uint64_t*             out_total_calls = nullptr,
+    uint64_t*             out_total_hits  = nullptr,
+    uint64_t*             out_cross_hits  = nullptr,
+    uint64_t*             out_scope_hits  = nullptr) noexcept
+{
+    if (ts) ++ts->bypass_canuse_calls;
+    if (out_total_calls) ++(*out_total_calls);
+
+    if (!bp || !country || !orig_fn) {
+        return orig_fn ? orig_fn(bp, country) : 0u;
+    }
+
+    const auto* const bp_b      = static_cast<const uint8_t*>(bp);
+    const auto* const country_b = static_cast<const uint8_t*>(country);
+    const uint8_t* const bp_type = *reinterpret_cast<const uint8_t* const*>(bp_b + s4_ai_rva::kBypassTypePtrOff);
+    if (!bp_type) {
+        return orig_fn(bp, country);
+    }
+
+    // Fast unconditional early-outs exact to 0x006f11e2 & 0x006f1217
+    if (bp_type[s4_ai_rva::kBpTypeEnabledOff] == 0u || bp_b[s4_ai_rva::kBypassActiveOff] == 0u) {
+        if (do_verify) {
+            const uint8_t van = orig_fn(bp, country);
+            if (ts) ++ts->verify_checks;
+            if (van != 0u) {
+                if (ts) ++ts->verify_mismatches;
+                if (g_s4a.verify_logs_emitted.fetch_add(1u, std::memory_order_relaxed) < 20u) {
+                    s4a_logf("OPT_S4_AI VERIFY MISMATCH [S4A2b EarlyOut]: fast=0 van=%u enabled=%u active=%u",
+                             van, bp_type[s4_ai_rva::kBpTypeEnabledOff], bp_b[s4_ai_rva::kBypassActiveOff]);
+                }
+            }
+            return van;
+        }
+        return 0u;
+    }
+
+    if (!cache || !cache->entries) {
+        return orig_fn(bp, country);
+    }
+
+    uint8_t  target_mode  = kBpCacheEmpty;
+    uint64_t target_epoch = 0u;
+    uint64_t bp_sig0      = 0u;
+    uint64_t bp_sig1      = 0u;
+    uint64_t country_sig  = 0u;
+    uint64_t diplo_sig    = 0u;
+
+    if (in_ai) {
+        target_mode  = kBpCacheModeAiEpoch;
+        target_epoch = ai_epoch;
+    } else {
+        const bool pure_bp = is_bp_type_pure(bp_type, env, *cache);
+        if (pure_bp && env.gal_pool != nullptr && env.country_pool != nullptr) {
+            bool diplo_ready = false;
+            build_cross_phase_stamps(
+                bp_b, bp_type, country_b, env,
+                &bp_sig0, &bp_sig1, &country_sig, &diplo_sig, &diplo_ready);
+            if (diplo_ready) {
+                target_mode  = kBpCacheModeCrossPhase;
+                target_epoch = (static_cast<uint64_t>(env.date_days) << 32) | static_cast<uint64_t>(env.date_ticks);
+            } else if (search_depth > 0u) {
+                target_mode  = kBpCacheModeSearchScope;
+                target_epoch = search_epoch;
+            }
+        } else if (search_depth > 0u) {
+            target_mode  = kBpCacheModeSearchScope;
+            target_epoch = search_epoch;
+        }
+    }
+
+    if (target_mode == kBpCacheEmpty) {
+        return orig_fn(bp, country);
+    }
+
+    const uint32_t h0 = S4AiBypassCache::hash_key(bp, country);
+    uint32_t replace_idx = UINT32_MAX;
+    uint32_t empty_idx   = UINT32_MAX;
+    uint32_t stale_idx   = UINT32_MAX;
+
+    for (uint32_t p = 0u; p < S4AiBypassCache::kMaxProbe; ++p) {
+        const uint32_t idx = (h0 + p) & S4AiBypassCache::kTableMask;
+        S4AiBypassCacheEntry& e = cache->entries[idx];
+        if (e.mode == kBpCacheEmpty) {
+            empty_idx = idx;
+            break;
+        }
+        if (e.bp == bp && e.country == country) {
+            const bool match = (e.mode == target_mode) && (e.epoch == target_epoch) &&
+                               (target_mode != kBpCacheModeCrossPhase ||
+                                (e.bp_sig0 == bp_sig0 && e.bp_sig1 == bp_sig1 &&
+                                 e.country_sig == country_sig && e.diplo_sig == diplo_sig));
+            if (match) {
+                if (ts) {
+                    ++ts->bypass_canuse_hits;
+                    if (target_mode == kBpCacheModeCrossPhase) ++ts->bypass_canuse_cross_hits;
+                    else if (target_mode == kBpCacheModeSearchScope) ++ts->bypass_canuse_scope_hits;
+                }
+                if (out_total_hits) ++(*out_total_hits);
+                if (out_cross_hits && target_mode == kBpCacheModeCrossPhase) ++(*out_cross_hits);
+                if (out_scope_hits && target_mode == kBpCacheModeSearchScope) ++(*out_scope_hits);
+
+                const uint8_t cached = e.val;
+                if (do_verify) {
+                    const uint8_t van = orig_fn(bp, country);
+                    if (ts) ++ts->verify_checks;
                     if ((cached != 0u) != (van != 0u)) {
-                        ++ts->verify_mismatches;
+                        if (ts) ++ts->verify_mismatches;
                         if (g_s4a.verify_logs_emitted.fetch_add(1u, std::memory_order_relaxed) < 20u) {
-                            s4a_logf("OPT_S4_AI VERIFY MISMATCH [S4A2b BypassCanUse]: bp_idx=%u fast=%u van=%u",
-                                     bp_idx, cached, van);
+                            const uint32_t bp_idx = (*reinterpret_cast<const uint32_t*>(bp_b + s4_ai_rva::kBypassHandleOff)) & 0x00FFFFFFu;
+                            s4a_logf("OPT_S4_AI VERIFY MISMATCH [S4A2b BypassCanUse mode=%u]: bp_idx=%u fast=%u van=%u",
+                                     target_mode, bp_idx, cached, van);
                         }
                     }
+                    return van;
                 }
                 return cached;
             }
-            const uint8_t val = g_s4a.orig_bypass_can_use(bp, country) != 0u ? 1u : 0u;
-            bc.slot_gen[bp_idx] = bc.gen;
-            bc.slot_val[bp_idx] = val;
-            return val;
+            replace_idx = idx;
+            break;
+        }
+        if (stale_idx == UINT32_MAX &&
+            ((e.mode == kBpCacheModeAiEpoch && (!in_ai || e.epoch != ai_epoch)) ||
+             (e.mode == kBpCacheModeSearchScope && (search_depth == 0u || e.epoch != search_epoch))))
+        {
+            stale_idx = idx;
         }
     }
-    return g_s4a.orig_bypass_can_use(bp, country);
+
+    const uint8_t val = (orig_fn(bp, country) != 0u) ? 1u : 0u;
+    uint32_t dst_idx = replace_idx;
+    if (dst_idx == UINT32_MAX) dst_idx = empty_idx;
+    if (dst_idx == UINT32_MAX) dst_idx = stale_idx;
+    if (dst_idx == UINT32_MAX) {
+        dst_idx = (h0 + ((cache->evict_rr++) & (S4AiBypassCache::kMaxProbe - 1u))) & S4AiBypassCache::kTableMask;
+    }
+
+    S4AiBypassCacheEntry& out = cache->entries[dst_idx];
+    out.bp          = bp;
+    out.country     = country;
+    out.epoch       = target_epoch;
+    out.bp_sig0     = bp_sig0;
+    out.bp_sig1     = bp_sig1;
+    out.country_sig = country_sig;
+    out.diplo_sig   = diplo_sig;
+    out.val         = val;
+    out.mode        = target_mode;
+    return val;
+}
+
+inline void fill_live_bypass_env(S4AiBypassEnv& env) noexcept {
+    const uint8_t* const gs = read_global_ptr(s4_ai_rva::kGameStatePtr);
+    env.date_days             = gs ? *reinterpret_cast<const volatile uint32_t*>(gs + s4_ai_rva::kGameStateDateDaysOff)  : 0u;
+    env.date_ticks            = gs ? *reinterpret_cast<const volatile uint32_t*>(gs + s4_ai_rva::kGameStateDateTicksOff) : 0u;
+    env.gal_pool              = read_global_ptr(s4_ai_rva::kGalObjPoolPtr);
+    env.null_gal              = read_global_ptr(s4_ai_rva::kNullGalObjPtr);
+    env.country_pool          = read_global_ptr(s4_ai_rva::kCountryPoolPtr);
+    env.null_country          = read_global_ptr(s4_ai_rva::kNullCountryPtr);
+    env.mega_pool             = read_global_ptr(s4_ai_rva::kMegaPoolPtr);
+    env.null_mega             = read_global_ptr(s4_ai_rva::kNullMegaPtr);
+    env.null_relation         = read_global_ptr(s4_ai_rva::kNullRelationPtr);
+    env.null_diplo_obj        = read_global_ptr(s4_ai_rva::kNullCountryDiploPtr);
+    env.use_trig_table        = (g_s4a.trig_vtables_indexed > 0u);
+    env.allow_mock_tech_prereq = false;
+}
+
+inline uint8_t bypass_can_use_cached(const void* bp, const void* country, S4AiThreadSlot* slot, bool in_ai, uint64_t ai_epoch) noexcept {
+    S4AiThreadStats* const ts = slot ? &slot->stats : &g_s4a.overflow_stats;
+    S4AiBypassEnv env{};
+    fill_live_bypass_env(env);
+    S4AiBypassCache* cache = (slot && ensure_bypass_cache(slot)) ? &slot->bypass_cache : nullptr;
+    const bool do_verify   = (slot != nullptr) && should_verify_sample(slot);
+    return bypass_can_use_cached_core(
+        bp,
+        country,
+        cache,
+        env,
+        in_ai,
+        ai_epoch,
+        slot ? slot->search_depth : 0u,
+        slot ? slot->search_epoch : 0u,
+        g_s4a.orig_bypass_can_use,
+        do_verify,
+        ts);
 }
 
 uint8_t __fastcall detour_bypass_can_country_use(const void* bp, const void* country) {
@@ -891,6 +1510,7 @@ int64_t* __fastcall detour_ai_find_safe_path(
     S4AiThreadSlot* slot = nullptr;
     S4AiThreadStats* const ts = get_thread_stats(&slot);
     ++ts->safepath_calls;
+    SearchScopeGuard scope_guard(slot);
 
     const uint8_t* const gal_pool = read_global_ptr(s4_ai_rva::kGalObjPoolPtr);
     const uint8_t* const null_gal = read_global_ptr(s4_ai_rva::kNullGalObjPtr);
@@ -1317,6 +1937,7 @@ int64_t* fleet_find_path_impl(
     S4AiThreadSlot* slot = nullptr;
     S4AiThreadStats* const ts = get_thread_stats(&slot);
     ++ts->fleetpath_calls;
+    SearchScopeGuard scope_guard(slot);
 
     const uint8_t* const gal_pool = read_global_ptr(s4_ai_rva::kGalObjPoolPtr);
     const uint8_t* const null_gal = read_global_ptr(s4_ai_rva::kNullGalObjPtr);
@@ -1356,6 +1977,7 @@ int64_t* fleet_find_path_impl(
 
     uint64_t ctx_words[4]{};
     std::memcpy(ctx_words, ctx, sizeof(ctx_words));
+    const uint64_t effective_fleet = s4_ai_fleet_effective_key(kVariant, ctx_words);
     const auto* const extra_b   = static_cast<const uint8_t*>(extra);
     const void* const extra_ptr = *reinterpret_cast<void* const*>(extra_b + 0x00);
     const uint32_t    extra_u32 = *reinterpret_cast<const uint32_t*>(extra_b + 0x08);
@@ -1374,7 +1996,7 @@ int64_t* fleet_find_path_impl(
         sc->res_num_sys      == num_sys &&
         sc->res_src_idx      == src_idx &&
         sc->res_src_sys      == src_sys &&
-        sc->res_ctx_words[0] == ctx_words[0] &&
+        sc->res_ctx_words[0] == effective_fleet &&
         sc->res_ctx_words[1] == ctx_words[1] &&
         sc->res_ctx_words[2] == ctx_words[2] &&
         sc->res_ctx_words[3] == ctx_words[3] &&
@@ -1432,7 +2054,10 @@ int64_t* fleet_find_path_impl(
         sc->res_num_sys      = num_sys;
         sc->res_src_idx      = src_idx;
         sc->res_src_sys      = src_sys;
-        std::memcpy(sc->res_ctx_words, ctx_words, sizeof(ctx_words));
+        sc->res_ctx_words[0] = effective_fleet;
+        sc->res_ctx_words[1] = ctx_words[1];
+        sc->res_ctx_words[2] = ctx_words[2];
+        sc->res_ctx_words[3] = ctx_words[3];
         sc->res_extra_ptr    = extra_ptr;
         sc->res_extra_u32    = extra_u32;
         sc->paused_node      = -1;
@@ -1778,6 +2403,10 @@ inline const TrigVtableEntry* trig_vt_lookup(uintptr_t vt) noexcept {
     return nullptr;
 }
 
+inline const TrigVtableEntry* trig_vt_lookup_fwd(uintptr_t vt) noexcept {
+    return trig_vt_lookup(vt);
+}
+
 bool trig_vt_insert(uintptr_t vt, uint64_t mask, TriggerEvalFn eval_fn, uint8_t kind) noexcept {
     uint32_t idx = trig_vt_hash(vt);
     for (uint32_t p = 0u; p < 32u; ++p) {
@@ -1874,10 +2503,45 @@ void build_trigger_vtable_index(uintptr_t exe_base) noexcept {
     }
 }
 
-// Issue #2 UAF-Child Sanitizer for CCompositeTrigger::CheckSynchronized (vt[25] = +0xC8):
+// Cold-path executable-image validator: ONLY called when `vt` already passed
+// `.rdata` bounds + CTrigger vtable signature checks, yet a virtual slot points
+// outside stellaris.exe's `.text` (e.g. a third-party DLL patched a vtable slot).
+static bool is_exec_image_code_ptr(uintptr_t fn_va) noexcept {
+    if (fn_va < 0x10000u) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(fn_va), &mbi, sizeof(mbi)) == 0u) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE) {
+        return false;
+    }
+    constexpr DWORD kExecMask =
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return (mbi.Protect & kExecMask) != 0u && (mbi.Protect & PAGE_GUARD) == 0u;
+}
+
+static bool is_valid_trigger_vtable_fn(
+    uintptr_t fn_va,
+    uintptr_t text_lo,
+    uintptr_t text_hi,
+    uintptr_t whitelisted_va) noexcept
+{
+    if (fn_va == 0u) return false;
+    if (whitelisted_va != 0u && fn_va == whitelisted_va) return true;
+    if (text_lo == 0u) return true;
+    if (fn_va >= text_lo && fn_va < text_hi) return true;
+    return is_exec_image_code_ptr(fn_va);
+}
+
+// Issue #2 & #10 UAF-Trigger Validator for CCompositeTrigger::CheckSynchronized (vt[25] = +0xC8)
+// and CTriggerManager::ValidateAllTriggers (0x003dba80 calling vt[12] = +0x60):
 // Vanilla Stellaris can leave a freed child CTrigger* inside a parent's m_children array when
-// heavy script mods fail macro/trigger resolution. Under Win32 LFH, [child+0] kept &CTrigger::vftable;
-// under mimalloc, mi_free writes the intrusive free-list pointer into [child+0], faulting at 0x3DE366.
+// heavy script mods fail macro/trigger resolution, and CTriggerManager::ResolveAllTriggers (0x003dbaf0)
+// swaps m_PendingTriggers ([mgr+0x30]) into a local table before calling vt[13] (+0x68), so triggers
+// deleted during resolution cannot unregister from that local table and are copied dead into
+// m_ResolvedTriggers ([mgr+0x10]). Under Win32 LFH, [trig+0] retained &CObject::vftable (0x02529540,
+// whose vt[12] is `ret 0`); under mimalloc, mi_free overwrites [trig+0] with the intrusive free-list
+// pointer, faulting at 0x003de366 (vt[25]) or 0x003dbacb (vt[12]).
 static bool seh_probe_live_trigger_ptr(
     const void* child,
     uintptr_t   rdata_lo,
@@ -1886,7 +2550,8 @@ static bool seh_probe_live_trigger_ptr(
     uintptr_t   text_hi,
     uintptr_t   va_eval,
     uintptr_t   va_chk,
-    uintptr_t   va_guard_sync) noexcept
+    uintptr_t   va_guard_sync,
+    bool        check_slot12 = false) noexcept
 {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(child);
     if (addr == 0u || (addr & 7u) != 0u) return false;
@@ -1901,8 +2566,9 @@ static bool seh_probe_live_trigger_ptr(
             return false;
         }
         if (text_lo != 0u) {
-            if (vq[3] < text_lo || vq[3] >= text_hi) return false;
-            if (vq[25] != va_guard_sync && (vq[25] < text_lo || vq[25] >= text_hi)) return false;
+            if (!is_valid_trigger_vtable_fn(vq[3], text_lo, text_hi, 0u)) return false;
+            if (!is_valid_trigger_vtable_fn(vq[25], text_lo, text_hi, va_guard_sync)) return false;
+            if (check_slot12 && !is_valid_trigger_vtable_fn(vq[12], text_lo, text_hi, 0u)) return false;
         }
         // Abstract base ~CTrigger::vftable sets both pure-virtual slots vt[3] (EvalImpl)
         // and vt[14] (GetAllowedScopeMask) to _purecall.
@@ -1915,6 +2581,99 @@ static bool seh_probe_live_trigger_ptr(
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
+    }
+}
+
+// Narrow SEH filter for CTriggerManager::ValidateAllTriggers (0x003dba80):
+// ONLY catches EXCEPTION_ACCESS_VIOLATION inside the pure read-only leaf helper
+// CEventTarget::IsValidChain (0x003e7a40..0x003e7da0, zero locks / zero stack allocs),
+// which 34 CTrigger::vt[12] methods call on an embedded CEventTarget chain. Any other
+// exception or fault address propagates untouched (EXCEPTION_CONTINUE_SEARCH).
+static int seh_filter_et_chain_uaf(
+    EXCEPTION_POINTERS* ep,
+    uintptr_t           et_lo,
+    uintptr_t           et_hi,
+    uintptr_t*          out_fault_ip) noexcept
+{
+    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const uintptr_t ip = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+    if (out_fault_ip) *out_fault_ip = ip;
+    if (et_lo != 0u && ip >= et_lo && ip < et_hi) {
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static bool seh_call_trigger_validate_slot12(
+    void*      trig,
+    uintptr_t  fn_va,
+    uintptr_t  et_lo,
+    uintptr_t  et_hi,
+    uintptr_t* out_fault_ip) noexcept
+{
+    using TriggerValidateFn = void (__fastcall*)(void*);
+    __try {
+        reinterpret_cast<TriggerValidateFn>(fn_va)(trig);
+        return true;
+    } __except (seh_filter_et_chain_uaf(GetExceptionInformation(), et_lo, et_hi, out_fault_ip)) {
+        return false;
+    }
+}
+
+uint8_t __fastcall hk_composite_check_synchronized(void* self) noexcept;
+
+// S4A6d: Guarded CTriggerManager::ValidateAllTriggers (0x003dba80)
+// Faithfully replicates 0x003dba80..0x003dbae9 over m_ResolvedTriggers ([mgr+0x10]) while
+// skipping freed/invalid CTrigger* pointers left behind by 0x003dbaf0 (without mutating
+// Robin-Hood probe chains) and guarding leaf CEventTarget::IsValidChain UAF faults.
+void __fastcall detour_trigger_mgr_validate(void* mgr) noexcept {
+    if (!mgr) return;
+    const auto* const mb = static_cast<const uint8_t*>(mgr);
+    uint8_t* const buckets = *reinterpret_cast<uint8_t* const*>(mb + s4_ai_rva::kTrigMgrResolvedDataOff);
+    if (!buckets) return;
+
+    const int32_t mask  = *reinterpret_cast<const int32_t*>(mb + s4_ai_rva::kTrigMgrResolvedMaskOff);
+    const uint8_t extra = mb[s4_ai_rva::kTrigMgrResolvedExtraOff];
+    const int64_t end_slots = static_cast<int64_t>(mask) + static_cast<int64_t>(extra) + 1LL;
+    if (end_slots <= 0) return;
+
+    uint8_t* const end = buckets + end_slots * static_cast<int64_t>(s4_ai_rva::kTrigMgrBucketStride);
+    const uintptr_t guard_va = reinterpret_cast<uintptr_t>(&hk_composite_check_synchronized);
+    const uintptr_t et_lo = (g_s4a.exe_base != 0u) ? (g_s4a.exe_base + s4_ai_rva::kEventTargetChainCheckLo) : 0u;
+    const uintptr_t et_hi = (g_s4a.exe_base != 0u) ? (g_s4a.exe_base + s4_ai_rva::kEventTargetChainCheckHi) : 0u;
+
+    for (uint8_t* p = buckets; p < end; p += s4_ai_rva::kTrigMgrBucketStride) {
+        if (p[s4_ai_rva::kTrigMgrBucketActiveOff] == 0u) continue;
+        void* const trig = *reinterpret_cast<void* const*>(p + s4_ai_rva::kTrigMgrBucketPtrOff);
+        if (!seh_probe_live_trigger_ptr(
+                trig, g_s4a.rdata_lo, g_s4a.rdata_hi, g_s4a.text_lo, g_s4a.text_hi,
+                g_s4a.va_trigger_eval, g_s4a.va_trigger_chk_scope, guard_va, true))
+        {
+            const uint32_t n = g_s4a.uaf_mgr_triggers_skipped.fetch_add(1u, std::memory_order_relaxed);
+            if (n < 16u) {
+                s4a_logf("OPT_S4_AI: skipped invalid/freed CTrigger* %p in CTriggerManager::ValidateAllTriggers",
+                         trig);
+            }
+            continue;
+        }
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(trig);
+        const uintptr_t fn_va = reinterpret_cast<const uintptr_t*>(vt)[12]; // +0x60 Validate
+        uintptr_t fault_ip = 0u;
+        if (!seh_call_trigger_validate_slot12(trig, fn_va, et_lo, et_hi, &fault_ip)) {
+            const uint32_t n = g_s4a.uaf_validate_av_caught.fetch_add(1u, std::memory_order_relaxed);
+            if (n < 16u) {
+                const uint64_t fault_rva = (g_s4a.exe_base != 0u && fault_ip >= g_s4a.exe_base)
+                                               ? static_cast<uint64_t>(fault_ip - g_s4a.exe_base)
+                                               : 0ULL;
+                s4a_logf("OPT_S4_AI: caught UAF AV at %p (rva=0x%llx) inside CTrigger::Validate for trig=%p",
+                         reinterpret_cast<void*>(fault_ip),
+                         static_cast<unsigned long long>(fault_rva),
+                         trig);
+            }
+        }
     }
 }
 
@@ -2349,6 +3108,79 @@ uint8_t __fastcall detour_or_trigger_eval(void* trig, void* scope) {
 // ============================================================================
 // Pure Exported Core Implementations (shared directly with test_s4_ai.cpp)
 // ============================================================================
+
+bool S4AiBypassCache::init_heap() noexcept {
+    if (entries) return true;
+    void* mem = VirtualAlloc(
+        nullptr,
+        static_cast<size_t>(kTableSize) * sizeof(S4AiBypassCacheEntry),
+        MEM_COMMIT | MEM_RESERVE,
+        PAGE_READWRITE);
+    if (!mem) return false;
+    entries = static_cast<S4AiBypassCacheEntry*>(mem);
+    evict_rr = 0u;
+    type_rr  = 0u;
+    std::memset(type_cache, 0, sizeof(type_cache));
+    return true;
+}
+
+void S4AiBypassCache::free_heap() noexcept {
+    if (entries) {
+        VirtualFree(entries, 0, MEM_RELEASE);
+        entries = nullptr;
+    }
+    evict_rr = 0u;
+    type_rr  = 0u;
+    std::memset(type_cache, 0, sizeof(type_cache));
+}
+
+void S4AiBypassCache::clear() noexcept {
+    if (entries) {
+        std::memset(entries, 0, static_cast<size_t>(kTableSize) * sizeof(S4AiBypassCacheEntry));
+    }
+    evict_rr = 0u;
+    type_rr  = 0u;
+    std::memset(type_cache, 0, sizeof(type_cache));
+}
+
+uint8_t s4_ai_bypass_can_use_eval(
+    const void*           bp,
+    const void*           country,
+    S4AiBypassCache&      cache,
+    const S4AiBypassEnv&  env,
+    bool                  in_ai,
+    uint64_t              ai_epoch,
+    uint32_t              search_depth,
+    uint64_t              search_epoch,
+    S4AiBypassOrigFn      orig_fn,
+    uint64_t*             out_total_calls,
+    uint64_t*             out_total_hits,
+    uint64_t*             out_cross_hits,
+    uint64_t*             out_scope_hits) noexcept
+{
+    return bypass_can_use_cached_core(
+        bp,
+        country,
+        &cache,
+        env,
+        in_ai,
+        ai_epoch,
+        search_depth,
+        search_epoch,
+        orig_fn,
+        false,
+        nullptr,
+        out_total_calls,
+        out_total_hits,
+        out_cross_hits,
+        out_scope_hits);
+}
+
+uint64_t s4_ai_fleet_effective_key(uint8_t variant, const uint64_t ctx_words[4]) noexcept {
+    if (!ctx_words) return 0ULL;
+    const uint32_t ctx_flags = static_cast<uint32_t>(ctx_words[3] >> 32);
+    return (variant == 0u && (((ctx_flags >> 6) & 1u) != 0u)) ? ctx_words[0] : 0ULL;
+}
 
 bool s4_ai_cpu_supports_avx2() noexcept {
     int info[4] = {};
@@ -2972,6 +3804,125 @@ bool s4_ai_run_trigger_dispatch_selftest() {
     MockTrig sync_parent{}; sync_parent.vt = vt_comp_patched; sync_parent.children_80 = sync_kids; sync_parent.count_8c = 4;
     const uint8_t sync_ok = hk_composite_check_synchronized(&sync_parent);
 
+    // Issue #10 CTriggerManager::ValidateAllTriggers (0x003dba80) UAF-guard tests:
+    // Verify dead/freed/abstract/corrupt triggers in m_ResolvedTriggers ([mgr+0x10]) are skipped
+    // without mutating Robin-Hood hash buckets, live triggers (incl. patched vt[25] & foreign
+    // MEM_IMAGE executable vt[12]) are invoked, and narrow leaf-AV filtering works accurately.
+    static int s_mgr_val_calls = 0;
+    s_mgr_val_calls = 0;
+    auto stub_validate_ok = [](void*) -> void { ++s_mgr_val_calls; };
+    auto stub_validate_av = [](void*) -> void {
+        volatile uint8_t* bad = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(0x198u));
+        (void)*bad; // intentional AV inside stub_validate_av code range
+    };
+    auto stub_purecall_like = [](void*) -> uint8_t {
+        // Non-constant prologue so s4_ai_decode_scope_mask_stub rejects it (simulates _purecall)
+        volatile int x = s_mgr_val_calls;
+        return static_cast<uint8_t>(x & 1);
+    };
+
+    const uintptr_t val_ok_va = reinterpret_cast<uintptr_t>(static_cast<void (__fastcall*)(void*)>(stub_validate_ok));
+    uintptr_t       val_av_va = reinterpret_cast<uintptr_t>(static_cast<void (__fastcall*)(void*)>(stub_validate_av));
+    if (*reinterpret_cast<const uint8_t*>(val_av_va) == 0xE9u) {
+        int32_t rel = 0;
+        std::memcpy(&rel, reinterpret_cast<const void*>(val_av_va + 1u), sizeof(rel));
+        val_av_va = static_cast<uintptr_t>(static_cast<intptr_t>(val_av_va + 5u) + rel);
+    }
+    const uintptr_t pure_va   = reinterpret_cast<uintptr_t>(static_cast<uint8_t (__fastcall*)(void*)>(stub_purecall_like));
+
+    // Live trigger whose vt[12] is an executable MEM_IMAGE function OUTSIDE [fake_text_lo, fake_text_hi)
+    vt_comp_leaf[12]    = reinterpret_cast<void*>(val_ok_va);
+    vt_comp_patched[12] = reinterpret_cast<void*>(val_ok_va);
+
+    // Abstract ~CTrigger-like vtable: vt[3] == vt[14] == _purecall
+    void* vt_abstract[26]{};
+    std::memcpy(vt_abstract, vt_comp_leaf, sizeof(vt_abstract));
+    vt_abstract[3]  = reinterpret_cast<void*>(pure_va);
+    vt_abstract[14] = reinterpret_cast<void*>(pure_va);
+    MockTrig abstract_trig{}; abstract_trig.vt = vt_abstract;
+
+    // Non-executable stack data pointer in vt[12] must be REJECTED by is_exec_image_code_ptr
+    uint64_t non_exec_data = 0x9090909090909090ULL;
+    void* vt_bad_slot12[26]{};
+    std::memcpy(vt_bad_slot12, vt_comp_leaf, sizeof(vt_bad_slot12));
+    vt_bad_slot12[12] = &non_exec_data;
+    MockTrig bad_slot12_trig{}; bad_slot12_trig.vt = vt_bad_slot12;
+
+    // Corrupted/dangling non-canonical vtable pointer (simulates XOR-encoded mimalloc freelist ptr)
+    MockTrig corrupt_vt_trig{};
+    corrupt_vt_trig.vt = reinterpret_cast<void**>(static_cast<uintptr_t>(0xDEAD000000001230ULL));
+
+    // Mock Robin-Hood hash bucket layout matching 0x003dba80 (16 bytes/slot: +4 active, +8 CTrigger*)
+    struct MockBucket {
+        uint32_t hash;
+        uint8_t  active;
+        uint8_t  pad[3];
+        void*    trig;
+    };
+    static_assert(sizeof(MockBucket) == 16, "MockBucket must be 16 bytes");
+    struct MockTrigMgr {
+        uint8_t     pad0[0x10];
+        MockBucket* buckets;    // +0x10
+        int32_t     count;      // +0x18
+        int32_t     mask;       // +0x1c
+        uint8_t     extra;      // +0x20
+        uint8_t     pad1[7];
+    };
+
+    // 1. Empty manager (mask=0, extra=0, slot[0].active=0, slot[1].active=0xFF sentinel)
+    MockBucket empty_buckets[2] = {
+        { 0u, 0u, {}, nullptr },
+        { 0u, 0xFFu, {}, &sync_live } // sentinel at end MUST NOT be visited
+    };
+    MockTrigMgr empty_mgr{};
+    empty_mgr.buckets = empty_buckets;
+    empty_mgr.count   = 0;
+    empty_mgr.mask    = 0;
+    empty_mgr.extra   = 0u;
+    detour_trigger_mgr_validate(&empty_mgr);
+    const bool mgr_empty_ok = (s_mgr_val_calls == 0);
+
+    // 2. Mixed manager with empty, nullptr, freed(vt=0), corrupt_vt, abstract, bad_slot12, and 2 live triggers
+    MockBucket mixed_buckets[10] = {
+        { 0u, 0u,    {}, &sync_live },       // empty slot (active==0) -> skipped
+        { 1u, 1u,    {}, nullptr },          // null ptr -> skipped
+        { 2u, 1u,    {}, &freed_child },     // mi_free zeroed vt -> skipped
+        { 3u, 1u,    {}, &corrupt_vt_trig }, // invalid vt -> skipped
+        { 4u, 1u,    {}, &abstract_trig },   // ~CTrigger abstract vt -> skipped
+        { 5u, 1u,    {}, &bad_slot12_trig }, // non-exec vt[12] -> skipped
+        { 6u, 1u,    {}, &sync_live },       // live #1 -> called
+        { 7u, 1u,    {}, &sync_nested_comp },// live #2 (patched vt[25]) -> called
+        { 8u, 0u,    {}, nullptr },          // empty
+        { 9u, 0xFFu, {}, &sync_live }        // sentinel at end (idx 9 = mask 7 + extra 1 + 1) -> NOT visited
+    };
+    MockTrigMgr mixed_mgr{};
+    mixed_mgr.buckets = mixed_buckets;
+    mixed_mgr.count   = 7;
+    mixed_mgr.mask    = 7;
+    mixed_mgr.extra   = 1u;
+    detour_trigger_mgr_validate(&mixed_mgr);
+    // Bucket active flags must remain completely unmodified (preserves Robin-Hood probe chains!)
+    const bool mgr_mixed_ok = (s_mgr_val_calls == 2) &&
+                              (mixed_buckets[2].active == 1u) &&
+                              (mixed_buckets[3].active == 1u);
+
+    // 3. Laser-targeted leaf-AV SEH test: catches AV inside [et_lo, et_hi), continues search outside
+    uintptr_t caught_ip = 0u;
+    const bool av_caught = !seh_call_trigger_validate_slot12(
+        &sync_live, val_av_va, val_av_va, val_av_va + 256u, &caught_ip);
+    const bool av_ip_ok = av_caught && (caught_ip >= val_av_va && caught_ip < val_av_va + 256u);
+
+    EXCEPTION_RECORD fake_er{};
+    fake_er.ExceptionCode    = EXCEPTION_ACCESS_VIOLATION;
+    fake_er.ExceptionAddress = reinterpret_cast<PVOID>(val_av_va + 0x2000u); // outside [et_lo, et_hi)
+    EXCEPTION_POINTERS fake_ep{ &fake_er, nullptr };
+    const bool filter_outside_pass =
+        (seh_filter_et_chain_uaf(&fake_ep, val_av_va, val_av_va + 256u, nullptr) == EXCEPTION_CONTINUE_SEARCH);
+    fake_er.ExceptionCode    = EXCEPTION_INT_DIVIDE_BY_ZERO;
+    fake_er.ExceptionAddress = reinterpret_cast<PVOID>(val_av_va + 4u);
+    const bool filter_non_av_pass =
+        (seh_filter_et_chain_uaf(&fake_ep, val_av_va, val_av_va + 256u, nullptr) == EXCEPTION_CONTINUE_SEARCH);
+
     // Restore global state
     std::memcpy(g_s4a.trig_table, saved_tbl.data(), sizeof(g_s4a.trig_table));
     g_s4a.orig_trigger_eval    = saved_orig_eval;
@@ -2989,6 +3940,11 @@ bool s4_ai_run_trigger_dispatch_selftest() {
            sync_parent.count_8c == 2 &&
            sync_kids[0] == &sync_nested_comp &&
            sync_kids[1] == &sync_live &&
+           mgr_empty_ok &&
+           mgr_mixed_ok &&
+           av_ip_ok &&
+           filter_outside_pass &&
+           filter_non_av_pass &&
            ctx.scope_override_calls == 1 &&
            ctx.orig_base_calls == 1 &&
            leaf_t1.leaf_calls == 2 &&
@@ -3039,8 +3995,10 @@ S4AiStatsSnapshot get_opt_s4_ai_stats() {
         s.safepath_resumed       += ts.safepath_resumed;
         s.safepath_fresh         += ts.safepath_fresh;
         s.safepath_fallbacks     += ts.safepath_fallbacks;
-        s.bypass_canuse_calls    += ts.bypass_canuse_calls;
-        s.bypass_canuse_hits     += ts.bypass_canuse_hits;
+        s.bypass_canuse_calls      += ts.bypass_canuse_calls;
+        s.bypass_canuse_hits       += ts.bypass_canuse_hits;
+        s.bypass_canuse_cross_hits += ts.bypass_canuse_cross_hits;
+        s.bypass_canuse_scope_hits += ts.bypass_canuse_scope_hits;
 
         s.fleetpath_calls        += ts.fleetpath_calls;
         s.fleetpath_cache_hits   += ts.fleetpath_cache_hits;
@@ -3101,19 +4059,37 @@ OptModuleResult init_opt_s4_ai(const MtContext& ctx) {
     }
 
     if (uaf_guard_only) {
-        g_s4a.exe_base         = ctx.exe_base;
-        g_s4a.log_fn           = ctx.log_fn;
-        g_s4a.enabled          = true;
-        g_s4a.enable_uaf_guard = true;
+        g_s4a.exe_base                 = ctx.exe_base;
+        g_s4a.log_fn                   = ctx.log_fn;
+        g_s4a.enabled                  = true;
+        g_s4a.enable_uaf_guard         = true;
+        g_s4a.hooks_ok                 = 0;
+        g_s4a.hooks_failed             = 0;
+        g_s4a.trig_mgr_validate_hooked = false;
         build_trigger_vtable_index(ctx.exe_base);
         install_composite_check_sync_guard();
-        g_s4a.installed  = (g_s4a.check_sync_vt_patched > 0u);
+        if (g_s4a.check_sync_vt_patched > 0u) {
+            ++g_s4a.hooks_ok;
+        }
+        const S4AiVerifyEntry& ve = kS4AiVerifyTable[13];
+        if (mts_install_detour(ve.name, ctx.exe_base + ve.rva,
+                               reinterpret_cast<void*>(&detour_trigger_mgr_validate),
+                               reinterpret_cast<void**>(&g_s4a.orig_trigger_mgr_validate),
+                               ve.expected_bytes, ve.len))
+        {
+            g_s4a.trig_mgr_validate_hooked = true;
+            ++g_s4a.hooks_ok;
+        } else {
+            ++g_s4a.hooks_failed;
+        }
+        g_s4a.installed  = (g_s4a.check_sync_vt_patched > 0u || g_s4a.trig_mgr_validate_hooked);
         res.enabled      = true;
         res.installed    = g_s4a.installed;
-        res.hooks_ok     = g_s4a.check_sync_vt_patched > 0u ? 1u : 0u;
-        res.hooks_failed = 0u;
+        res.hooks_ok     = g_s4a.hooks_ok;
+        res.hooks_failed = g_s4a.hooks_failed;
         std::snprintf(res.summary, sizeof(res.summary),
-                      "S4A=0 uaf_guard=1(vt25=%u)", g_s4a.check_sync_vt_patched);
+                      "S4A=0 uaf_guard=1(vt25=%u mgr=%d)",
+                      g_s4a.check_sync_vt_patched, g_s4a.trig_mgr_validate_hooked ? 1 : 0);
         return res;
     }
 
@@ -3174,11 +4150,8 @@ OptModuleResult init_opt_s4_ai(const MtContext& ctx) {
     g_s4a.fn_calc_sys_dist        = reinterpret_cast<CalcSystemDistFn>(base + s4_ai_rva::kCalcSystemDistance);
 
     // IMPORTANT: Build S4A6 trigger vtable index BEFORE installing any detours so .text/.rdata are untouched!
-    if (g_s4a.enable_trigger || g_s4a.enable_uaf_guard) {
+    if (g_s4a.enable_trigger || g_s4a.enable_uaf_guard || g_s4a.enable_safepath || g_s4a.enable_fleetpath) {
         build_trigger_vtable_index(base);
-    }
-    if (g_s4a.enable_uaf_guard) {
-        install_composite_check_sync_guard();
     }
 
     auto install_detour_idx = [&](size_t idx, void* detour_fn, void** out_orig) -> bool {
@@ -3190,6 +4163,14 @@ OptModuleResult init_opt_s4_ai(const MtContext& ctx) {
         ++g_s4a.hooks_failed;
         return false;
     };
+
+    if (g_s4a.enable_uaf_guard) {
+        install_composite_check_sync_guard();
+        g_s4a.trig_mgr_validate_hooked = install_detour_idx(
+            13,
+            reinterpret_cast<void*>(&detour_trigger_mgr_validate),
+            reinterpret_cast<void**>(&g_s4a.orig_trigger_mgr_validate));
+    }
 
     // S4A1: WorkerPopOrWait Sentinel Spin-Backoff
     if (g_s4a.enable_sentinel) {
@@ -3265,7 +4246,7 @@ OptModuleResult init_opt_s4_ai(const MtContext& ctx) {
 
     std::snprintf(
         res.summary, sizeof(res.summary),
-        "S4A1=%d S4A2=%d S4A3=%d S4A4=%d S4A5=%d(avx2=%d) S4A6=%d(vt=%u) ver=%u",
+        "S4A1=%d S4A2=%d S4A3=%d S4A4=%d S4A5=%d(avx2=%d) S4A6=%d(vt=%u uaf=%d/%d) ver=%u",
         g_s4a.enable_sentinel  ? 1 : 0,
         g_s4a.enable_safepath  ? 1 : 0,
         g_s4a.enable_fleetpath ? 1 : 0,
@@ -3274,6 +4255,8 @@ OptModuleResult init_opt_s4_ai(const MtContext& ctx) {
         g_s4a.has_avx2         ? 1 : 0,
         g_s4a.enable_trigger   ? 1 : 0,
         g_s4a.trig_vtables_indexed,
+        g_s4a.check_sync_vt_patched > 0u ? 1 : 0,
+        g_s4a.trig_mgr_validate_hooked ? 1 : 0,
         g_s4a.verify_every);
     return res;
 }
@@ -3289,8 +4272,9 @@ void shutdown_opt_s4_ai(bool process_terminating) {
     for (uint32_t i = 0u; i < lim; ++i) {
         S4AiThreadSlot* const slot = g_s4a.slots[i].exchange(nullptr, std::memory_order_acq_rel);
         if (slot) {
-            if (slot->safepath_sc)  VirtualFree(slot->safepath_sc,  0, MEM_RELEASE);
-            if (slot->fleetpath_sc) VirtualFree(slot->fleetpath_sc, 0, MEM_RELEASE);
+            if (slot->safepath_sc)          VirtualFree(slot->safepath_sc,  0, MEM_RELEASE);
+            if (slot->fleetpath_sc)         VirtualFree(slot->fleetpath_sc, 0, MEM_RELEASE);
+            slot->bypass_cache.free_heap();
             VirtualFree(slot, 0, MEM_RELEASE);
         }
     }
@@ -3335,6 +4319,8 @@ void append_opt_s4_ai_json(char* buf, size_t buf_cap, size_t* pos) {
         "\"safepath_fallbacks\": %llu, "
         "\"bypass_canuse_calls\": %llu, "
         "\"bypass_canuse_hits\": %llu, "
+        "\"bypass_canuse_cross_hits\": %llu, "
+        "\"bypass_canuse_scope_hits\": %llu, "
         "\"fleetpath_calls\": %llu, "
         "\"fleetpath_cache_hits\": %llu, "
         "\"fleetpath_resumed\": %llu, "
@@ -3381,6 +4367,8 @@ void append_opt_s4_ai_json(char* buf, size_t buf_cap, size_t* pos) {
         static_cast<unsigned long long>(s.safepath_fallbacks),
         static_cast<unsigned long long>(s.bypass_canuse_calls),
         static_cast<unsigned long long>(s.bypass_canuse_hits),
+        static_cast<unsigned long long>(s.bypass_canuse_cross_hits),
+        static_cast<unsigned long long>(s.bypass_canuse_scope_hits),
         static_cast<unsigned long long>(s.fleetpath_calls),
         static_cast<unsigned long long>(s.fleetpath_cache_hits),
         static_cast<unsigned long long>(s.fleetpath_resumed),

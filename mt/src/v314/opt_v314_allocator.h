@@ -54,10 +54,14 @@ struct AllocatorHookSpec {
 struct AllocatorStatsSnapshot {
     bool     enabled                = false;
     bool     installed              = false;
+    bool     eager_commit           = false;
+    bool     purge_decommits        = true;
+    bool     low_mem_host           = false;
     uint32_t hooks_installed        = 0;
     uint32_t hooks_failed           = 0;
     int      mimalloc_version       = 0;
     long     purge_delay_ms         = 0;
+    long     arena_reserve_mb       = 0;
     uint64_t mi_allocs              = 0;
     uint64_t mi_callocs             = 0;
     uint64_t mi_reallocs            = 0;
@@ -91,6 +95,7 @@ AllocatorStatsSnapshot get_opt_allocator_stats();
 OptModuleResult init_opt_allocator(const MtContext& ctx);
 void            shutdown_opt_allocator(bool process_terminating);
 void            append_opt_allocator_json(char* buf, size_t buf_cap, size_t* pos);
+void            opt_allocator_force_purge() noexcept;
 
 // Test helpers used by mt/test/test_v314_alloc_math.cpp to exercise the real detours
 // against live Win32-Heap target functions without launching stellaris.exe.

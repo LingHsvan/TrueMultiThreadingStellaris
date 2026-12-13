@@ -186,6 +186,7 @@ IniLoadResult config_apply_ini_buffer(const char* data, size_t len) {
         for (size_t i = 0; i < entry_count; ++i) {
             if (std::strcmp(entries[i].key, norm_key) == 0) {
                 target_idx = i;
+                ++res.duplicate_keys_overridden;
                 break;
             }
         }
@@ -223,6 +224,15 @@ IniLoadResult config_apply_ini_buffer(const char* data, size_t len) {
 
         if (already_set) {
             ++res.keys_skipped_env;
+            const size_t cur_len = std::strlen(res.skipped_keys_sample);
+            const size_t key_len = std::strlen(e.key);
+            const size_t sep_len = (cur_len > 0) ? 1u : 0u;
+            if (cur_len + sep_len + key_len + 1u < sizeof(res.skipped_keys_sample)) {
+                if (sep_len > 0) {
+                    res.skipped_keys_sample[cur_len] = ',';
+                }
+                std::memcpy(res.skipped_keys_sample + cur_len + sep_len, e.key, key_len + 1u);
+            }
         } else {
             if (SetEnvironmentVariableA(e.key, e.val)) {
                 ++res.keys_loaded;
@@ -293,10 +303,12 @@ IniLoadResult config_load_ini_file(const wchar_t* ini_path) {
     IniLoadResult parsed = config_apply_ini_buffer(buf, total_read);
     HeapFree(heap, 0, buf);
 
-    res.keys_loaded      = parsed.keys_loaded;
-    res.keys_skipped_env = parsed.keys_skipped_env;
-    res.keys_ignored     = parsed.keys_ignored;
-    res.lines_parsed     = parsed.lines_parsed;
+    res.keys_loaded               = parsed.keys_loaded;
+    res.keys_skipped_env          = parsed.keys_skipped_env;
+    res.keys_ignored              = parsed.keys_ignored;
+    res.duplicate_keys_overridden = parsed.duplicate_keys_overridden;
+    res.lines_parsed              = parsed.lines_parsed;
+    std::memcpy(res.skipped_keys_sample, parsed.skipped_keys_sample, sizeof(res.skipped_keys_sample));
 
     SetLastError(saved_gle);
     return res;

@@ -504,6 +504,162 @@ static void test_v314_affinity_planner() {
     CHECK(clamped_lo.effective_cpu_count == 4 && clamped_lo.long_pool_cap == 2, "clamps low SMT=4, bn_cap=2");
     const auto clamped_hi = mts::v314::compute_v314_affinity_plan(false, 128, 10, false, 0xFFULL, 0ULL);
     CHECK(clamped_hi.effective_cpu_count == 60 && clamped_hi.long_pool_cap == 10, "clamps high SMT=60, bn_cap=10");
+
+    // 5D. Stage 7E Cross-Architecture Hybrid P+E & Out-of-the-Box Auto-Tuning Matrix
+    auto make_hybrid = [](uint32_t p_phys, bool p_smt, uint32_t e_phys) -> mts::CpuTopologyInfo {
+        std::vector<mts::CoreEfficiencyEntry> entries;
+        uint32_t bit = 0;
+        for (uint32_t i = 0; i < p_phys; ++i) {
+            const uint64_t m = p_smt ? (3ULL << bit) : (1ULL << bit);
+            bit += p_smt ? 2u : 1u;
+            entries.push_back(mts::CoreEfficiencyEntry{ 0, 1, 0, m });
+        }
+        for (uint32_t i = 0; i < e_phys; ++i) {
+            entries.push_back(mts::CoreEfficiencyEntry{ 0, 0, 0, (1ULL << bit) });
+            bit += 1u;
+        }
+        mts::CpuTopologyInfo t{};
+        t.is_amd_cpu         = false;
+        t.physical_cores     = p_phys + e_phys;
+        t.logical_processors = bit;
+        t.l3_group_count     = 1u;
+        t.vcache_ccd_mask    = (bit < 64u) ? ((1ULL << bit) - 1ULL) : ~0ULL;
+        mts::classify_hybrid_efficiency_tiers(entries.data(), entries.size(), &t);
+        return t;
+    };
+
+    // 5800X3D (8C/16T, single 96 MB L3)
+    {
+        mts::CpuTopologyInfo t{};
+        t.is_amd_cpu                 = true;
+        t.physical_cores             = 8u;
+        t.logical_processors         = 16u;
+        t.l3_group_count             = 1u;
+        t.l3_groups[0].l3_size_bytes = 96ULL * 1024ULL * 1024ULL;
+        t.vcache_ccd_mask            = 0xFFFFull;
+        const auto p = mts::v314::compute_v314_topology_plan(t, true, true, 0, 0, 1);
+        CHECK(p.effective_cpu_count == 12 && p.short_pool_cap == 11 && p.long_pool_cap == 4 &&
+              p.zen_spin_on && p.long_worker_win_prio == THREAD_PRIORITY_BELOW_NORMAL,
+              "v3.14 5800X3D auto: SMT=12 (Short=11, Long=4 @ BELOW_NORMAL), zen_spin=ON");
+    }
+
+    // 7950X3D (16C/32T, asymmetric 96 MB + 32 MB L3)
+    {
+        mts::CpuTopologyInfo t{};
+        t.is_amd_cpu           = true;
+        t.physical_cores       = 16u;
+        t.logical_processors   = 32u;
+        t.l3_group_count       = 2u;
+        t.is_asymmetric_vcache = true;
+        t.vcache_ccd_mask      = 0x0000FFFFull;
+        t.other_ccd_mask       = 0xFFFF0000ull;
+        const auto p = mts::v314::compute_v314_topology_plan(t, true, true, 0, 0, 1);
+        CHECK(p.effective_cpu_count == 16 && p.short_pool_cap == 15 && p.short_vcache_workers == 15u &&
+              p.long_pool_cap == 8 && p.demote_excess_short && p.zen_spin_on,
+              "v3.14 7950X3D auto: SMT=16 (Short=15 on CCD0, Long=8 on CCD1), zen_spin=ON");
+    }
+
+    // 9900X (12C/24T, symmetric 2x 32 MB L3)
+    {
+        mts::CpuTopologyInfo t{};
+        t.is_amd_cpu           = true;
+        t.physical_cores       = 12u;
+        t.logical_processors   = 24u;
+        t.l3_group_count       = 2u;
+        t.is_asymmetric_vcache = false;
+        t.vcache_ccd_mask      = 0x000FFFull;
+        t.other_ccd_mask       = 0xFFF000ull;
+        const auto p = mts::v314::compute_v314_topology_plan(t, true, true, 0, 0, 1);
+        CHECK(p.effective_cpu_count == 16 && p.short_pool_cap == 15 && !p.pin_primary_short &&
+              p.long_pool_cap == 6 && p.zen_spin_on,
+              "v3.14 9900X auto: SMT=16 (Short=15 unpinned across both CCDs, Long=6 on CCD1)");
+    }
+
+    // i7-14700HX (8P/16T + 12E/12T = 20C/28T) & i9-14900K (8P/16T + 16E/16T = 24C/32T)
+    {
+        const auto p_14700hx = mts::v314::compute_v314_topology_plan(make_hybrid(8u, true, 12u), true, true, 0, 0, 1);
+        CHECK(p_14700hx.is_hybrid_pe && p_14700hx.effective_cpu_count == 16 &&
+              p_14700hx.short_pool_cap == 15 && p_14700hx.long_pool_cap == 8 &&
+              p_14700hx.primary_mask == 0x0000FFFFull && p_14700hx.offload_mask == 0x0FFF0000ull &&
+              p_14700hx.pin_primary_short && !p_14700hx.demote_excess_short &&
+              p_14700hx.long_worker_win_prio == THREAD_PRIORITY_BELOW_NORMAL &&
+              !p_14700hx.zen_spin_on && p_14700hx.zen_spin_auto_off,
+              "v3.14 i7-14700HX auto: SMT=16 (Short=15 on P-cores, Long=8 on E-cores @ BELOW_NORMAL), ZEN_SPIN=OFF");
+
+        const auto p_14900k = mts::v314::compute_v314_topology_plan(make_hybrid(8u, true, 16u), true, true, 0, 0, 1);
+        CHECK(p_14900k.effective_cpu_count == 16 && p_14900k.long_pool_cap == 8 &&
+              p_14900k.primary_mask == 0x0000FFFFull && p_14900k.offload_mask == 0xFFFF0000ull,
+              "v3.14 i9-14900K auto: SMT=16 on P-cores, Long=8 on E-cores");
+    }
+
+    // i5-13600K (6P/12T + 8E/8T = 14C/20T)
+    {
+        const auto p_13600k = mts::v314::compute_v314_topology_plan(make_hybrid(6u, true, 8u), true, true, 0, 0, 1);
+        CHECK(p_13600k.effective_cpu_count == 14 && p_13600k.short_pool_cap == 13 &&
+              p_13600k.short_vcache_workers == 11u && !p_13600k.demote_excess_short &&
+              p_13600k.long_pool_cap == 8 && !p_13600k.zen_spin_on,
+              "v3.14 i5-13600K auto: SMT=14 (11 Short on P-cores + 2 unpinned, Long=8 on E-cores)");
+    }
+
+    // Core Ultra 7 265K (8P/8T + 12E/12T) & Core Ultra 7 270K Plus (8P/8T + 16E/16T, non-SMT P-cores)
+    {
+        const auto p_265k = mts::v314::compute_v314_topology_plan(make_hybrid(8u, false, 12u), true, true, 0, 0, 1);
+        CHECK(p_265k.effective_cpu_count == 14 && p_265k.short_pool_cap == 13 &&
+              p_265k.short_vcache_workers == 7u && !p_265k.demote_excess_short &&
+              p_265k.long_pool_cap == 8 && !p_265k.zen_spin_on,
+              "v3.14 Core Ultra 7 265K auto: SMT=14 (7 Short on P + 6 unpinned, Long=8 on E)");
+
+        const auto p_270k = mts::v314::compute_v314_topology_plan(make_hybrid(8u, false, 16u), true, true, 0, 0, 1);
+        CHECK(p_270k.effective_cpu_count == 16 && p_270k.short_pool_cap == 15 &&
+              p_270k.short_vcache_workers == 7u && !p_270k.demote_excess_short &&
+              p_270k.long_pool_cap == 8 && !p_270k.zen_spin_on,
+              "v3.14 Core Ultra 7 270K Plus auto: SMT=16 (7 Short on P + 8 unpinned, Long=8 on E)");
+    }
+
+    // i5-10400F (6C/12T, homogeneous single L3)
+    {
+        mts::CpuTopologyInfo t_10400f{};
+        t_10400f.is_amd_cpu         = false;
+        t_10400f.physical_cores     = 6u;
+        t_10400f.logical_processors = 12u;
+        t_10400f.l3_group_count     = 1u;
+        t_10400f.vcache_ccd_mask    = 0x0FFFull;
+        const auto p = mts::v314::compute_v314_topology_plan(t_10400f, true, true, 0, 0, 1);
+        CHECK(p.effective_cpu_count == 9 && p.short_pool_cap == 8 && p.long_pool_cap == 4 &&
+              !p.zen_spin_on && p.zen_spin_auto_off,
+              "v3.14 i5-10400F auto: SMT=9 (Short=8, Long=4), ZEN_SPIN=1 auto-OFF on Intel");
+    }
+
+    // 5E. Live v3.14 detour execution selftest across Hybrid P+E configurations
+    CHECK(mts::v314::run_v314_scheduler_topology_policy_selftest(),
+          "v3.14 runtime detour selftest: 14700HX, Core Ultra 270K Plus & 13600K worker placement exact");
+
+    // 5F. End-to-end v3.14 init_opt_scheduler + append_opt_scheduler_json telemetry check with auto SMT=0
+    {
+        SetEnvironmentVariableW(L"MTS_OPT_AFFINITY", L"1");
+        SetEnvironmentVariableW(L"MTS_SMT_THREADS", L"0");
+        SetEnvironmentVariableW(L"MTS_OPT_ZEN_SPIN", L"1");
+        mts::MtContext sim_ctx{};
+        sim_ctx.physical_cores     = 6u;
+        sim_ctx.logical_processors = 12u;
+        sim_ctx.l3_group_count     = 1u;
+        sim_ctx.vcache_ccd_mask    = 0x0FFFull;
+        sim_ctx.is_amd_cpu         = false;
+        const mts::OptModuleResult en_res = mts::v314::init_opt_scheduler(sim_ctx);
+        char jbuf[1536] = {};
+        size_t jpos = 0;
+        mts::v314::append_opt_scheduler_json(jbuf, sizeof(jbuf), &jpos);
+        CHECK(en_res.enabled && !en_res.installed &&
+              std::strstr(jbuf, "\"smt\": 9") != nullptr &&
+              std::strstr(jbuf, "\"smt_auto\": true") != nullptr &&
+              std::strstr(jbuf, "\"hybrid_topology\":") != nullptr &&
+              std::strstr(jbuf, "\"auto_gated_off\": true") != nullptr,
+              "v3.14 enabled JSON emits auto SMT=9 (10400F), smt_auto, hybrid_topology, and auto_gated_off");
+        mts::v314::shutdown_opt_scheduler(false);
+        SetEnvironmentVariableW(L"MTS_OPT_AFFINITY", nullptr);
+        SetEnvironmentVariableW(L"MTS_SMT_THREADS", nullptr);
+        SetEnvironmentVariableW(L"MTS_OPT_ZEN_SPIN", nullptr);
+    }
 }
 
 // ============================================================================
@@ -521,12 +677,12 @@ static void test_ttas_live_machine_code() {
     //   - Entry 1 (+8): external loop-back jump directly into 0x0016c340!
     // Stub signature: void __fastcall stub_r8(CRWSpinLock* lock /*rcx*/)
     //   +0..+6:   mov r8, rcx (4C 8B C1); mov r12d, 1 (push r12 first!)
-    // Let's preserve r12 cleanly around the exact 35 bytes from 0x0016c338..0x0016c35b:
+    // Preserve r12 around the synthetic x64 [r8+4] RW-spinlock writer + reader-wait test sequence:
     static const uint8_t kCountryStub[51] = {
         0x41, 0x54,                                     // +0:  push r12
         0x4c, 0x8b, 0xc1,                               // +2:  mov r8, rcx
         0x41, 0xbc, 0x01, 0x00, 0x00, 0x00,             // +5:  mov r12d, 1
-        // --- Exact 35 bytes from stellaris.exe 0x0016c338..0x0016c35b at +11 ---
+        // --- Synthetic x64 TTAS spin-loop test sequence ([r8+4] writer + reader drain) at +11 ---
         0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, // +11: 8B nop (0x0016c338)
         0x33, 0xc0,                                     // +19: xor eax, eax (0x0016c340 = +11+8!)
         0xf0, 0x45, 0x0f, 0xb1, 0x60, 0x04,             // +21: lock cmpxchg [r8+4], r12d
@@ -567,7 +723,7 @@ static void test_ttas_live_machine_code() {
         0x53,                                           // +0:  push rbx
         0x48, 0x8b, 0xd9,                               // +1:  mov rbx, rcx
         0xb9, 0x01, 0x00, 0x00, 0x00,                   // +4:  mov ecx, 1
-        // --- Exact 19 bytes from stellaris.exe 0x0057a72d..0x0057a740 at +9 ---
+        // --- Synthetic x64 TTAS spin-loop test sequence ([rbx+4] writer) at +9 ---
         0x0f, 0x1f, 0x00,                               // +9:  3B nop
         0x33, 0xc0,                                     // +12: xor eax, eax
         0xf0, 0x0f, 0xb1, 0x4b, 0x04,                   // +14: lock cmpxchg [rbx+4], ecx
@@ -682,7 +838,7 @@ static void __fastcall hk_mock_loop(uint64_t* arg) {
 static void test_chained_e8_prologue_detour() {
     std::printf("\n[TEST 7] Chained detour relocation of WorkerTrampoline (sub rsp,0x28; call +7) -> WorkerLoop\n");
 
-    // Exact byte structure of 0x01773240..0x0177325f:
+    // Synthetic x64 chained E8 rel32 wrapper -> callee prologue test sequence:
     //   +0x00 (ThreadEntry): 48 83 ec 28 | e8 07 00 00 00 | 33 c0 | 48 83 c4 28 | c3
     //   +0x10 (WorkerLoop):  48 89 5c 24 20 | 48 83 01 07 | c3
     static const uint8_t kPair[26] = {

@@ -4,8 +4,11 @@
 # HOW TO USE:
 #   1. Copy `stellaris_mt.dll` next to `stellaris.exe` and rename it to `version.dll`.
 #   2. Copy this file next to `version.dll` and rename it to `stellaris_mt.ini`.
-#   3. Pick ONE hardware preset below (Single-CCD AMD X3D is active by default;
-#      dual-CCD non-X3D Ryzen 9 CPUs also run unpinned across both CCDs by default).
+#   3. Zero manual CPU preset selection required: `MTS_SMT_THREADS = 0` (auto),
+#      `MTS_OPT_AFFINITY = 1`, and `MTS_OPT_ZEN_SPIN = 1` automatically detect and
+#      auto-tune AMD Single/Dual-CCD X3D, Symmetric Dual-CCD Ryzen 9, Intel Hybrid
+#      P+E (12th-15th Gen / Core Ultra), and Homogeneous Intel/AMD CPUs out of the box.
+#      (Optional manual override presets remain available further below.)
 #   4. Launch Stellaris normally from Steam or the Paradox Launcher.
 #      (`version.dll` auto-detects v4.6.2 `9281` and v3.14.1592653 `b9c5` at startup,
 #       and runs as a zero-hook pass-through proxy on any unrecognized binary.)
@@ -21,18 +24,24 @@
 
 
 # ------------------------------------------------------------------------------
-# PRESET 1 (ACTIVE DEFAULT): Single-CCD AMD 3D V-Cache
-#   Ryzen 7 5800X3D / 5700X3D / 7800X3D / 9800X3D (8C / 16T, single 96 MB L3 CCD)
+# UNIVERSAL AUTO-TUNED DEFAULT (Works Out-of-the-Box on ALL AMD & Intel CPUs):
+#   - 8C Single-CCD AMD X3D (5800X3D/7800X3D/9800X3D) : auto 12T on V-Cache CCD0
+#   - Asymmetric Dual-CCD X3D (7950X3D/9950X3D/7900X3D): auto 16T/12T on CCD0 + CCD1 BelowNormal
+#   - Symmetric Dual-CCD Non-X3D (9900X / 9950X)       : auto 16T/20T unpinned + CCD1 BelowNormal
+#   - Intel Hybrid P+E (13600K / 14700HX / 14900K / Core Ultra 265K/270K/285K):
+#       auto 14-16T (P-core CpuSets + OS Thread Director overflow + E-core BelowNormal;
+#       Zen spin inflation automatically disabled on non-AMD CPUs)
+#   - Homogeneous Single-L3 Intel/AMD (10400F / 7700X) : auto 9T/12T (1.5x physical cores)
 # ------------------------------------------------------------------------------
 [core_stage3a]
 MTS_OPT_DISTMATRIX = 1     # 10x-88x faster save load (parallel all-pairs galactic distance matrix)
 MTS_OPT_ALLOCATOR  = 1     # Microsoft mimalloc v2.2.7 L3-preserving thread-local allocator
 MTS_OPT_WAKEFIX    = 1     # Eliminate Clausewitz wake storms (v4.6.2 WaitGroup + v3.14 lock-free MPMC CPdxTaskPool)
 MTS_OPT_TASKSLAB   = 1     # Lock-free per-thread task slab / CTask recycler
-MTS_OPT_AFFINITY   = 1     # X3D: pin sim to V-Cache CCD0; Dual-CCD non-X3D: unpinned sim + CCD1 BelowNormal offload
-MTS_OPT_ZEN_SPIN   = 1     # Zen-tuned PAUSE cadence for task spin-wait loops
+MTS_OPT_AFFINITY   = 1     # Auto topology placement: X3D CCD0/CCD1, Symmetric Dual-CCD, or Hybrid P-core/E-core CpuSets
+MTS_OPT_ZEN_SPIN   = 1     # 1 = auto (active on AMD Zen; auto-disabled on Intel/non-AMD; 2 = force on all; 0 = off)
 MTS_OPT_TTAS       = 1     # Test-and-Test-and-Set patches for hot RW-spinlocks
-MTS_SMT_THREADS    = 12    # Verified 8C/16T X3D sweet spot (maximizes scaling, minimizes L3 thrash)
+MTS_SMT_THREADS    = 0     # 0 = auto-detect sweet spot per CPU topology (set 4..60 to override manually)
 
 [simulation_stage3b]
 MTS_OPT_AI         = 1     # UpdateAI: L2 sparse CSR + Bidir/Resumable Dijkstra (no 512 cap), LPT + tpt=1 freeze shield, TLS fix
@@ -46,6 +55,17 @@ MTS_OPT_S4_AI      = 1     # Stage 4 AI/Monthly/Triggers: sentinel spin-storm fi
 
 [simulation_stage5]
 MTS_OPT_S5_DAILY   = 1     # Stage 5 Daily: empty DelayedEvents, fused CalcRegenAll/CalcPower+HSA, FleetPar LPT, zero-RFO CModifier, Cloak/S5A7/S5A8 64-fleet midtick
+
+[simulation_stage7]
+MTS_OPT_S7_MONTHLY  = 1    # Stage 7A Monthly/Borders: O(1) species dedup, PopGroup flat hash, 128-bit ethic interner, defense-army fast skip + 1024-bit ordinal bitset, 2-stage OCC parallel colony precompute, Multi-Source CSR border table
+MTS_OPT_S7_INTERIOR = 1    # Stage 7B AI Interior Minister: O(N+E) civilian-ship reachable BFS (eliminates 6000x clique merge sorts) + tooltip-free AI building prechecks
+MTS_OPT_S7_POPMOD   = 1    # Stage 7D CPopGroup Modifiers: AVX2+prefetch 256B CModifier clone, fused devirt children release, leaf MarkDirty fast-skip + AVX2 mask cache
+
+[simulation_stage8]
+MTS_OPT_S8_DAILY    = 1    # Stage 8 DailyUpdate Overhaul: demand-driven lazy CPopGroup tooltip m_Children + leaf skips, CFleet::DailyUpdateSerial & CAutoFleetOrder fast-gates, CPopGroup::DailyUpdateSerial & PrePass2 fast-paths, CCosmicStormManager & Visibility Pass 6
+
+[simulation_stage9]
+MTS_OPT_S9_COMBAT   = 1    # Stage 9 Massive Fleet Combat & 3D Battle Overhaul: Phase-4 target-cache dedup + parallel primary scoring, L2-resident 64B weapon target hot-table, _mul128 fixed-point damage & AVX2 modifier kernels, frozen-subtick 3D MidTickRender dedup + O(N) trail/shield-hit compaction
 
 [v314_circinus]
 # Automatically active ONLY on Stellaris v3.14.1592653 (b9c5); safely ignored on v4.6.2 (9281):
@@ -64,56 +84,75 @@ MTS_OPT_S6_RENDER  = 1     # Stage 6+6.5 Render: 8T Per-Parent Mirror CollectRen
 # Writes startup status, CPU topology, and hook verification to the Stellaris folder.
 # Leave blank or comment out to disable logging completely.
 MTS_MT_LOG         = stellaris_mt.log
+# Built-in VirtualQuery + Commit Charge (PrivateUsage) diagnostic snapshots in stellaris_mt.log:
+#   1 = log system commit headroom, VirtualQuery MEM_COMMIT breakdown, and per-module slabs at startup/periodic/shutdown
+# MTS_MEM_DIAG              = 1
+# MTS_MEM_DIAG_INTERVAL_SEC = 30
 
 
 # ------------------------------------------------------------------------------
-# PRESET 2 (UNCOMMENT TO USE): Dual-CCD AMD 3D V-Cache
+# OPTIONAL MANUAL OVERRIDE A: Dual-CCD AMD 3D V-Cache
 #   Ryzen 9 7950X3D / 9950X3D (16C / 32T: asymmetric 96 MB V-Cache CCD0 + 32 MB CCD1)
 #
-#   `MTS_OPT_AFFINITY=1` automatically detects the asymmetric L3 groups, pins the
-#   main thread + Normal ParallelFor workers onto the 3D V-Cache CCD (CCD0), and
-#   routes BelowNormal background tasks onto CCD1 to prevent Infinity Fabric thrash.
-#   Because later lines in this file override earlier lines, simply uncomment below.
+#   Already auto-detected out of the box (`MTS_SMT_THREADS = 0` selects 16 on 8C
+#   V-Cache CCD0 and offloads 8 BelowNormal workers to CCD1). Uncomment below only
+#   if you want to enforce strict hard affinity (`SetThreadAffinityMask`) or cap
+#   CCD0 simulation threads lower (e.g. 12..14).
 # ------------------------------------------------------------------------------
 # [preset_dual_ccd_x3d]
 # MTS_OPT_AFFINITY    = 1
 # MTS_STRICT_AFFINITY = 0   # Set to 1 if Windows scheduler still spills sim workers onto CCD1
 # MTS_OPT_ZEN_SPIN    = 1
-# MTS_SMT_THREADS     = 12  # Keeps Normal ParallelFor workers inside CCD0 (try 14 on 9950X3D)
+# MTS_SMT_THREADS     = 14  # Manual override (auto default is 16 on 7950X3D/9950X3D, 12 on 7900X3D)
 # MTS_BELOWNORMAL_MAX = 8   # Uses CCD1 cores for BelowNormal background jobs
 
 
 # ------------------------------------------------------------------------------
-# PRESET 3 (UNCOMMENT TO USE): Dual-CCD Non-X3D AMD Ryzen 9
+# OPTIONAL MANUAL OVERRIDE B: Dual-CCD Non-X3D AMD Ryzen 9
 #   Ryzen 9 5900X / 7900X / 9900X (12C / 24T: 2 x 6C CCDs)
-#   Ryzen 9 5950X / 7950X / 9950X (16C / 32T: 2 x 8C CCDs)
+#   Ryzen 9 5950X / 7950X / 9950X / 8945HX (16C / 32T: 2 x 8C CCDs)
 #
-#   On symmetric dual-CCD CPUs, `MTS_OPT_AFFINITY = 1` already leaves Main +
-#   Normal workers unpinned across both CCDs while offloading BelowNormal tasks
-#   to CCD1. Uncomment below to scale `MTS_SMT_THREADS` to 14-16 across all
-#   physical cores (or set `MTS_OPT_AFFINITY = 0` for zero pinning anywhere).
+#   Already auto-detected out of the box (`MTS_SMT_THREADS = 0` selects 16 on 12C
+#   and 20 on 16C, leaving Main + Normal unpinned across both CCDs and offloading
+#   BelowNormal to CCD1). Uncomment below only for custom thread counts or CCD0 pin.
 # ------------------------------------------------------------------------------
 # [preset_dual_ccd_non_x3d]
 # MTS_OPT_AFFINITY      = 1
 # MTS_SYMMETRIC_CCD_PIN = 0 # Set to 1 only if you explicitly want CCD0 pinning on non-X3D
 # MTS_OPT_ZEN_SPIN      = 1
-# MTS_SMT_THREADS       = 14  # Use 12..14 on 12C (5900X/7900X/9900X), 16 on 16C (5950X/7950X/9950X)
-# MTS_BELOWNORMAL_MAX   = 6   # Use 6 on 12C, 8 on 16C
+# MTS_SMT_THREADS       = 16  # Manual override (auto default is 16 on 12C, 20 on 16C)
+# MTS_BELOWNORMAL_MAX   = 6   # Auto default is 6 on 12C, 8 on 16C
 
 
 # ------------------------------------------------------------------------------
-# PRESET 4 (UNCOMMENT TO USE): Intel Hybrid / Non-AMD Multi-Core
-#   Core i9-13900KF / 14900KF / Core Ultra 9 285K (8P + 16E)
+# OPTIONAL MANUAL OVERRIDE C: Intel Hybrid P+E / Core Ultra / Non-AMD Multi-Core
+#   Core i5-13600K / i7-14700HX / i9-14900K / Core Ultra 7 265K / 270K Plus / 9 285K
 #
-#   Disables AMD CCD affinity pinning and Zen-specific spin timings so Windows
-#   Thread Director schedules P-cores and E-cores cleanly, while keeping all
-#   algorithmic, allocator, scheduler, and parallelization speedups active.
+#   Already auto-detected out of the box (`EfficiencyClass` soft-assigns Main +
+#   AboveNormal + P-capacity Normal workers to P-cores, leaves overflow Normal
+#   workers unpinned for Windows Thread Director, offloads 4..8 BelowNormal workers
+#   to E-cores @ BELOW_NORMAL, and disables Zen spin inflation). Uncomment below
+#   only if you want 100% OS-unmanaged placement (`MTS_OPT_AFFINITY = 0`) or a
+#   manual thread count override.
 # ------------------------------------------------------------------------------
 # [preset_intel_hybrid]
-# MTS_OPT_AFFINITY    = 0
-# MTS_OPT_ZEN_SPIN    = 0
-# MTS_SMT_THREADS     = 16  # 8 P-cores x 2 HT = 16 (adjust 14..20 for your P+E core count)
+# MTS_OPT_AFFINITY    = 1   # Set to 0 to disable P/E CpuSets steering completely
+# MTS_OPT_ZEN_SPIN    = 0   # 1 (auto) already disables Zen spin on non-AMD; 2 forces it on
+# MTS_SMT_THREADS     = 16  # Manual override (auto default: 14 on 13600K/265K, 16 on 14700HX/14900K/270K/285K)
 # MTS_BELOWNORMAL_MAX = 8
+
+
+# ------------------------------------------------------------------------------
+# OPTIONAL MANUAL OVERRIDE D: Low-Memory / 16 GB RAM + Heavy Modpacks (40+ Mods)
+#   Use on 16 GB RAM PCs/laptops running large Workshop modpacks (or alongside WSL2)
+#   to minimize Windows Commit Charge (Event 2004 / 0xE0D11001) while keeping all
+#   algorithmic, CSR pathfinding, scheduler, and parallel speedups active.
+#   (Also ensure Windows pagefile is >= 24-32 GB when loading 40+ mods on 16 GB RAM.)
+# ------------------------------------------------------------------------------
+# [preset_low_memory_16gb]
+# MTS_LOW_MEM_MODE    = 1   # Disables mimalloc 32 MiB per-thread segments & caps helper pools to <= 4T
+# MTS_BELOWNORMAL_MAX = 2   # Caps background BelowNormal workers
+# MTS_MEM_DIAG        = 1   # Logs VirtualQuery & Commit Charge headroom to stellaris_mt.log
 
 
 # ==============================================================================
@@ -125,8 +164,12 @@ MTS_MT_LOG         = stellaris_mt.log
 #    0 = skip mid-tick renders entirely (maximum simulation speed on Fastest; full FPS when paused)
 # MTS_MIDTICK_RENDER_HZ = 15
 
-# mimalloc memory purge delay in milliseconds (default: 2000; higher = fewer OS page faults)
-# MTS_ALLOC_PURGE_DELAY = 2000
+# mimalloc commit & purge tuning (commit-safe demand-commit + MEM_DECOMMIT is active by default):
+# MTS_ALLOC_PURGE_DELAY      = 2000  # Purge delay in ms (auto 500 ms on <= 18 GB RAM hosts)
+# MTS_ALLOC_EAGER_COMMIT     = 0     # 0 = demand-commit 64 KiB pages (prevents +4-6 GB untouched MEM_COMMIT); 1 = eager 32 MiB segments
+# MTS_ALLOC_PURGE_DECOMMITS  = 1     # 1 = MEM_DECOMMIT releases Windows Commit Charge; 0 = MEM_RESET only
+# MTS_ALLOC_ARENA_RESERVE_MB = 512   # Arena reservation chunk size in MiB (auto 256 MiB on <= 18 GB RAM hosts)
+# MTS_LOW_MEM_MODE           = 0     # 1 = low-memory mode (native heap + <= 4T helper pools for 16 GB RAM + 40+ mods)
 
 # Override worker thread counts for individual parallel helper pools (default: auto from CPU)
 # MTS_DISTMATRIX_THREADS   = 12
@@ -196,5 +239,30 @@ MTS_MT_LOG         = stellaris_mt.log
 # MTS_OPT_S6_RENDER_PACE       = 1
 # MTS_OPT_S6_RENDER_THREADS    = 8
 # MTS_RENDER_INPUT_GRACE_MS    = 500
-# MTS_SMOOTH_INTERACT_MS       = 400
-# MTS_SMOOTH_INTERACT_TICK_MS  = 16
+# MTS_RENDER_SMOOTH_MS         = 150
+# MTS_RENDER_SMOOTH_TICK_MS    = 10
+# MTS_OPT_S7_MONTHLY_SPECIES   = 1
+# MTS_OPT_S7_MONTHLY_ARMY      = 1
+# MTS_OPT_S7_MONTHLY_COLONY    = 1
+# MTS_OPT_S7_MONTHLY_BORDER    = 1
+# MTS_OPT_S7_INTERIOR_BFS      = 1
+# MTS_OPT_S7_INTERIOR_BUILDING = 1
+# MTS_OPT_S7_POPMOD_CLONE      = 1
+# MTS_OPT_S7_POPMOD_RELEASE    = 1
+# MTS_OPT_S7_POPMOD_ADDNODE    = 1
+# MTS_OPT_S8A_POPMOD_LAZY      = 1
+# MTS_OPT_S8B_FLEET_SERIAL     = 1
+# MTS_OPT_S8B_LEADER_EXP       = 1
+# MTS_OPT_S8B_BOMBARDMENT      = 1
+# MTS_OPT_S8B_FOLLOW           = 1
+# MTS_OPT_S8B_ORDERS           = 1
+# MTS_OPT_S8B_HULL_BALANCE     = 1
+# MTS_OPT_S8C_POP_DAILY        = 1
+# MTS_OPT_S8C_SERIAL           = 1
+# MTS_OPT_S8C_PREPASS2         = 1
+# MTS_OPT_S8D_STORM_VIS        = 1
+# MTS_OPT_S9A_PHASE4           = 1
+# MTS_OPT_S9B_WEAPON_TARGET    = 1
+# MTS_OPT_S9C_SHIP_DMGMATH     = 1
+# MTS_OPT_S9D_SYS3D_RENDER     = 1
+# MTS_OPT_S9D_SUBTICK_DEDUP    = 1

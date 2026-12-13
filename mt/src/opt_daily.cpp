@@ -733,6 +733,7 @@ void __fastcall detour_ship_recalc(void* ship, uint8_t autogen_design) {
 }
 
 void __fastcall detour_ship_post_flush(void* arr) {
+    mts_poll_periodic_maint();
     if (g_daily.ship_defer_active && GetCurrentThreadId() == g_daily.ship_defer_tid) {
         const uintptr_t ret_rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_daily.exe_base;
         if (ret_rva == daily_rva::kRetAddrShipLoopEnd) {
@@ -1919,6 +1920,7 @@ OptModuleResult init_opt_daily(const MtContext& ctx) {
         const uint32_t phys = (ctx.physical_cores > 0u) ? ctx.physical_cores : 4u;
         pool_threads = (phys > 8u) ? 8u : phys;
     }
+    pool_threads = mts_cap_helper_pool_threads(pool_threads);
     if (req_threads > 0) {
         pool_threads = static_cast<uint32_t>(req_threads > 16 ? 16 : req_threads);
     }

@@ -1319,7 +1319,13 @@ OptModuleResult init_opt_micro(const MtContext& ctx) {
     g_micro.s4m6_on = s4m6_on;
 
     if (s4m1_on || s4m2_on) {
-        int env_threads = mts_env_int(L"MTS_OPT_S4_MICRO_THREADS", 0);
+        int env_threads = mts_env_int(L"MTS_S4_MICRO_THREADS", 0);
+        if (env_threads <= 0) {
+            env_threads = mts_env_int(L"MTS_MICRO_THREADS", 0);
+        }
+        if (env_threads <= 0) {
+            env_threads = mts_env_int(L"MTS_OPT_S4_MICRO_THREADS", 0);
+        }
         if (env_threads <= 0) {
             env_threads = mts_env_int(L"MTS_OPT_MICRO_THREADS", 0);
         }

@@ -433,7 +433,7 @@ static void test_smart_wakeup_engine() {
 static void test_ttas_live_patch() {
     std::printf("\n[TEST 5] Live machine-code stress test of CModifierNode::MarkDirty TTAS patch\n");
 
-    // Exact 38 bytes from stellaris.exe 0x002d2de5..0x002d2e0b + `ret` (0xC3)
+    // Synthetic x64 TTAS spin-loop test sequence (lock bts [rcx], 0 + reader drain + ret)
     static const uint8_t kOrigMarkDirtySpin[39] = {
         0xf0,0x0f,0xba,0x29,0x00,                   // +0:  lock bts dword ptr [rcx], 0
         0x73,0x14,                                  // +5:  jae +0x14 (-> +27)
@@ -460,7 +460,7 @@ static void test_ttas_live_patch() {
     size_t len = 0;
     mts::get_ttas_markdirty_patch(&exp, &pat, &len);
 
-    // Apply production mts_apply_code_patch at +7 (exact offset of 0x002d2dec relative to 0x002d2de5)
+    // Apply production mts_apply_code_patch at +7 (inner spin-loop offset within test sequence)
     bool patched = mts::mts_apply_code_patch(
         "Test_TTAS_MarkDirty",
         reinterpret_cast<uintptr_t>(code + 7),
@@ -677,12 +677,274 @@ static void test_taskslab_free_rel32_detour() {
 }
 
 // ============================================================================
-// Test 9: Symmetric Dual-CCD (9900X) Pinning Bypass & BelowNormal Mesh Priority
+// Test 9: Symmetric Dual-CCD, Hybrid P+E & Cross-Architecture Auto-Tuning
 // ============================================================================
+static mts::CpuTopologyInfo make_test_topo_hybrid(
+    uint32_t p_phys,
+    bool     p_smt,
+    uint32_t e_phys,
+    uint64_t l3_mb = 33ULL)
+{
+    std::vector<mts::CoreEfficiencyEntry> entries;
+    uint32_t bit = 0;
+    for (uint32_t i = 0; i < p_phys; ++i) {
+        const uint64_t m = p_smt ? (3ULL << bit) : (1ULL << bit);
+        bit += p_smt ? 2u : 1u;
+        entries.push_back(mts::CoreEfficiencyEntry{ 0, 1, 0, m });
+    }
+    for (uint32_t i = 0; i < e_phys; ++i) {
+        const uint64_t m = (1ULL << bit);
+        bit += 1u;
+        entries.push_back(mts::CoreEfficiencyEntry{ 0, 0, 0, m });
+    }
+
+    mts::CpuTopologyInfo t{};
+    std::memcpy(t.cpu_vendor, "GenuineIntel", 13);
+    t.is_amd_cpu                  = false;
+    t.physical_cores              = p_phys + e_phys;
+    t.logical_processors          = bit;
+    t.l3_group_count              = 1u;
+    t.l3_groups[0].logical_mask   = (bit < 64u) ? ((1ULL << bit) - 1ULL) : ~0ULL;
+    t.l3_groups[0].logical_count  = bit;
+    t.l3_groups[0].physical_cores = p_phys + e_phys;
+    t.l3_groups[0].l3_size_bytes  = l3_mb * 1024ULL * 1024ULL;
+    t.vcache_ccd_mask             = t.l3_groups[0].logical_mask;
+    t.other_ccd_mask              = 0ULL;
+    mts::classify_hybrid_efficiency_tiers(entries.data(), entries.size(), &t);
+    return t;
+}
+
 static void test_symmetric_dual_ccd_and_bn_prio() {
-    std::printf("\n[TEST 9] Symmetric Dual-CCD (9900X) pinning bypass & BelowNormal mesh priority\n");
+    std::printf("\n[TEST 9] Cross-architecture Hybrid P+E, Dual-CCD & Out-of-the-Box Auto-Tuning\n");
     CHECK(mts::run_scheduler_topology_policy_selftest(),
-          "Symmetric Dual-CCD leaves Main+Normal unpinned (bn_cap active) & BelowNormal keeps native -1 prio by default");
+          "Runtime detour selftest: 9900X, 7950X3D, 5800X3D, i7-14700HX & Core Ultra 270K Plus policies exact");
+
+    // 9A. EfficiencyClass tier classifier: 1-tier homogeneous vs 2-tier P+E vs 3-tier LP-E + E + P
+    {
+        mts::CoreEfficiencyEntry hom[8] = {};
+        for (int i = 0; i < 8; ++i) {
+            hom[i] = mts::CoreEfficiencyEntry{ 0, 0, 0, (3ULL << (i * 2)) };
+        }
+        mts::CpuTopologyInfo t_hom{};
+        mts::classify_hybrid_efficiency_tiers(hom, 8, &t_hom);
+        CHECK(!t_hom.is_hybrid_pe && t_hom.p_core_mask == 0 && t_hom.e_core_mask == 0,
+              "1-tier EfficiencyClass=0 classified as homogeneous (!is_hybrid_pe)");
+
+        // 3-tier Meteor/Arrow Lake-H: 2 LP-E (eff=0) + 8 E (eff=1) + 6 P (eff=2, non-SMT) = 16C/16T
+        mts::CoreEfficiencyEntry tri[16] = {};
+        for (uint32_t i = 0; i < 6; ++i)  tri[i]      = mts::CoreEfficiencyEntry{ 0, 2, 0, (1ULL << i) };
+        for (uint32_t i = 0; i < 8; ++i)  tri[6 + i]  = mts::CoreEfficiencyEntry{ 0, 1, 0, (1ULL << (6 + i)) };
+        for (uint32_t i = 0; i < 2; ++i)  tri[14 + i] = mts::CoreEfficiencyEntry{ 0, 0, 0, (1ULL << (14 + i)) };
+        mts::CpuTopologyInfo t_tri{};
+        mts::classify_hybrid_efficiency_tiers(tri, 16, &t_tri);
+        CHECK(t_tri.is_hybrid_pe &&
+              t_tri.p_physical_cores == 6u && t_tri.p_logical_count == 6u && t_tri.p_core_mask == 0x003Full &&
+              t_tri.e_physical_cores == 10u && t_tri.e_logical_count == 10u && t_tri.e_core_mask == 0xFFC0ull,
+              "3-tier EfficiencyClass {0,1,2} groups max tier into P-cores and lower E + LP-E into E-cores");
+    }
+
+    // 9B. 8C Single-CCD AMD X3D (5800X3D / 7800X3D / 9800X3D: 8C/16T, 96 MB L3)
+    {
+        mts::CpuTopologyInfo t{};
+        t.is_amd_cpu                 = true;
+        t.physical_cores             = 8u;
+        t.logical_processors         = 16u;
+        t.l3_group_count             = 1u;
+        t.l3_groups[0].l3_size_bytes = 96ULL * 1024ULL * 1024ULL;
+        t.vcache_ccd_mask            = 0xFFFFull;
+        const auto p = mts::compute_scheduler_topology_plan(t, true, true, 0, 0, 1, false, false);
+        CHECK(p.effective_smt_threads == 12 && p.smt_is_auto && p.bn_total_cap == 4 &&
+              p.zen_spin_on && !p.bn_use_lowest_prio && p.primary_core_mask == 0xFFFFull,
+              "5800X3D/7800X3D/9800X3D: auto SMT=12, bn_cap=4, zen_spin=ON, BELOW_NORMAL floor");
+    }
+
+    // 9C. Asymmetric Dual-CCD AMD X3D (7950X3D/9950X3D 16C/32T -> 16; 7900X3D 12C/24T -> 12)
+    {
+        mts::CpuTopologyInfo t16{};
+        t16.is_amd_cpu           = true;
+        t16.physical_cores       = 16u;
+        t16.logical_processors   = 32u;
+        t16.l3_group_count       = 2u;
+        t16.is_asymmetric_vcache = true;
+        t16.vcache_ccd_mask      = 0x0000FFFFull;
+        t16.other_ccd_mask       = 0xFFFF0000ull;
+        const auto p16 = mts::compute_scheduler_topology_plan(t16, true, true, 0, 0, 1, false, false);
+        CHECK(p16.effective_smt_threads == 16 && p16.bn_total_cap == 8 && p16.zen_spin_on &&
+              p16.primary_core_mask == 0x0000FFFFull && p16.offload_core_mask == 0xFFFF0000ull,
+              "7950X3D/9950X3D: auto SMT=16 (V-Cache CCD0 LPs), bn_cap=8 on CCD1, zen_spin=ON");
+
+        mts::CpuTopologyInfo t12 = t16;
+        t12.physical_cores     = 12u;
+        t12.logical_processors = 24u;
+        t12.vcache_ccd_mask    = 0x000FFFull;
+        t12.other_ccd_mask     = 0xFFF000ull;
+        const auto p12 = mts::compute_scheduler_topology_plan(t12, true, true, 0, 0, 1, false, false);
+        CHECK(p12.effective_smt_threads == 12 && p12.bn_total_cap == 6,
+              "7900X3D: auto SMT=12 (6C V-Cache CCD0 LPs), bn_cap=6 on CCD1");
+    }
+
+    // 9D. Symmetric Dual-CCD Non-X3D (9900X 12C/24T -> 16; 9950X / 8945HX 16C/32T -> 20)
+    {
+        mts::CpuTopologyInfo t_9900x{};
+        t_9900x.is_amd_cpu           = true;
+        t_9900x.physical_cores       = 12u;
+        t_9900x.logical_processors   = 24u;
+        t_9900x.l3_group_count       = 2u;
+        t_9900x.is_asymmetric_vcache = false;
+        t_9900x.vcache_ccd_mask      = 0x000FFFull;
+        t_9900x.other_ccd_mask       = 0xFFF000ull;
+        const auto p12 = mts::compute_scheduler_topology_plan(t_9900x, true, true, 0, 0, 1, false, false);
+        CHECK(p12.effective_smt_threads == 16 && p12.bn_total_cap == 6 &&
+              !p12.pin_main_and_abovenormal && !p12.pin_normal_to_primary && p12.zen_spin_on,
+              "9900X (12C/24T): auto SMT=16 (>= physical_cores), Main+Normal unpinned, CCD1 bn_cap=6");
+
+        mts::CpuTopologyInfo t_9950x = t_9900x;
+        t_9950x.physical_cores     = 16u;
+        t_9950x.logical_processors = 32u;
+        t_9950x.vcache_ccd_mask    = 0x0000FFFFull;
+        t_9950x.other_ccd_mask     = 0xFFFF0000ull;
+        const auto p16 = mts::compute_scheduler_topology_plan(t_9950x, true, true, 0, 0, 1, false, false);
+        CHECK(p16.effective_smt_threads == 20 && p16.bn_total_cap == 8 && !p16.pin_normal_to_primary,
+              "9950X/8945HX (16C/32T): auto SMT=20, Main+Normal unpinned, CCD1 bn_cap=8");
+    }
+
+    // 9E. Intel Hybrid P+E with SMT P-cores: i7-14700HX (8P/16T + 12E), i9-14900K (8P/16T + 16E), i5-13600K (6P/12T + 8E)
+    {
+        const auto t_14700hx = make_test_topo_hybrid(8u, true, 12u, 33ULL);
+        const auto p_14700hx = mts::compute_scheduler_topology_plan(t_14700hx, true, true, 0, 0, 1, false, false);
+        CHECK(t_14700hx.is_hybrid_pe && t_14700hx.p_logical_count == 16u && t_14700hx.e_logical_count == 12u &&
+              p_14700hx.effective_smt_threads == 16 && p_14700hx.bn_total_cap == 8 &&
+              p_14700hx.primary_core_mask == 0x0000FFFFull && p_14700hx.offload_core_mask == 0x0FFF0000ull &&
+              p_14700hx.normal_primary_worker_cap == 0xFFFFFFFFu &&
+              !p_14700hx.zen_spin_on && p_14700hx.zen_spin_auto_gated_off,
+              "i7-14700HX (8P/16T+12E): auto SMT=16 on p_core_mask, bn_cap=8 on e_core_mask, ZEN_SPIN auto-OFF");
+
+        // Explicit user override MTS_SMT_THREADS=20 on 14700HX -> honors 20, caps P-core Normal to 15 (4 overflow unpinned)
+        const auto p_14700hx_ovr = mts::compute_scheduler_topology_plan(t_14700hx, true, true, 20, 0, 2, false, false);
+        CHECK(p_14700hx_ovr.effective_smt_threads == 20 && !p_14700hx_ovr.smt_is_auto &&
+              p_14700hx_ovr.normal_primary_worker_cap == 15u && p_14700hx_ovr.zen_spin_on,
+              "i7-14700HX explicit SMT=20 & ZEN_SPIN=2: honors 20, P-core cap=15, forced ZEN_SPIN=ON");
+
+        const auto t_14900k = make_test_topo_hybrid(8u, true, 16u, 36ULL);
+        const auto p_14900k = mts::compute_scheduler_topology_plan(t_14900k, true, true, 0, 0, 1, false, false);
+        CHECK(p_14900k.effective_smt_threads == 16 && p_14900k.bn_total_cap == 8 &&
+              p_14900k.primary_core_mask == 0x0000FFFFull && p_14900k.offload_core_mask == 0xFFFF0000ull,
+              "i9-14900K (8P/16T+16E): auto SMT=16 on p_core_mask, bn_cap=8 on e_core_mask");
+
+        const auto t_13600k = make_test_topo_hybrid(6u, true, 8u, 24ULL);
+        const auto p_13600k = mts::compute_scheduler_topology_plan(t_13600k, true, true, 0, 0, 1, false, false);
+        CHECK(p_13600k.effective_smt_threads == 14 && p_13600k.bn_total_cap == 8 &&
+              p_13600k.primary_core_mask == 0x00000FFFull && p_13600k.offload_core_mask == 0x000FF000ull &&
+              p_13600k.normal_primary_worker_cap == 11u && !p_13600k.zen_spin_on,
+              "i5-13600K (6P/12T+8E): auto SMT=14, first 11 Normal on P-cores + 2 overflow unpinned, bn_cap=8 on E-cores");
+    }
+
+    // 9F. Intel Arrow Lake Non-SMT Hybrid: Core Ultra 7 265K (8P/8T+12E) & Core Ultra 7 270K Plus (8P/8T+16E)
+    {
+        const auto t_265k = make_test_topo_hybrid(8u, false, 12u, 30ULL);
+        const auto p_265k = mts::compute_scheduler_topology_plan(t_265k, true, true, 0, 0, 1, false, false);
+        CHECK(t_265k.p_logical_count == 8u && t_265k.p_physical_cores == 8u &&
+              p_265k.effective_smt_threads == 14 && p_265k.normal_primary_worker_cap == 7u &&
+              p_265k.bn_total_cap == 8 && p_265k.primary_core_mask == 0x000000FFull &&
+              p_265k.offload_core_mask == 0x000FFF00ull && !p_265k.zen_spin_on,
+              "Core Ultra 7 265K (8P/8T+12E): auto SMT=14 (not starved to 8!), 7 Normal on P + 6 unpinned, bn_cap=8 on E");
+
+        const auto t_270k = make_test_topo_hybrid(8u, false, 16u, 36ULL);
+        const auto p_270k = mts::compute_scheduler_topology_plan(t_270k, true, true, 0, 0, 1, false, false);
+        CHECK(p_270k.effective_smt_threads == 16 && p_270k.normal_primary_worker_cap == 7u &&
+              p_270k.bn_total_cap == 8 && p_270k.primary_core_mask == 0x000000FFull &&
+              p_270k.offload_core_mask == 0x00FFFF00ull && !p_270k.zen_spin_on,
+              "Core Ultra 7 270K Plus (8P/8T+16E): auto SMT=16, 7 Normal on P + 8 unpinned, bn_cap=8 on E");
+    }
+
+    // 9G. Homogeneous Single-L3 Non-X3D: Intel i5-10400F (6C/12T -> 9, ZEN_SPIN=OFF) & AMD 7700X (8C/16T -> 12, ZEN_SPIN=ON)
+    {
+        mts::CpuTopologyInfo t_10400f{};
+        t_10400f.is_amd_cpu                 = false;
+        t_10400f.physical_cores             = 6u;
+        t_10400f.logical_processors         = 12u;
+        t_10400f.l3_group_count             = 1u;
+        t_10400f.l3_groups[0].l3_size_bytes = 12ULL * 1024ULL * 1024ULL;
+        t_10400f.vcache_ccd_mask            = 0x0FFFull;
+        const auto p_10400f = mts::compute_scheduler_topology_plan(t_10400f, true, true, 0, 0, 1, false, false);
+        CHECK(p_10400f.effective_smt_threads == 9 && p_10400f.bn_total_cap == 4 &&
+              !p_10400f.zen_spin_on && p_10400f.zen_spin_auto_gated_off,
+              "i5-10400F (6C/12T): auto SMT=9, bn_cap=4, ZEN_SPIN=1 auto-disabled on Intel");
+
+        mts::CpuTopologyInfo t_7700x = t_10400f;
+        t_7700x.is_amd_cpu                 = true;
+        t_7700x.physical_cores             = 8u;
+        t_7700x.logical_processors         = 16u;
+        t_7700x.l3_groups[0].l3_size_bytes = 32ULL * 1024ULL * 1024ULL;
+        t_7700x.vcache_ccd_mask            = 0xFFFFull;
+        const auto p_7700x = mts::compute_scheduler_topology_plan(t_7700x, true, true, 0, 0, 1, false, false);
+        CHECK(p_7700x.effective_smt_threads == 12 && p_7700x.zen_spin_on,
+              "Ryzen 7 7700X (8C/16T): auto SMT=12, ZEN_SPIN=1 active on AMD");
+    }
+
+    // 9H. Live host query_cpu_topology() hybrid invariants & env parsers
+    {
+        const mts::CpuTopologyInfo host = mts::query_cpu_topology();
+        std::printf("  Live Host: %s (amd=%d hybrid=%d P=%uC/%uT[0x%llx] E=%uC/%uT[0x%llx]) -> auto_smt=%d\n",
+                    host.cpu_brand,
+                    host.is_amd_cpu ? 1 : 0,
+                    host.is_hybrid_pe ? 1 : 0,
+                    host.p_physical_cores, host.p_logical_count,
+                    static_cast<unsigned long long>(host.p_core_mask),
+                    host.e_physical_cores, host.e_logical_count,
+                    static_cast<unsigned long long>(host.e_core_mask),
+                    mts::compute_auto_smt_threads(host));
+        if (host.is_hybrid_pe) {
+            CHECK(host.p_physical_cores > 0 && host.e_physical_cores > 0 &&
+                  (host.p_core_mask & host.e_core_mask) == 0ULL &&
+                  (host.p_physical_cores + host.e_physical_cores) == host.physical_cores &&
+                  (host.p_logical_count + host.e_logical_count) == host.logical_processors,
+                  "Live hybrid host topology masks disjoint and core/LP sums exact");
+        } else {
+            CHECK(host.p_core_mask == 0ULL && host.e_core_mask == 0ULL &&
+                  host.p_physical_cores == 0u && host.e_physical_cores == 0u,
+                  "Live homogeneous host topology keeps hybrid masks zeroed");
+        }
+
+        SetEnvironmentVariableW(L"MTS_OPT_ZEN_SPIN", L"1");
+        const int32_t m1 = mts::parse_zen_spin_mode_env();
+        SetEnvironmentVariableW(L"MTS_OPT_ZEN_SPIN", L"2");
+        const int32_t m2 = mts::parse_zen_spin_mode_env();
+        SetEnvironmentVariableW(L"MTS_OPT_ZEN_SPIN", L"0");
+        const int32_t m0 = mts::parse_zen_spin_mode_env();
+        SetEnvironmentVariableW(L"MTS_OPT_ZEN_SPIN", nullptr);
+        const int32_t mu = mts::parse_zen_spin_mode_env();
+        CHECK(m1 == 1 && m2 == 2 && m0 == 0 && mu == 0 &&
+              mts::resolve_zen_spin_enabled(1, true) &&
+              !mts::resolve_zen_spin_enabled(1, false) &&
+              mts::resolve_zen_spin_enabled(2, false),
+              "MTS_OPT_ZEN_SPIN mode parser handles 0/1/2/unset and vendor gating accurately");
+
+        // End-to-end init_opt_scheduler + append_opt_scheduler_json telemetry check with auto SMT=0
+        SetEnvironmentVariableW(L"MTS_OPT_AFFINITY", L"1");
+        SetEnvironmentVariableW(L"MTS_SMT_THREADS", L"0");
+        SetEnvironmentVariableW(L"MTS_OPT_ZEN_SPIN", L"1");
+        mts::MtContext sim_ctx{};
+        sim_ctx.physical_cores     = 20u;
+        sim_ctx.logical_processors = 28u;
+        sim_ctx.l3_group_count     = 1u;
+        sim_ctx.vcache_ccd_mask    = 0x0FFFFFFFull;
+        sim_ctx.is_amd_cpu         = false;
+        const mts::OptModuleResult en_res = mts::init_opt_scheduler(sim_ctx);
+        char jbuf[1536] = {};
+        size_t jpos = 0;
+        mts::append_opt_scheduler_json(jbuf, sizeof(jbuf), &jpos);
+        CHECK(en_res.enabled && !en_res.installed &&
+              std::strstr(jbuf, "\"smt_auto\": true") != nullptr &&
+              std::strstr(jbuf, "\"hybrid_topology\":") != nullptr &&
+              std::strstr(jbuf, "\"auto_gated_off\": true") != nullptr,
+              "Enabled JSON emits smt_auto, hybrid_topology, and vendor auto_gated_off telemetry");
+        mts::shutdown_opt_scheduler(false);
+        SetEnvironmentVariableW(L"MTS_OPT_AFFINITY", nullptr);
+        SetEnvironmentVariableW(L"MTS_SMT_THREADS", nullptr);
+        SetEnvironmentVariableW(L"MTS_OPT_ZEN_SPIN", nullptr);
+        (void)mts::init_opt_scheduler(mts::MtContext{});
+    }
 }
 
 } // namespace

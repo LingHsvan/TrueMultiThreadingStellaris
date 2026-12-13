@@ -62,10 +62,14 @@ struct AllocatorHookSpec {
 struct AllocatorStatsSnapshot {
     bool     enabled                = false;
     bool     installed              = false;
+    bool     eager_commit           = false;
+    bool     purge_decommits        = true;
+    bool     low_mem_host           = false;
     uint32_t hooks_installed        = 0;
     uint32_t hooks_failed           = 0;
     int      mimalloc_version       = 0;
     long     purge_delay_ms         = 0;
+    long     arena_reserve_mb       = 0;
     uint64_t mi_allocs              = 0;
     uint64_t mi_callocs             = 0;
     uint64_t mi_reallocs            = 0;
@@ -94,6 +98,9 @@ const AllocatorHookSpec* get_stellaris_allocator_hook_specs(size_t* out_count);
 
 // Aggregate zero-contention per-thread allocator telemetry counters.
 AllocatorStatsSnapshot get_opt_allocator_stats();
+
+// Proactively trigger mimalloc heap/arena purge (mi_collect(true)) when high-commit guard fires.
+void opt_allocator_force_purge() noexcept;
 
 // Test helpers used by mt/test/test_allocator.cpp to exercise the real detours
 // against live Win32-Heap target functions without launching stellaris.exe.

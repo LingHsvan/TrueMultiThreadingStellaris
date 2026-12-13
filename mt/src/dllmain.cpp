@@ -1,6 +1,14 @@
 #include "config.h"
 #include "hook.h"
+#include "mem_diag.h"
 #include "mt_module.h"
+#include "opt_allocator.h"
+#include "opt_scheduler.h"
+#include "opt_s7_interior.h"
+#include "opt_s7_monthly.h"
+#include "opt_s7_popmod.h"
+#include "opt_s8_daily.h"
+#include "opt_s9_combat.h"
 #include "probe.h"
 #include "target_detect.h"
 #include "v314/v314_dispatch.h"
@@ -69,6 +77,11 @@ static mts::OptModuleResult g_res_s4_micro{};
 static mts::OptModuleResult g_res_s4_ai{};
 static mts::OptModuleResult g_res_s5_daily{};
 static mts::OptModuleResult g_res_s6_render{};
+static mts::OptModuleResult g_res_s7_monthly{};
+static mts::OptModuleResult g_res_s7_interior{};
+static mts::OptModuleResult g_res_s7_popmod{};
+static mts::OptModuleResult g_res_s8_daily{};
+static mts::OptModuleResult g_res_s9_combat{};
 
 static void append_module_entry(
     char* buf, size_t buf_cap, size_t* pos,
@@ -130,9 +143,34 @@ static void emit_all_opt_modules_json(char* buf, size_t buf_cap, size_t* pos) {
     append_module_entry(buf, buf_cap, pos, "s5_daily",   nullptr,                          true);
 #endif
 #ifdef MTS_ENABLE_OPT_S6_RENDER
-    append_module_entry(buf, buf_cap, pos, "s6_render",  &mts::append_opt_s6_render_json,  false);
+    append_module_entry(buf, buf_cap, pos, "s6_render",   &mts::append_opt_s6_render_json,  true);
 #else
-    append_module_entry(buf, buf_cap, pos, "s6_render",  nullptr,                          false);
+    append_module_entry(buf, buf_cap, pos, "s6_render",   nullptr,                          true);
+#endif
+#ifdef MTS_ENABLE_OPT_S7_MONTHLY
+    append_module_entry(buf, buf_cap, pos, "s7_monthly",  g_res_s7_monthly.enabled ? &mts::append_opt_s7_monthly_json : nullptr, true);
+#else
+    append_module_entry(buf, buf_cap, pos, "s7_monthly",  nullptr,                          true);
+#endif
+#ifdef MTS_ENABLE_OPT_S7_INTERIOR
+    append_module_entry(buf, buf_cap, pos, "s7_interior", g_res_s7_interior.enabled ? &mts::append_opt_s7_interior_json : nullptr, true);
+#else
+    append_module_entry(buf, buf_cap, pos, "s7_interior", nullptr,                          true);
+#endif
+#ifdef MTS_ENABLE_OPT_S7_POPMOD
+    append_module_entry(buf, buf_cap, pos, "s7_popmod",   g_res_s7_popmod.enabled ? &mts::append_opt_s7_popmod_json : nullptr, true);
+#else
+    append_module_entry(buf, buf_cap, pos, "s7_popmod",   nullptr,                          true);
+#endif
+#ifdef MTS_ENABLE_OPT_S8_DAILY
+    append_module_entry(buf, buf_cap, pos, "s8_daily",    g_res_s8_daily.enabled ? &mts::append_opt_s8_daily_json : nullptr, true);
+#else
+    append_module_entry(buf, buf_cap, pos, "s8_daily",    nullptr,                          true);
+#endif
+#ifdef MTS_ENABLE_OPT_S9_COMBAT
+    append_module_entry(buf, buf_cap, pos, "s9_combat",   g_res_s9_combat.enabled ? &mts::append_opt_s9_combat_json : nullptr, false);
+#else
+    append_module_entry(buf, buf_cap, pos, "s9_combat",   nullptr,                          false);
 #endif
     mts::mts_json_appendf(buf, buf_cap, pos, "\n  }");
 }
@@ -153,11 +191,36 @@ static bool any_opt_feature_requested() {
            mts::mts_env_bool(L"MTS_OPT_S4_AI", false) ||
            mts::mts_env_bool(L"MTS_OPT_S5_DAILY", false) ||
            mts::mts_env_bool(L"MTS_OPT_S6_RENDER", false) ||
+           mts::mts_env_bool(L"MTS_OPT_S7_MONTHLY", false) ||
+           mts::mts_env_bool(L"MTS_OPT_S7_INTERIOR", false) ||
+           mts::mts_env_bool(L"MTS_OPT_S7_POPMOD", false) ||
+           mts::mts_env_bool(L"MTS_OPT_S8_DAILY", false) ||
+           mts::mts_env_bool(L"MTS_OPT_S9_COMBAT", false) ||
            mts::mts_env_bool(L"MTS_OPT_V314_POPS", false) ||
            mts::mts_env_bool(L"MTS_OPT_V314_TRADE", false) ||
+           mts::mts_env_bool(L"MTS_MEM_DIAG", false) ||
+           mts::mts_env_bool(L"MTS_LOW_MEM_MODE", false) ||
            mts::mts_env_int(L"MTS_RENDER_FAST_HZ", -1) >= 0 ||
            mts::mts_env_int(L"MTS_SMT_THREADS", 0) > 0 ||
            mts::mts_env_int(L"MTS_MIDTICK_RENDER_HZ", -1) >= 0;
+}
+
+static void format_v462_mem_module_summary(char* buf, size_t cap) noexcept {
+    if (!buf || cap == 0) return;
+    const mts::AllocatorStatsSnapshot al = mts::get_opt_allocator_stats();
+    const double slab_mb = static_cast<double>(mts::get_opt_scheduler_slab_commit_bytes()) / (1024.0 * 1024.0);
+    std::snprintf(
+        buf,
+        cap,
+        "| alloc=%s(eager=%d,decommit=%d,arena=%ldMB,allocs=%llu,frees=%llu) taskslab_commit=%.2fMB low_mem=%d",
+        al.installed ? "on" : "off",
+        al.eager_commit ? 1 : 0,
+        al.purge_decommits ? 1 : 0,
+        al.arena_reserve_mb,
+        static_cast<unsigned long long>(al.mi_allocs),
+        static_cast<unsigned long long>(al.mi_frees),
+        slab_mb,
+        mts::mts_is_low_mem_mode_explicit() ? 1 : 0);
 }
 
 static void log_unsupported_target_passthrough(
@@ -257,11 +320,17 @@ static void init_for_stellaris(HMODULE dll_mod) {
                     target_info.time_date_stamp,
                     target_info.size_of_image);
     if (ini_res.found) {
-        mts::probe_logf("CONFIG: loaded %u keys from %s (skipped_env=%u, ignored=%u)",
+        mts::probe_logf("CONFIG: loaded %u keys from %s (skipped_env=%u, dup_overridden=%u, ignored=%u)",
                         ini_res.keys_loaded,
                         ini_res.ini_path_utf8,
                         ini_res.keys_skipped_env,
+                        ini_res.duplicate_keys_overridden,
                         ini_res.keys_ignored);
+        if (ini_res.keys_skipped_env > 0 && ini_res.skipped_keys_sample[0] != '\0') {
+            mts::probe_logf("CONFIG NOTICE: %u INI key(s) overridden by pre-existing process environment variables: [%s]",
+                            ini_res.keys_skipped_env,
+                            ini_res.skipped_keys_sample);
+        }
     } else {
         mts::probe_logf("CONFIG: no stellaris_mt.ini (using env/defaults)");
     }
@@ -343,8 +412,49 @@ static void init_for_stellaris(HMODULE dll_mod) {
     log_opt_result(g_res_s6_render);
 #endif
 
+#ifdef MTS_ENABLE_OPT_S7_MONTHLY
+    g_res_s7_monthly = mts::init_opt_s7_monthly(ctx);
+    log_opt_result(g_res_s7_monthly);
+#endif
+
+#ifdef MTS_ENABLE_OPT_S7_INTERIOR
+    if (mts::mts_env_bool(L"MTS_OPT_S7_INTERIOR", false)) {
+        g_res_s7_interior = mts::init_opt_s7_interior(ctx);
+    } else {
+        g_res_s7_interior = {};
+        g_res_s7_interior.name = "s7_interior";
+        std::snprintf(g_res_s7_interior.summary, sizeof(g_res_s7_interior.summary), "disabled (MTS_OPT_S7_INTERIOR=0)");
+    }
+    log_opt_result(g_res_s7_interior);
+#endif
+
+#ifdef MTS_ENABLE_OPT_S7_POPMOD
+    if (mts::mts_env_bool(L"MTS_OPT_S7_POPMOD", false)) {
+        g_res_s7_popmod = mts::init_opt_s7_popmod(ctx);
+    } else {
+        g_res_s7_popmod = {};
+        g_res_s7_popmod.name = "s7_popmod";
+        std::snprintf(g_res_s7_popmod.summary, sizeof(g_res_s7_popmod.summary), "disabled (MTS_OPT_S7_POPMOD=0)");
+    }
+    log_opt_result(g_res_s7_popmod);
+#endif
+
+#ifdef MTS_ENABLE_OPT_S8_DAILY
+    g_res_s8_daily = mts::init_opt_s8_daily(ctx);
+    log_opt_result(g_res_s8_daily);
+#endif
+
+#ifdef MTS_ENABLE_OPT_S9_COMBAT
+    g_res_s9_combat = mts::init_opt_s9_combat(ctx);
+    log_opt_result(g_res_s9_combat);
+#endif
+
     // 3. Install probe timing hooks (after opt modules so double-hook protection is automatic)
     mts::probe_set_opt_modules_json_cb(&emit_all_opt_modules_json);
+    if (g_res_allocator.installed) {
+        mts::mem_diag_set_purge_cb(&mts::opt_allocator_force_purge);
+    }
+    mts::mem_diag_init(dll_mod, &mts::probe_logf, &format_v462_mem_module_summary);
 
     if (cfg.enable_profiling || cfg.stop_after_bench) {
         const bool wakefix_on = mts::mts_env_bool(L"MTS_OPT_WAKEFIX", false);
@@ -393,8 +503,34 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
                 if (g_active_target == mts::StellarisTarget::V314_B9C5) {
                     mts::v314::shutdown_all(terminating);
                 } else {
+                    mts::mem_diag_shutdown();
                     // Flush final probe JSON BEFORE tearing down opt modules so JSON captures final opt stats
                     mts::probe_core_shutdown(terminating);
+#ifdef MTS_ENABLE_OPT_S9_COMBAT
+                    if (g_res_s9_combat.enabled) {
+                        mts::shutdown_opt_s9_combat(terminating);
+                    }
+#endif
+#ifdef MTS_ENABLE_OPT_S8_DAILY
+                    if (g_res_s8_daily.enabled) {
+                        mts::shutdown_opt_s8_daily(terminating);
+                    }
+#endif
+#ifdef MTS_ENABLE_OPT_S7_POPMOD
+                    if (g_res_s7_popmod.enabled) {
+                        mts::shutdown_opt_s7_popmod(terminating);
+                    }
+#endif
+#ifdef MTS_ENABLE_OPT_S7_INTERIOR
+                    if (g_res_s7_interior.enabled) {
+                        mts::shutdown_opt_s7_interior(terminating);
+                    }
+#endif
+#ifdef MTS_ENABLE_OPT_S7_MONTHLY
+                    if (g_res_s7_monthly.enabled) {
+                        mts::shutdown_opt_s7_monthly(terminating);
+                    }
+#endif
 #ifdef MTS_ENABLE_OPT_S6_RENDER
                     mts::shutdown_opt_s6_render(terminating);
 #endif

@@ -1,6 +1,7 @@
 # Build outputs & binaries
 /build/
 mt/build/
+mt/build_macos/
 /dist/
 *.obj
 *.o
@@ -30,6 +31,7 @@ mt/third_party/mimalloc/test/
 # Local benchmark harness, video capture pipeline, saves & runtime logs (NEVER commit)
 /bench/
 /video/
+/CI_CD_AUDIT*.md
 /run_overnight_ab_video.bat
 /run_overnight_ab_video.ps1
 *.sav
@@ -54,3 +56,11 @@ venv/
 *.suo
 Thumbs.db
 .DS_Store
+
+# Local secrets, environment & key files (defense-in-depth)
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12

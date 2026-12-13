@@ -62,12 +62,16 @@ static FnAlignedFree     g_orig_aligned_free      = nullptr;
 static std::atomic<bool> g_aligned_hooks_active{false};
 
 // Module state
-static bool     g_enabled         = false;
-static bool     g_installed       = false;
-static uint32_t g_hooks_ok        = 0;
-static uint32_t g_hooks_failed    = 0;
-static long     g_purge_delay_ms  = 2000;
-static MtLogFn  g_log_fn          = nullptr;
+static bool     g_enabled          = false;
+static bool     g_installed        = false;
+static bool     g_eager_commit     = false;
+static bool     g_purge_decommits  = true;
+static bool     g_low_mem_host     = false;
+static uint32_t g_hooks_ok         = 0;
+static uint32_t g_hooks_failed     = 0;
+static long     g_purge_delay_ms   = 2000;
+static long     g_arena_reserve_mb = 512;
+static MtLogFn  g_log_fn           = nullptr;
 
 static void alloc_logf(const char* fmt, ...) {
     if (!g_log_fn || !fmt) return;
@@ -259,29 +263,34 @@ static void __cdecl hk_aligned_free(void* ptr) noexcept {
 }
 
 // ============================================================================
-// Mimalloc AMD 3D V-Cache Initialization & Warmup
+// Mimalloc Commit-Safe & AMD 3D V-Cache Initialization & Warmup (Issue #11)
 // ============================================================================
 static bool configure_and_warmup_mimalloc(int purge_delay_ms) {
-    g_purge_delay_ms = static_cast<long>(purge_delay_ms);
+    g_low_mem_host    = mts_is_low_memory_host();
+    g_eager_commit    = mts_env_bool(L"MTS_ALLOC_EAGER_COMMIT", false);
+    g_purge_decommits = mts_env_bool(L"MTS_ALLOC_PURGE_DECOMMITS", true);
+    g_purge_delay_ms  = static_cast<long>(purge_delay_ms);
+
+    const int default_arena_mb = g_low_mem_host ? 256 : 512;
+    int arena_mb = mts_env_int(L"MTS_ALLOC_ARENA_RESERVE_MB", default_arena_mb);
+    if (arena_mb < 64)   arena_mb = 64;
+    if (arena_mb > 2048) arena_mb = 2048;
+    g_arena_reserve_mb = static_cast<long>(arena_mb);
 
     // Silence any stdout/stderr chatter from mimalloc inside the game process
     mi_option_set(mi_option_show_errors, 0);
     mi_option_set(mi_option_show_stats, 0);
     mi_option_set(mi_option_verbose, 0);
 
-    // AMD 3D V-Cache L3-preserving tuning:
-    //   - eager_commit = 1, eager_commit_delay = 0: commit segments eagerly to eliminate
-    //     incremental 64 KiB demand-commit page faults across worker threads.
-    //   - purge_delay = 2000 ms (or MTS_ALLOC_PURGE_DELAY / MTS_MIMALLOC_PURGE_DELAY_MS):
-    //     default 10 ms causes constant decommit/recommit thrashing between ticks.
-    //   - purge_decommits = 0: use MEM_RESET instead of MEM_DECOMMIT so hot pages keep
-    //     valid PTEs and avoid soft page faults on reuse unless physical RAM is scarce.
-    //   - allow_large_os_pages = 0: safe without SeLockMemoryPrivilege.
-    //   - destroy_on_exit = 0: never forcefully unmap arenas while game threads exit.
-    mi_option_set(mi_option_eager_commit, 1);
-    mi_option_set(mi_option_eager_commit_delay, 0);
+    // Commit-safe L3-preserving demand-commit + MEM_DECOMMIT + abandoned page purge on thread exit
+    mi_option_set(mi_option_eager_commit, g_eager_commit ? 1 : 0);
+    mi_option_set(mi_option_arena_eager_commit, 0);
+    mi_option_set(mi_option_eager_commit_delay, 1);
     mi_option_set(mi_option_purge_delay, g_purge_delay_ms);
-    mi_option_set(mi_option_purge_decommits, 0);
+    mi_option_set(mi_option_arena_purge_mult, 1);
+    mi_option_set(mi_option_purge_decommits, g_purge_decommits ? 1 : 0);
+    mi_option_set(mi_option_abandoned_page_purge, 1);
+    mi_option_set(mi_option_arena_reserve, g_arena_reserve_mb * 1024L);
     mi_option_set(mi_option_allow_large_os_pages, 0);
     mi_option_set(mi_option_destroy_on_exit, 0);
 
@@ -326,10 +335,14 @@ AllocatorStatsSnapshot get_opt_allocator_stats() {
     AllocatorStatsSnapshot snap{};
     snap.enabled          = g_enabled;
     snap.installed        = g_installed;
+    snap.eager_commit     = g_eager_commit;
+    snap.purge_decommits  = g_purge_decommits;
+    snap.low_mem_host     = g_low_mem_host;
     snap.hooks_installed  = g_hooks_ok;
     snap.hooks_failed     = g_hooks_failed;
     snap.mimalloc_version = mi_version();
     snap.purge_delay_ms   = g_purge_delay_ms;
+    snap.arena_reserve_mb = g_arena_reserve_mb;
 
     for (uint32_t i = 0; i < kMaxStatSlots; ++i) {
         const AllocThreadStats& s = g_thread_stats[i];
@@ -352,7 +365,9 @@ OptModuleResult init_opt_allocator(const MtContext& ctx) {
     res.name = "allocator";
 
     g_log_fn       = ctx.log_fn;
-    g_enabled      = mts_env_bool(L"MTS_OPT_ALLOCATOR", false);
+    const bool low_mem_explicit = mts_is_low_mem_mode_explicit();
+    const bool force_in_low_mem = mts_env_bool(L"MTS_ALLOC_FORCE_IN_LOW_MEM", false);
+    g_enabled      = mts_env_bool(L"MTS_OPT_ALLOCATOR", false) && (!low_mem_explicit || force_in_low_mem);
     g_installed    = false;
     g_hooks_ok     = 0;
     g_hooks_failed = 0;
@@ -361,7 +376,11 @@ OptModuleResult init_opt_allocator(const MtContext& ctx) {
     if (!g_enabled) {
         res.enabled   = false;
         res.installed = false;
-        std::snprintf(res.summary, sizeof(res.summary), "disabled (MTS_OPT_ALLOCATOR=0)");
+        if (low_mem_explicit && mts_env_bool(L"MTS_OPT_ALLOCATOR", false)) {
+            std::snprintf(res.summary, sizeof(res.summary), "disabled (MTS_LOW_MEM_MODE=1)");
+        } else {
+            std::snprintf(res.summary, sizeof(res.summary), "disabled (MTS_OPT_ALLOCATOR=0)");
+        }
         return res;
     }
 
@@ -375,9 +394,10 @@ OptModuleResult init_opt_allocator(const MtContext& ctx) {
     }
 
     constexpr int kUnsetSentinel = -999999;
+    const int default_purge_ms   = mts_is_low_memory_host() ? 500 : 2000;
     int purge_delay_ms = mts_env_int(L"MTS_MIMALLOC_PURGE_DELAY_MS", kUnsetSentinel);
     if (purge_delay_ms == kUnsetSentinel) {
-        purge_delay_ms = mts_env_int(L"MTS_ALLOC_PURGE_DELAY", 2000);
+        purge_delay_ms = mts_env_int(L"MTS_ALLOC_PURGE_DELAY", default_purge_ms);
     }
     if (!configure_and_warmup_mimalloc(purge_delay_ms)) {
         res.hooks_failed = static_cast<uint32_t>(_countof(kAllocatorHooks));
@@ -498,12 +518,19 @@ OptModuleResult init_opt_allocator(const MtContext& ctx) {
     res.installed    = g_installed;
 
     std::snprintf(res.summary, sizeof(res.summary),
-                  "v314 mimalloc v%d.%d.%d eager_commit=1 purge_delay=%ldms purge_decommits=0 hooks=%u/7 aligned=%s",
+                  "v314 mimalloc v%d.%d.%d eager_commit=%d purge_delay=%ldms purge_decommits=%d arena=%ldMB low_mem=%d hooks=%u/7 aligned=%s",
                   mi_version() / 100, (mi_version() % 100) / 10, mi_version() % 10,
-                  g_purge_delay_ms, g_hooks_ok, ok_aligned_pair ? "direct" : "via_base");
+                  g_eager_commit ? 1 : 0, g_purge_delay_ms, g_purge_decommits ? 1 : 0,
+                  g_arena_reserve_mb, g_low_mem_host ? 1 : 0,
+                  g_hooks_ok, ok_aligned_pair ? "direct" : "via_base");
 
     alloc_logf("ALLOCATOR[v314] READY: %s", res.summary);
     return res;
+}
+
+void opt_allocator_force_purge() noexcept {
+    if (!g_installed) return;
+    mi_collect(true);
 }
 
 void shutdown_opt_allocator(bool process_terminating) {

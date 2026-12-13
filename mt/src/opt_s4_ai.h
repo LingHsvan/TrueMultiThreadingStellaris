@@ -76,7 +76,7 @@ namespace mts {
 
 namespace s4_ai_rva {
 
-// 12 Hook targets + 1 verified mid-function code patch (13 sites total, 0 collisions)
+// 13 Hook targets + 1 verified mid-function code patch (14 sites total, 0 collisions)
 inline constexpr uint32_t kWorkerPopOrWait         = 0x01d052a0u; // S4A1 detour
 inline constexpr uint32_t kAiFindSafePath          = 0x00cbd3f0u; // S4A2a detour
 inline constexpr uint32_t kBypassCanCountryUse     = 0x006f11c0u; // S4A2b detour
@@ -90,6 +90,7 @@ inline constexpr uint32_t kSumCountryLoopPatch     = 0x017d25c0u; // S4A5c 29B p
 inline constexpr uint32_t kTriggerEvaluate         = 0x003dc8a0u; // S4A6a detour
 inline constexpr uint32_t kAndTriggerEvalImpl      = 0x003de720u; // S4A6b detour
 inline constexpr uint32_t kOrTriggerEvalImpl       = 0x01afbe50u; // S4A6c detour
+inline constexpr uint32_t kTriggerMgrValidate      = 0x003dba80u; // S4A6d UAF-guard detour (CTriggerManager::ValidateAllTriggers)
 
 // Audited internal Stellaris helpers (called directly, NEVER hooked)
 inline constexpr uint32_t kPrivRingPop             = 0x01d06060u;
@@ -115,6 +116,16 @@ inline constexpr uint32_t kCalcSystemDistance      = 0x00769020u;
 
 inline constexpr uint32_t kTriggerCheckScope       = 0x003dcfe0u;
 inline constexpr uint32_t kScriptedTriggerEvalImpl = 0x01b02060u;
+inline constexpr uint32_t kNorTriggerEvalImpl      = 0x01afc550u;
+inline constexpr uint32_t kNandTriggerEvalImpl     = 0x01afcb70u;
+inline constexpr uint32_t kAlwaysTriggerEvalImpl   = 0x01b02a00u;
+inline constexpr uint32_t kIsCountryTypeEvalImpl   = 0x01b400a0u;
+inline constexpr uint32_t kPrereqListVtRva         = 0x02560cb8u;
+inline constexpr uint32_t kPrereqOrListVtRva       = 0x02560ce8u;
+inline constexpr uint32_t kPrereqTechVtRva         = 0x025acca8u;
+// Pure read-only leaf function CEventTarget::IsValidChain (0x003e7a40..0x003e7d9d; no .pdata, 0 locks/allocs).
+inline constexpr uint32_t kEventTargetChainCheckLo = 0x003e7a40u;
+inline constexpr uint32_t kEventTargetChainCheckHi = 0x003e7da0u;
 
 // Audited Stellaris globals
 inline constexpr uint32_t kGameStatePtr            = 0x03359b98u;
@@ -122,6 +133,13 @@ inline constexpr uint32_t kGalObjPoolPtr           = 0x0335a398u;
 inline constexpr uint32_t kNullGalObjPtr           = 0x03359b80u;
 inline constexpr uint32_t kBypassPoolPtr           = 0x0335a228u;
 inline constexpr uint32_t kNullBypassPtr           = 0x03359050u;
+inline constexpr uint32_t kCountryPoolPtr          = 0x0335a1e8u;
+inline constexpr uint32_t kNullCountryPtr          = 0x03358118u;
+inline constexpr uint32_t kMegaPoolPtr             = 0x0335a1f0u;
+inline constexpr uint32_t kNullMegaPtr             = 0x03358f30u;
+inline constexpr uint32_t kNullRelationPtr         = 0x03358a20u;
+inline constexpr uint32_t kNullCountryDiploPtr     = 0x03358458u;
+inline constexpr uint32_t kNullCountryTechPtr      = 0x03358d80u;
 inline constexpr uint32_t kStarbasePoolPtr         = 0x0335a338u;
 inline constexpr uint32_t kNullStarbasePtr         = 0x03357f10u;
 inline constexpr uint32_t kModDefsTablePtr         = 0x02a42d50u;
@@ -132,7 +150,9 @@ inline constexpr uint32_t kFleetStarbaseCostGlobal = 0x03396e88u;
 inline constexpr uint32_t kScriptProfilerFlag      = 0x0339b42bu;
 
 // Audited struct offsets
+inline constexpr size_t   kGameStateSubtickOff     = 0x0008u;
 inline constexpr size_t   kGameStateDateTicksOff   = 0x00c0u;
+inline constexpr size_t   kGameStateDateDaysOff    = 0x00c4u;
 
 inline constexpr size_t   kPoolSlotsOff            = 0x0018u;
 inline constexpr size_t   kPoolCapOff              = 0x0020u;
@@ -156,24 +176,70 @@ inline constexpr size_t   kSqSharedContPtrOff      = 0x02d8u;
 inline constexpr size_t   kSharedContRingOff       = 0x0080u;
 
 inline constexpr size_t   kGalObjHandleOff         = 0x0008u;
+inline constexpr size_t   kGalObjCtrlCountryOff    = 0x006cu;
 inline constexpr size_t   kGalObjHyperDataOff      = 0x0650u;
 inline constexpr size_t   kGalObjHyperCntOff       = 0x065cu;
 inline constexpr size_t   kGalObjBpDataOff         = 0x0670u;
 inline constexpr size_t   kGalObjBpCntOff          = 0x067cu;
 inline constexpr size_t   kGalObjStarbaseHandleOff = 0x12f8u;
+inline constexpr size_t   kGalObjOwnerCountryOff   = 0x1598u;
 inline constexpr size_t   kHyperlaneStride         = 0x0020u;
 inline constexpr size_t   kHyperlaneTargetOff      = 0x0008u;
 
 inline constexpr size_t   kBypassHandleOff         = 0x0008u;
+inline constexpr size_t   kBypassSys18Off          = 0x0018u;
 inline constexpr size_t   kBypassConnDataOff       = 0x0040u;
 inline constexpr size_t   kBypassConnCntOff        = 0x004cu;
 inline constexpr size_t   kBypassTypePtrOff        = 0x0050u;
+inline constexpr size_t   kBypassOwnerTypeOff      = 0x0060u;
+inline constexpr size_t   kBypassOwnerHandleOff    = 0x0064u;
+inline constexpr size_t   kBypassActiveOff         = 0x0068u;
+inline constexpr size_t   kBypassCtrlCountryOff    = 0x006cu;
 inline constexpr size_t   kBypassSystemOff         = 0x0078u;
+inline constexpr size_t   kBpTypePrereqDataOff     = 0x0090u;
+inline constexpr size_t   kBpTypePrereqCntOff      = 0x009cu;
+inline constexpr size_t   kBpTypeTrig2StructOff    = 0x0160u;
+inline constexpr size_t   kBpTypeTrig2CntOff       = 0x01ecu;
+inline constexpr size_t   kBpTypeTrig1StructOff    = 0x0238u;
+inline constexpr size_t   kBpTypeTrig1CntOff       = 0x02c4u;
 inline constexpr size_t   kBpTypeWindupOff         = 0x0640u;
 inline constexpr size_t   kBpTypeWinddownOff       = 0x0644u;
+inline constexpr size_t   kBpTypeEnabledOff        = 0x0664u;
+inline constexpr size_t   kBpTypeReqExploredOff    = 0x0667u;
+inline constexpr size_t   kBpTypeChkUsableOff      = 0x0669u;
+inline constexpr size_t   kBpTypeCheckAccessOff    = 0x066au;
+inline constexpr size_t   kBpTypeCheckHostileOff   = 0x066bu;
 
+inline constexpr size_t   kMegaHandleOff           = 0x0008u;
+inline constexpr size_t   kMegaOwnerCountryOff     = 0x01d0u;
+
+inline constexpr size_t   kCountryValidIfaceOff    = 0x0018u;
+inline constexpr size_t   kCountryHandleOff        = 0x0020u;
 inline constexpr size_t   kCountryBpCacheDataOff   = 0x01d0u;
 inline constexpr size_t   kCountryBpCacheCntOff    = 0x01dcu;
+inline constexpr size_t   kCountryAccessDataOff    = 0x0200u;
+inline constexpr size_t   kCountryAccessCntOff     = 0x020cu;
+inline constexpr size_t   kCountryHostileDataOff   = 0x0218u;
+inline constexpr size_t   kCountryHostileCntOff    = 0x0224u;
+inline constexpr size_t   kCountryTechVecPtrOff    = 0x1ac0u;
+inline constexpr size_t   kCountryTechVecCntOff    = 0x1accu;
+inline constexpr size_t   kCountryTechMapCntOff    = 0x1ae4u;
+inline constexpr size_t   kCountryTechSumOff       = 0x1c30u;
+inline constexpr size_t   kCountryTypePtrOff       = 0x2f28u;
+inline constexpr size_t   kCountryTypeFlagsOff     = 0x0080u;
+inline constexpr size_t   kCountryDiploObjOff      = 0x2f50u;
+inline constexpr size_t   kCountryTechObjOff       = 0x2f58u;
+inline constexpr size_t   kCountryUsableBpPtrOff   = 0x38f0u;
+inline constexpr size_t   kCountryUsableBpCntOff   = 0x38fcu;
+inline constexpr size_t   kCountryExpBpPtrOff      = 0x3908u;
+inline constexpr size_t   kCountryExpBpCntOff      = 0x3914u;
+
+inline constexpr size_t   kDiploMgrRelMapOff       = 0x3040u;
+inline constexpr size_t   kRelMapValsOff           = 0x0018u;
+inline constexpr size_t   kRelMapKeysOff           = 0x0060u;
+inline constexpr size_t   kRelMapCntOff            = 0x006cu;
+inline constexpr size_t   kRelTruceOff             = 0x00f4u;
+inline constexpr size_t   kRelFlagsOff             = 0x0120u;
 
 inline constexpr size_t   kStarbaseHandleOff       = 0x0020u;
 inline constexpr size_t   kStarbaseValidIfaceOff   = 0x0018u;
@@ -198,12 +264,21 @@ inline constexpr size_t   kModDefFlagsOff          = 0x00a8u;
 
 inline constexpr size_t   kTrigFlagByteOff         = 0x0008u;
 inline constexpr size_t   kTrigExtraScopeOff       = 0x0030u;
+inline constexpr size_t   kTrigTokenIdOff          = 0x0038u;
 inline constexpr size_t   kTrigChildrenDataOff     = 0x0080u;
 inline constexpr size_t   kTrigChildrenCntOff      = 0x008cu;
 inline constexpr size_t   kTrigScriptedInnerOff    = 0x00d0u;
 inline constexpr size_t   kTrigScriptedExpectOff   = 0x00e0u;
 inline constexpr size_t   kTrigScriptedModeOff     = 0x00e8u;
 inline constexpr size_t   kScopeTypeMaskOff        = 0x0008u;
+
+// CTriggerManager::m_ResolvedTriggers Robin-Hood flat hash set offsets (verified in 0x003dba80..0x003dbaea)
+inline constexpr size_t   kTrigMgrResolvedDataOff  = 0x0010u; // buckets*
+inline constexpr size_t   kTrigMgrResolvedMaskOff  = 0x001cu; // int32_t mask
+inline constexpr size_t   kTrigMgrResolvedExtraOff = 0x0020u; // uint8_t max_probe_extra
+inline constexpr size_t   kTrigMgrBucketStride     = 0x0010u; // 16-byte bucket
+inline constexpr size_t   kTrigMgrBucketActiveOff  = 0x0004u; // uint8_t probe_dist (0=empty, 0xFF=sentinel)
+inline constexpr size_t   kTrigMgrBucketPtrOff     = 0x0008u; // CTrigger*
 
 inline constexpr int64_t  kFixedPointOne           = 100000LL;  // 0x186a0
 inline constexpr int64_t  kUnreachableCost         = -100000LL; // 0xfffffffffffe7960
@@ -263,6 +338,8 @@ struct S4AiStatsSnapshot {
     uint64_t safepath_fallbacks        = 0;
     uint64_t bypass_canuse_calls       = 0;
     uint64_t bypass_canuse_hits        = 0;
+    uint64_t bypass_canuse_cross_hits  = 0;
+    uint64_t bypass_canuse_scope_hits  = 0;
 
     // S4A3: Fleet Pathfinding (Std + Alt)
     uint64_t fleetpath_calls           = 0;
@@ -396,6 +473,93 @@ void s4_ai_get_sum_country_patch(
     const uint8_t** out_expected,
     const uint8_t** out_patch,
     size_t*         out_len) noexcept;
+
+// S4A2b: Multi-country cross-phase self-validating CBypass::CanCountryUse cache.
+enum : uint8_t {
+    kBpCacheEmpty           = 0u,
+    kBpCacheModeAiEpoch     = 1u, // in_ai == true (UpdateAI frozen epoch)
+    kBpCacheModeCrossPhase  = 2u, // in_ai == false, pure bypass + full bp/country/diplo state stamp
+    kBpCacheModeSearchScope = 3u, // inside FleetFindPath / AiFindSafePath (even scripted bypasses)
+};
+
+struct alignas(64) S4AiBypassCacheEntry {
+    const void* bp           = nullptr;
+    const void* country      = nullptr;
+    uint64_t    epoch        = 0;
+    uint64_t    bp_sig0      = 0;
+    uint64_t    bp_sig1      = 0;
+    uint64_t    country_sig  = 0;
+    uint64_t    diplo_sig    = 0;
+    uint8_t     val          = 0;
+    uint8_t     mode         = kBpCacheEmpty;
+    uint8_t     pad[6]       = {};
+};
+static_assert(sizeof(S4AiBypassCacheEntry) == 64, "S4AiBypassCacheEntry must be 64 bytes");
+
+struct S4AiBypassTypePuritySlot {
+    const void* bp_type = nullptr;
+    uint8_t     state   = 0; // 0=unknown, 1=scripted, 2=pure
+};
+
+struct S4AiBypassCache {
+    static constexpr uint32_t kTableSize      = 16384u; // 16K * 64B = 1 MB per active thread
+    static constexpr uint32_t kTableMask      = kTableSize - 1u;
+    static constexpr uint32_t kMaxProbe       = 8u;
+    static constexpr uint32_t kTypePurityCap  = 64u;
+
+    S4AiBypassCacheEntry*   entries    = nullptr;
+    uint32_t                evict_rr   = 0u;
+    uint32_t                type_rr    = 0u;
+    S4AiBypassTypePuritySlot type_cache[kTypePurityCap]{};
+
+    static inline uint32_t hash_key(const void* bp, const void* country) noexcept {
+        uint64_t x = reinterpret_cast<uintptr_t>(bp) * 0x9E3779B97F4A7C15ULL;
+        x ^= reinterpret_cast<uintptr_t>(country) * 0xBF58476D1CE4E5B9ULL;
+        x ^= x >> 30;
+        x *= 0xBF58476D1CE4E5B9ULL;
+        x ^= x >> 27;
+        return static_cast<uint32_t>(x) & kTableMask;
+    }
+
+    bool init_heap() noexcept;
+    void free_heap() noexcept;
+    void clear() noexcept;
+};
+
+struct S4AiBypassEnv {
+    uint32_t       date_days             = 0;
+    uint32_t       date_ticks            = 0;
+    const uint8_t* gal_pool              = nullptr;
+    const uint8_t* null_gal              = nullptr;
+    const uint8_t* country_pool          = nullptr;
+    const uint8_t* null_country          = nullptr;
+    const uint8_t* mega_pool             = nullptr;
+    const uint8_t* null_mega             = nullptr;
+    const uint8_t* null_relation         = nullptr;
+    const uint8_t* null_diplo_obj        = nullptr;
+    bool           use_trig_table        = true;
+    bool           allow_mock_tech_prereq = false;
+};
+
+using S4AiBypassOrigFn = uint8_t (__fastcall*)(const void* bp, const void* country);
+
+uint8_t s4_ai_bypass_can_use_eval(
+    const void*           bp,
+    const void*           country,
+    S4AiBypassCache&      cache,
+    const S4AiBypassEnv&  env,
+    bool                  in_ai,
+    uint64_t              ai_epoch,
+    uint32_t              search_depth,
+    uint64_t              search_epoch,
+    S4AiBypassOrigFn      orig_fn,
+    uint64_t*             out_total_calls = nullptr,
+    uint64_t*             out_total_hits  = nullptr,
+    uint64_t*             out_cross_hits  = nullptr,
+    uint64_t*             out_scope_hits  = nullptr) noexcept;
+
+// S4A3: Fleet-pointer key relaxation predicate matching 0x00f81960/0x00f8a220/0x00f8a370/0x00f8a420.
+uint64_t s4_ai_fleet_effective_key(uint8_t variant, const uint64_t ctx_words[4]) noexcept;
 
 // Verify-table & stats accessors
 size_t            get_s4_ai_verify_table(const S4AiVerifyEntry** out_entries);

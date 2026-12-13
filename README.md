@@ -6,7 +6,12 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Plug-and-play universal single-binary C++20 runtime performance & multi-threading optimizer for **Stellaris v4.6.2 "Corona Borealis" (checksum `9281`)** and **Stellaris v3.14.1592653 "Circinus" (checksum `b9c5`)** on Windows x64 — zero gameplay rule cuts, **100% bit-exact operator equivalence verified by 150M+ live shadow checks & 30-day SHA-256 gamestate parity across both versions**, and plug-and-play 2-file deployment (`version.dll` + `stellaris_mt.ini`) with automatic target detection.
+Plug-and-play universal single-binary C++20 runtime performance & multi-threading optimizer for **Stellaris v4.6.2 "Corona Borealis" (checksum `9281`)** and **Stellaris v3.14.1592653 "Circinus" (checksum `b9c5`)** on **Windows x64** (`version.dll` + `stellaris_mt.ini`), plus a native **macOS Apple Silicon (`arm64`)** Mach-O source port (`libstellaris_mt.dylib`, **exclusively for Stellaris v4.6.2 `9281`**) — zero gameplay rule cuts, unchanged vanilla checksums (`9281` / `b9c5`), and **100% bit-exact operator equivalence verified by 150M+ live shadow checks & 30-day SHA-256 gamestate parity**.
+
+> [!IMPORTANT]
+> **Platform & Game-Version Support Matrix (`v1.2.0`)**:
+> - **Windows x64 (`version.dll` + `stellaris_mt.ini`)**: Universal single binary supporting **both Stellaris v4.6.2 (`9281`)** (20 modules, 205 verified sites) **and Stellaris v3.14.1592653 (`b9c5`)** (9 modules, 102 verified sites).
+> - **macOS Apple Silicon `arm64` (`libstellaris_mt.dylib`, built from source)**: **Exclusively targets Stellaris v4.6.2 (`9281`)** (`LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`, 6 Apple Silicon modules, 75 ARM64 hooks). **Stellaris v3.14 and Intel x86_64 Macs are NOT supported on macOS** (unrecognized binaries pass through cleanly with `0` hooks).
 
 > [!NOTE]
 > **Disclaimer**: This is an **unofficial, free, non-commercial, open-source** research & performance optimization project. It is **not affiliated with, endorsed by, or supported by Paradox Interactive**. It contains **zero** Paradox game assets, does not unlock DLCs, does not bypass DRM, and modifies no game files on disk. Every hook enforces strict x64 machine-code signature checks and safely refuses to patch on unsupported game versions.
@@ -28,7 +33,10 @@ Native Stellaris **v4.6.2 (`9281`)**, 5,000-star galaxy (`4,971` star systems, `
 | **Average Sim Speed** | `1,032.5 ms/day` | **`310.2 ms/day`** | **`3.33×` throughput** |
 
 - **Long-Run Stability (v4.6.2)**: Continuous 80-year 5,000-star galaxy evolution (`2220 -> 2300`, `65 min`, `5.05B` `mimalloc` allocations) completed with **`0` crashes** and flat physical memory (**`PeakWS = 5,268 MB`**), including the Stage 6 `S6R5b` periodic D3D11/Gfx drain-floor fix.
-- **`v1.1.0` L2-Resident Sparse CSR & Bidirectional / Resumable Dijkstra (`opt_ai`)**: Eliminates `O(K^3)` Floyd-Warshall, `O(N^2)` portal tables, and the `512`-portal cap in favor of `<220 KB` L2-resident Forward/Reverse Sparse CSR + Bidirectional 4-ary Heap Dijkstra / BFS + 8-slot Resumable Source/Sink Cache (**`10.49×` faster `RecalcCachedData` save-load** and **`+22.4%` faster simulation** vs `v1.0.0` on 920-hyper-relay late-game galaxies, `-120 MB` lower RAM on 5,000-star galaxies, `0` fallbacks).
+- **`v1.2.0` Stage 9 Massive 6,302-Ship Fleet Battle A/B (v4.6.2 `9281`, `1920×1080` Foreground Visible, `tpt=1`, 10 Days)**:
+  - **Galaxy View (`sys=-1`, 6,302 ships fighting in `sys=125`)**: `73.53 s` (`7.35 s/day` Vanilla) -> `54.36 s` (`v1.1.0`) -> **`16.30 s` (`1.63 s/day` `v1.2.0`)** — **`4.51×` faster than Vanilla** (**`3.33×` faster than `v1.1.0`**).
+  - **Inside-System 3D Battle View (`sys=125`, 6,302 ships + ~6,400 missiles)**: `142.67 s` (`14.27 s/day` Vanilla) -> `107.85 s` (`v1.1.0`) -> **`71.00 s` (`7.10 s/day` `v1.2.0`)** — **`2.01×` faster than Vanilla** (**`1.52×` faster than `v1.1.0`**), `0` mismatches across `15,011+` live shadow checks.
+- **L2-Resident Sparse CSR & Bidirectional / Resumable Dijkstra (`opt_ai`)**: Eliminates `O(K^3)` Floyd-Warshall, `O(N^2)` portal tables, and the `512`-portal cap in favor of `<220 KB` L2-resident Forward/Reverse Sparse CSR + Bidirectional 4-ary Heap Dijkstra / BFS + 8-slot Resumable Source/Sink Cache (**`10.49×` faster `RecalcCachedData` save-load** and **`+22.4%` faster simulation** vs `v1.0.0` on 920-hyper-relay late-game galaxies, `-120 MB` lower RAM on 5,000-star galaxies, `0` fallbacks).
 
 ### 2. Late-Game 5,000-Star Galaxy — Stellaris v4.6.1 (`25d2`, Year 2700)
 
@@ -75,7 +83,7 @@ Native Stellaris **v3.14.1592653 (`b9c5`)** (`v1.1.0` universal `version.dll`, 9
 
 - **Bit-exact SHA-256 parity**: 30-day short-window test saves match Vanilla **byte-for-byte** in uncompressed `debug_dumpgamestate` across **both** supported engines (v4.6.2: `9,529,518 bytes`, `0` diffs, `3,846,550` live shadow checks `0` mismatches; v4.6.1: `9,660,596 bytes`, `674,562 / 674,562` lines, `0` diffs; **v3.14.1592653: `11,859,109 bytes`, `random_count` delta `0`, exact SHA-256 match**). *(Note: over long multi-year runs or different frame-rate cadences, Stellaris's stock wall-clock AI budget naturally diverges even between consecutive Vanilla runs.)*
 - **Live Shadow Verification**: **`149,704,259` live shadow checks** across all 8 runtime verifiers (`MTS_*_VERIFY=1`) with all 10 v4.6+ mods enabled -> **`0` mismatches**; on v3.14, all **9/9 modules** passed new-game smoke shadow verification (`4,812,611` checks) with **`0` mismatches**.
-- **Static & Unit Tests**: All **154 verified v4.6.2 sites** (11 modules) and **101 verified v3.14 sites** (9 modules) pass Capstone x64 disassembly & signature audit (`mt/verify_all.py`: `0 error(s)`), **19/19 C++ unit test suites PASS** (17 standalone CI-safe suites + 2 local PIC real-code cross-check suites), and DLL imports stay strictly within `KERNEL32 / USER32 / ADVAPI32` with `17/17` `version.dll` proxy exports.
+- **Static & Unit Tests**: All **205 verified v4.6.2 sites** (20 modules) and **102 verified v3.14 sites** (9 modules) pass Capstone x64 disassembly & signature audit (`mt/verify_all.py`: `0 error(s)`), **34/34 Windows C++20 unit test suites** and **6/6 macOS arm64 unit test suites PASS**, static PE `.tls` stays under `5 KB/thread`, and DLL imports stay strictly within `KERNEL32 / USER32 / ADVAPI32` with `17/17` `version.dll` proxy exports.
 
 ---
 
@@ -99,20 +107,19 @@ Stellaris/
 
 ### Step 3: (Optional) Tune `stellaris_mt.ini` for Your CPU
 The included `stellaris_mt.ini` works **out of the box**, or you can open it in Notepad to pick a hardware preset:
-- **Single-CCD AMD 3D V-Cache (`5800X3D` / `5700X3D` / `7800X3D` / `9800X3D`) or standard 6–8 core CPUs** — **active by default; no edits needed**.
-- **Dual-CCD AMD 3D V-Cache (`7950X3D` / `9950X3D`)** — scroll down to `[preset_dual_ccd_x3d]`, delete the leading `# ` on each line in that block, and save (pins simulation to the 96 MB V-Cache CCD0 and routes background jobs to CCD1).
-- **Dual-CCD Non-X3D AMD Ryzen 9 (`5900X` / `5950X` / `7900X` / `7950X` / `9900X` / `9950X`)** — in `v1.1.0`, Main + Normal workers already run unpinned across both CCDs with `BelowNormal` offloaded to CCD1 out of the box; scroll down to `[preset_dual_ccd_non_x3d]` and delete the leading `# ` on each line to scale `MTS_SMT_THREADS` to `14–16` across all 12–16 physical cores.
-- **Intel 12th/13th/14th-Gen Hybrid / Core Ultra / Other Multi-Core CPUs** — scroll down to `[preset_intel_hybrid]`, delete the leading `# ` on each line in that block, and save.
+- **All CPUs Auto-Tuned Out of the Box (`MTS_SMT_THREADS = 0`)**: Automatically detects and configures Single-CCD AMD X3D (`5800X3D` / `7800X3D` / `9800X3D`), Dual-CCD Asymmetric X3D (`7950X3D` / `9950X3D`), Symmetric Dual-CCD Ryzen 9 (`5900X`–`9950X`), Intel 12th–15th Gen / Core Ultra Hybrid P+E (`EfficiencyClass` P/E `CpuSets` + automatic non-AMD Zen-spin gating), and homogeneous multi-core CPUs with zero manual editing. Optional manual override blocks (`[preset_dual_ccd_x3d]`, `[preset_dual_ccd_non_x3d]`, `[preset_intel_hybrid]`, `[preset_low_memory_16gb]`) remain available in `stellaris_mt.ini`.
 - *(Recommended optional boost)* Delete the leading `# ` on `# MTS_RENDER_FAST_HZ = 30` under `[render_stage6]` for even faster hands-off Fastest-speed Galaxy-Map simulation (instantly restores full native 60–240 FPS on any mouse move, wheel zoom, click, pause, or solar-system view).
 
 ### Step 4: Launch Stellaris Normally & Verify It Is Active
 1. **Just click Play**: Launch Stellaris normally from Steam or the Paradox Launcher — **you do NOT need to enable any mod in the Paradox Launcher, and you do NOT need any Steam launch options** (Ironman, checksums `9281` / `b9c5`, existing saves, and mods all work seamlessly).
 2. **Verify it is working**: Once the game starts, **`stellaris_mt.log`** is created automatically next to `stellaris.exe`. Open it in Notepad and confirm:
-   - Line 1 shows `stellaris_mt v1.1.0 initialized (...)` and `TARGET: ...` matches your game version (`v4.6.2-9281` or `v3.14.1592653-b9c5`)
+   - Line 1 shows `stellaris_mt v1.2.0 initialized (...)` and `TARGET: ...` matches your game version (`v4.6.2-9281` or `v3.14.1592653-b9c5`)
    - `CONFIG: loaded ... keys from ...\stellaris_mt.ini`
    - Every enabled module reports `OPT MODULE ... enabled=1 installed=1 ... hooks_failed=0`
 
 > **Troubleshooting**: If **`stellaris_mt.log` does not appear** after launching Stellaris, verify that `version.dll` and `stellaris_mt.ini` sit directly next to `stellaris.exe` (not inside a subfolder).
+>
+> **16 GB RAM + Heavy Modpacks (40+ Workshop Mods) & Commit Diagnostics**: Large cosmetic/content modpacks can push vanilla Stellaris's Windows Commit Charge (`PrivateUsage`) past `11–13 GB` even while physical `WorkingSet` is only `~4–5 GB`. `opt_allocator` now uses demand-committed 64 KiB slices + `MEM_DECOMMIT` + abandoned-segment reclamation by default (saving `4–6 GB` of Commit Charge vs eager 32 MiB segments), and automatically triggers an emergency purge + diagnostic dump if system commit exceeds `85%`. On **16 GB RAM** laptops/PCs running **40+ mods**, we also recommend: (1) setting Windows Pagefile max size to **`>= 24–32 GB`** (and running `wsl --shutdown` if `vmmemWSL` is holding background commit), (2) uncommenting **`[preset_low_memory_16gb]` (`MTS_LOW_MEM_MODE = 1`)** in `stellaris_mt.ini`, and (3) setting **`MTS_MEM_DIAG = 1`** to log full `VirtualQuery` `MEM_COMMIT` breakdowns directly to `stellaris_mt.log`.
 >
 > Prefer compiling `version.dll` yourself? See [Build From Source](#build-from-source-windows-x64) below.
 
@@ -125,17 +132,20 @@ Close Stellaris and delete `version.dll`, `stellaris_mt.ini`, and `stellaris_mt.
 
 ## Architecture Overview
 
-### Stellaris v4.6.2 "Corona Borealis" (`9281`) — 11 Modules · 154 Verified Sites
+### Stellaris v4.6.2 "Corona Borealis" (`9281`) — 20 Modules · 205 Verified Sites (Windows x64)
 
 | Stage | Modules | Key Optimizations |
 |---|---|---|
-| **Stage 3A — Core Runtime** | `opt_distmatrix`, `opt_allocator`, `opt_scheduler` | 16T parallel CSR Dijkstra galactic distance matrix (`11.6×` save load); Microsoft `mimalloc` v2.2.7 thread-local allocator (`250×` multi-thread alloc throughput, `-2.2 GB` RAM); Clausewitz `WakeFix` + lock-free `TaskSlab` + 5 in-place TTAS spinlock patches + Zen PAUSE tuning + asymmetric X3D CCD0 pinning vs unpinned dual-CCD non-X3D scheduling & native `BelowNormal` priority. |
+| **Stage 3A — Core Runtime** | `opt_distmatrix`, `opt_allocator`, `opt_scheduler` | 16T parallel CSR Dijkstra galactic distance matrix (`11.6×` save load); Microsoft `mimalloc` v2.2.7 demand-commit + `MEM_DECOMMIT` allocator (`-4 to -6 GB` Commit Charge, `-2.2 GB` RAM); Clausewitz `WakeFix` + lock-free `TaskSlab` + 5 TTAS spinlock patches + Zen PAUSE tuning + auto X3D / Dual-CCD / Intel Hybrid P+E `CpuSets` placement. |
 | **Stage 3B — Simulation Overhaul** | `opt_ai`, `opt_daily`, `opt_micro` | `<220 KB` L2-resident Forward/Reverse Sparse CSR + Bidirectional 4-ary Heap Dijkstra / Level-BFS + 8-slot Resumable Source/Sink Cache (zero `512`-portal cap), LPT country dispatch + `tpt=1` main-thread freeze shield, diplo TLS fix; sector BFS & parallel ship recalc + AVX2 modifier scan + system access cache + parallel `CountryFocus`; parallel `ShipMicroSerial` + exact 157,081-entry `Sin` LUT + zero-copy ship batches. |
 | **Stage 4 — Deep Parallelism** | `opt_s4_daily`, `opt_s4_micro`, `opt_s4_ai` | Parallel `any_relation`, empty-bucket modifier skip, sensor/visibility & sector caches, AVX2 ship regen; 8T `FleetMove` (zero-write stationary skip), parallel `Aura` + Murmur3 diff, O(1) counter-PRNG, Combat/Hangar fast paths; worker sentinel spin-storm fix, resumable pathing, fleet sort dedup, `NPlanetJobs` hash cache, iterative `CTrigger` AST evaluator + `.rdata` `CCompositeTrigger::CheckSynchronized` UAF-child sanitizer. |
 | **Stage 5 — Daily Fusion & Zero-RFO** | `opt_s5_daily` | Empty `DelayedEvents` O(1) skip & dead-code removal; `S5A7` `double`-ABI RDTSC `MidTickRender` pre-gate & `S5A8` 64-fleet `DailyUpdateSerial` mid-tick render checkpoints; fused 3-in-1 `CalcRegenAll` & `CalcPower` + HSA carry-over cache (`16384`-slot TLS LUT for heavy modpacks); `FleetPar` LPT + `ShipRecalc` epoch dedup; zero-RFO `CModifier` merge/clone + leaf `MarkDirty` skip; sparse incremental `CloakDetect` + Pass2/Pass4 overhaul. |
 | **Stage 6 & 6.5 — 2D GUI & Interactive Smoothness** | `opt_s6_render` | `S6R1v4` Adaptive Per-Parent Giant-Container Mirror (8T parallel visibility pre-scan, 99.6–99.99% hit rate, immune to HUD churn); zero-alloc `CullIcons`; `S6R3` 8T parallel 176k-widget `HandleInput` pre-filter (preserving hover tooltips & focused widgets across paced/mid-tick frames); `S6R6` `O(N)` solar-system-entry icon compaction (`~80 ms -> ~15 µs`) + 67% off-screen viewport gating; `S6R4` cached `GetDoubleClickTime`; `S6R7` smooth camera zoom/pan/system-entry 16 ms frame budget; `S6R5` Smart 30Hz Galaxy FF pacing + zero-syscall minimized skip. |
+| **Stage 7 — Monthly, Interior AI & Pop Modifiers** | `opt_s7_monthly` (+4 submodules), `opt_s7_interior`, `opt_s7_popmod` | O(1) species dedup, `CPopGroup` flat hash, 128-bit ethic interner, defense-army skip + 1024-bit ordinal bitset, 2-stage OCC parallel colony precompute, multi-source CSR border distance table; O(N+E) civilian-ship reachable BFS + tooltip-free AI building prechecks; AVX2 256B `CModifier` clone + fused devirt children release. |
+| **Stage 8 — Lazy Pop Trees & Daily Fast-Gates** | `opt_s8_daily` (+4 submodules) | Demand-driven lazy `CPopGroup` tooltip `m_Children` construction + leaf skips; `CFleet::DailyUpdateSerial` & `CAutoFleetOrder` fast-gates; `CPopGroup::DailyUpdateSerial` & `PrePass2` fast-paths; `CCosmicStormManager` & Visibility Pass 6 acceleration. |
+| **Stage 9 — Massive Fleet Combat & 3D Battle Render** | `opt_s9_combat` (`S9A`–`S9D`) | Phase-4 `SCombatTargetCache` prototype dedup (`93.75%` hit) + `98.78%` avg-range memo + 8T primary target scoring; `<512 KB` L2-resident 64B `ShipTargetHotEntry` table + `99.96%` weapon profile cache; `_mul128` 128-bit fixed-point damage math + single-pass AVX2 8-wide multi-ID modifier lookup; frozen-subtick duplicate `MidTickRender` dedup + `O(N)` `CTrailEffect` & `CShieldHitEffect` compaction (**`4.51×` Galaxy View / `2.01×` 3D System View** on 6,302-ship battles). |
 
-### Stellaris v3.14.1592653 "Circinus" (`b9c5`) — 9 Modules · 101 Verified Sites (`mt/src/v314/`)
+### Stellaris v3.14.1592653 "Circinus" (`b9c5`) — 9 Modules · 102 Verified Sites (`mt/src/v314/`, Windows x64)
 
 | Modules (`mt/src/v314/`) | Key Pre-4.0 Engine Optimizations |
 |---|---|
@@ -159,16 +169,24 @@ Outputs:
 - `build\version.dll` & `build\stellaris_mt.ini` (ready to copy directly next to `stellaris.exe`)
 - `mt\build\stellaris_mt.dll` & `mt\build\version.dll`
 - `mt\build\rip_profiler.exe` (multi-thread x64 stack-walk sampling profiler for both v4.6.2 & v3.14)
-- `mt\build\test_*.exe` (19 C++ unit test suites: 17 standalone CI-safe + 2 local PIC real-code cross-check suites)
+- `mt\build\test_*.exe` (34 C++20 unit test suites across core, v4.6.2 Stages 3A–9, and v3.14)
 
-To run unit tests & dual-target static binary verification (when local Stellaris binaries are installed):
+To run all 34 Windows unit tests & dual-target static binary verification:
 
 ```powershell
-cd mt
-.\build\test_hook.exe
-.\build\test_target_detect.exe
-python verify_all.py --target 4.6.2
-python verify_all.py --target 3.14
+powershell -ExecutionPolicy Bypass -File .github\Scripts\run_windows_test_matrix.ps1 -VerifyRootBuildOutput
+powershell -ExecutionPolicy Bypass -File .github\Scripts\verify_static.ps1
+```
+
+### Build From Source (macOS Apple Silicon `arm64` — Stellaris v4.6.2 `9281` ONLY)
+
+> **Scope Note**: The macOS Apple Silicon (`arm64`) port (`libstellaris_mt.dylib`, `mt/src/macos/`) **exclusively supports Stellaris v4.6.2 (`9281`, Mach-O `LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`)**. Stellaris v3.14 and Intel x86_64 Macs are not supported on macOS.
+
+Requirements: Apple Silicon Mac (M1 / M2 / M3 / M4) with Xcode Command Line Tools (`clang++`).
+
+```bash
+bash mt/build_macos.sh --test     # Builds mt/build_macos/libstellaris_mt.dylib & runs all 6 arm64 test suites
+bash mt/dist/install_macos.sh     # Installs libstellaris_mt.dylib + stellaris_mt.ini & generates launcher helper
 ```
 
 ---

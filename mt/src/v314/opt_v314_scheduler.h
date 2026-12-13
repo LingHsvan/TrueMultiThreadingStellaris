@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../mt_module.h"
+#include "../topology.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -231,16 +232,26 @@ struct MidTickRenderGate {
     bool try_acquire(int64_t now_qpc) noexcept;
 };
 
-// Pure AMD 3D V-Cache topology planner for v3.14's dual-pool (ShortTask / LongTask) architecture.
+// Cross-architecture topology planner for v3.14's dual-pool (ShortTask / LongTask) architecture.
 struct AffinityPlanV314 {
     uint32_t vcache_lp_count      = 0;
     uint32_t other_lp_count       = 0;
     int32_t  effective_cpu_count  = 0; // >0 overrides _Thrd_hardware_concurrency()
     int32_t  short_pool_cap       = 0; // >0 caps g_ShortTaskPool total workers
     int32_t  long_pool_cap        = 0; // >0 caps g_LongTaskPool total workers
-    uint32_t short_vcache_workers = 0; // first K ShortTask workers pinned to vcache_ccd_mask
+    uint32_t short_vcache_workers = 0; // first K ShortTask workers pinned to primary_mask
     bool     demote_excess_short  = false;
     int32_t  long_worker_win_prio = THREAD_PRIORITY_NORMAL;
+
+    // Stage 7E Hybrid Big.LITTLE / P+E & auto-tuning fields:
+    bool     is_hybrid_pe         = false;
+    bool     smt_is_auto          = false;
+    bool     pin_primary_short    = false;
+    uint64_t primary_mask         = 0; // p_core_mask (Hybrid) or vcache_ccd_mask (AMD/Homogeneous)
+    uint64_t offload_mask         = 0; // e_core_mask (Hybrid) or other_ccd_mask (Dual-CCD)
+    int32_t  zen_spin_mode        = 0;
+    bool     zen_spin_on          = false;
+    bool     zen_spin_auto_off    = false;
 };
 
 AffinityPlanV314 compute_v314_affinity_plan(
@@ -250,6 +261,18 @@ AffinityPlanV314 compute_v314_affinity_plan(
     bool     is_asymmetric_vcache,
     uint64_t vcache_ccd_mask,
     uint64_t other_ccd_mask) noexcept;
+
+AffinityPlanV314 compute_v314_topology_plan(
+    const CpuTopologyInfo& topo,
+    bool                   affinity_on,
+    bool                   smt_requested,
+    int32_t                raw_smt_threads,
+    int32_t                belownormal_env,
+    int32_t                zen_spin_mode,
+    bool                   symmetric_ccd_pin  = false,
+    bool                   belownormal_lowest = false) noexcept;
+
+bool run_v314_scheduler_topology_policy_selftest() noexcept;
 
 // Exposed verified descriptor table for static PE verification in test_v314_scheduler.cpp.
 struct SchedHookVerifyEntry {

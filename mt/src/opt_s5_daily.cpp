@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <utility>
 #include <vector>
@@ -1009,7 +1010,16 @@ struct S5ShipSizeMapCache {
     }
 };
 
-thread_local S5ShipSizeMapCache t_shipsize_cache;
+thread_local std::unique_ptr<S5ShipSizeMapCache> t_shipsize_cache_ptr;
+
+inline S5ShipSizeMapCache& get_s5_shipsize_cache() {
+    S5ShipSizeMapCache* p = t_shipsize_cache_ptr.get();
+    if (!p) {
+        t_shipsize_cache_ptr = std::make_unique<S5ShipSizeMapCache>();
+        p = t_shipsize_cache_ptr.get();
+    }
+    return *p;
+}
 
 inline const int32_t* get_regen_mapped_ids(void* ship_size) noexcept {
     static constexpr int32_t kBaseRegenIds[12] = {
@@ -1017,7 +1027,7 @@ inline const int32_t* get_regen_mapped_ids(void* ship_size) noexcept {
         0x29, 0x2b, 0x1bc, 0x2a,
         0x33, 0x35, 0x1bd, 0x34
     };
-    S5ShipSizeMapEntry* e = t_shipsize_cache.get(ship_size);
+    S5ShipSizeMapEntry* e = get_s5_shipsize_cache().get(ship_size);
     if (!e->has_regen) {
         for (int i = 0; i < 12; ++i) {
             e->regen_mapped[i] = g_s5.fn_map_ship_mod(ship_size, kBaseRegenIds[i]);
@@ -1033,7 +1043,7 @@ inline const int32_t* get_hsa_mapped_ids(void* ship_size) noexcept {
         0x30, 0x31, 0x1d4, 0x1d5,
         0x26, 0x27, 0x1d2, 0x1d3
     };
-    S5ShipSizeMapEntry* e = t_shipsize_cache.get(ship_size);
+    S5ShipSizeMapEntry* e = get_s5_shipsize_cache().get(ship_size);
     if (!e->has_hsa) {
         for (int i = 0; i < 10; ++i) {
             e->hsa_mapped[i] = g_s5.fn_map_ship_mod(ship_size, kBaseHsaIds[i]);
@@ -1131,7 +1141,16 @@ struct S5TlsModLut {
     }
 };
 
-thread_local S5TlsModLut t_s5_mod_lut;
+thread_local std::unique_ptr<S5TlsModLut> t_s5_mod_lut_ptr;
+
+inline S5TlsModLut& get_s5_mod_lut() {
+    S5TlsModLut* p = t_s5_mod_lut_ptr.get();
+    if (!p) {
+        t_s5_mod_lut_ptr = std::make_unique<S5TlsModLut>();
+        p = t_s5_mod_lut_ptr.get();
+    }
+    return *p;
+}
 
 // S5B1: Fused 3-in-1 CShip::CalcRegenAll (0x00dd8ee0)
 void __fastcall detour_ship_calc_regen_all(void* ship) {
@@ -1229,7 +1248,7 @@ void __fastcall detour_ship_calc_regen_all(void* ship) {
         const int32_t* ids  = *reinterpret_cast<const int32_t* const*>(mod + 0x10u);
         const int64_t* mval = *reinterpret_cast<const int64_t* const*>(mod + 0x38u);
         const uint8_t* defs = read_gptr(s5_daily_rva::kModDefsTablePtr);
-        t_s5_mod_lut.lookup_multi(ids, mval, mod_cnt, targets, v, 28u, defs);
+        get_s5_mod_lut().lookup_multi(ids, mval, mod_cnt, targets, v, 28u, defs);
     }
 
     const int64_t min_clamp = *reinterpret_cast<const int64_t*>(g_s5.exe_base + s5_daily_rva::kShipRegenClampMinGlobal);
@@ -1437,7 +1456,7 @@ int64_t* __fastcall detour_ship_calc_power(int64_t* out, void* ship) {
         const int32_t* ids  = *reinterpret_cast<const int32_t* const*>(mod + 0x10u);
         const int64_t* mval = *reinterpret_cast<const int64_t* const*>(mod + 0x38u);
         const uint8_t* defs = read_gptr(s5_daily_rva::kModDefsTablePtr);
-        t_s5_mod_lut.lookup_multi(ids, mval, mod_cnt, targets, v, 32u, defs);
+        get_s5_mod_lut().lookup_multi(ids, mval, mod_cnt, targets, v, 32u, defs);
         if (has_extra) {
             const int32_t idx20c = s5_mod_find_id_avx2(ids, mod_cnt, 0x20c, g_s5.has_avx2);
             if (idx20c >= 0) {
@@ -3927,6 +3946,7 @@ OptModuleResult init_opt_s5_daily(const MtContext& ctx) {
         const uint32_t phys = (ctx.physical_cores > 0u) ? ctx.physical_cores : 4u;
         pool_threads = (phys > 8u) ? 8u : phys;
     }
+    pool_threads = mts_cap_helper_pool_threads(pool_threads);
     if (req_threads > 0) {
         pool_threads = static_cast<uint32_t>(req_threads > 16 ? 16 : req_threads);
     }

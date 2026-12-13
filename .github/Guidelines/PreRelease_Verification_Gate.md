@@ -1,6 +1,6 @@
 # Mandatory Pre-Release Verification Gate
 
-> **Golden Rule**: **NEVER** tag or publish a release (`v*`) from offline unit tests or static signature checks alone. Every release candidate must pass all **5 stages** below — culminating in a clean-room `git worktree` build of `HEAD` and live downstream execution inside `stellaris.exe`.
+> **Golden Rule**: **NEVER** tag or publish a release (`v*`) from offline unit tests or static signature checks alone, and **NEVER** recompile a fresh unverified binary during `release.yml`. Every release must build **one** clean candidate artifact from committed `HEAD`, pass all **5 stages** below against that exact candidate `version.dll`, and pass `.github/Scripts/verify_release_gate.py`.
 
 ---
 
@@ -14,35 +14,22 @@ Several of the highest-impact bugs caught in this project passed 100% of synthet
 
 ---
 
-## Stage 1 — Clean-Room `git worktree` Build of Committed `HEAD`
+## Stage 1 — Clean Commit, Versioned Release Notes & Candidate Artifact Build
 
 Never package or test a release candidate from a dirty working copy that may rely on uncommitted headers, stale `.obj` files, or local untracked files.
 
-1. Confirm `git status` is clean on the release commit and `mts::kMtsPluginVersion` in `mt/src/version_info.h` matches the target tag (`vX.Y.Z`).
-2. Build `HEAD` in an isolated temporary `git worktree` (automated via `& "$PWD\.github\Scripts\verify_static.ps1" -CleanWorktreeBuild`):
-   ```powershell
-   $wt = Join-Path $env:TEMP ("mts_cleanroom_" + [guid]::NewGuid().ToString("N").Substring(0,8))
-   git worktree add --detach $wt HEAD
-   try {
-       Push-Location $wt
-       cmd.exe /c build.bat
-       if ($LASTEXITCODE -ne 0) { throw "Clean-room build.bat failed!" }
-   } finally {
-       Pop-Location
-       git worktree remove --force $wt
-   }
-   ```
-3. Verify zero compiler errors, zero linker warnings, and clean generation of both `mt\build\stellaris_mt.dll` and `<worktree>\build\version.dll` + `<worktree>\build\stellaris_mt.ini`.
+1. Run `git ls-files --others --exclude-standard -- mt/src mt/test` to confirm zero untracked source/header/test files were omitted, confirm `git status` is clean, update `mts::kMtsPluginVersion` in `mt/src/version_info.h` to `vX.Y.Z`, and add versioned release notes at `mt/dist/release_notes/vX.Y.Z.md`.
+2. Push the candidate commit to `main` so `.github/workflows/ci.yml` builds the immutable candidate artifact `stellaris-mt-candidate-win64` (recording `commit_sha`, `version.dll` SHA-256, and `stellaris_mt_universal_win64.zip` SHA-256 in `CANDIDATE_MANIFEST.json`) and verifies all **34** Windows x64 suites + **6** macOS arm64 suites.
+3. Also verify clean-room `git worktree` reproducibility locally (`& "$PWD\.github\Scripts\verify_static.ps1" -CleanWorktreeBuild -RequireAllTargets`).
 
 ---
 
-## Stage 2 — Dual-Target Static Disassembly & PE Audit (`verify_all.py`)
+## Stage 2 — Dual-Target Static Disassembly & Strict PE64 Forwarder Audit (`verify_all.py`)
 
-Run `mt/verify_all.py` (or `& "$PWD\.github\Scripts\verify_static.ps1"`) against the clean-room `stellaris_mt.dll` and all available local target binaries:
+Download `stellaris-mt-candidate-win64` from the `ci.yml` run (`$CAND_DIR`) and run `verify_static.ps1` directly against that exact candidate `version.dll` and both local target binaries:
 
 ```powershell
-python mt\verify_all.py --target 4.6.2 --exe "<path-to-Stellaris_4.6.2>\stellaris.exe"
-python mt\verify_all.py --target 3.14  --exe "<path-to-Stellaris_3.14>\stellaris.exe"
+& "$PWD\.github\Scripts\verify_static.ps1" -DllPath "$CAND_DIR\version.dll" -RequireAllTargets
 ```
 
 Every item below must pass with **`0 error(s)`**:
@@ -51,46 +38,39 @@ Every item below must pass with **`0 error(s)`**:
   - `v3.14.1592653 (b9c5)`: `TimeDateStamp == 0x67e6baf7`, `SizeOfImage == 0x03011000`, PE TLS `AddressOfIndex` RVA `== 0x02aefd20` (`504 B` `/GA` slot-0 template).
 - **Probe & Optimization Module Disassembly Audit**:
   - `5` inner / `18` outer probe hook partition (`AdvanceTick` at index `0`).
-  - **100%** of detour and patch sites across all 11 v4.6.2 modules and all 9 v3.14 modules match expected bytes, have `stolen >= 5B` with `0` short branches and `0` `ret` instructions, and have **`0` cross-module RVA collisions or byte-range overlaps**.
-- **Built DLL PE Contract**:
-  - Machine `0x8664` (`AMD64`), `IsDLL == True`.
-  - Imports strictly within `{'KERNEL32.DLL', 'USER32.DLL', 'ADVAPI32.DLL'}`.
-  - All **`17/17`** `System32\version.dll` forwarder exports verified.
-- **Batch Script Hygiene**:
-  - `build.bat` and `mt\build.bat` are strictly 7-bit ASCII + `CRLF`, and `mt\build\stellaris_mt.ini` does not exist.
+  - **100%** of detour and patch sites across all **20** v4.6.2 modules and all **9** v3.14 modules match expected bytes, have `stolen >= 5B` with `0` short branches and `0` `ret` instructions, and have **`0` cross-module RVA collisions or byte-range overlaps**.
+- **Built DLL PE64 Contract**:
+  - Machine `0x8664` (`AMD64`), `PE32+` (`0x20B`), `IMAGE_FILE_DLL` (`0x2000`), static `.tls < 8,192 B/thread`.
+  - Normal, delay-load (`0`), and bound imports strictly within `{'KERNEL32.DLL', 'USER32.DLL', 'ADVAPI32.DLL'}`.
+  - All **`17/17`** `System32\version.dll` forwarder exports verified (exact name, exact ordinal `@1..@17`, and exact case-sensitive forwarder symbol target).
+- **Script & Manifest Hygiene**:
+  - `build.bat` and `mt\build.bat` are strictly 7-bit ASCII + `CRLF`, `mt\*.sh` is strictly `LF`, `mt\build\stellaris_mt.ini` does not exist, and `mt/test/windows_test_suites.txt` matches `mt/test/test_*.cpp` 1:1.
 
 ---
 
-## Stage 3 — Complete Standalone Unit Test Matrix (`19/19` Suites)
+## Stage 3 — Complete Standalone Unit Test Matrix (`34/34` Windows + `6/6` macOS Suites)
 
-Run every compiled `mt\build\test_*.exe` suite (`0` failures across all assertions):
-- **Core (`2`)**: `test_hook.exe`, `test_target_detect.exe`
-- **v4.6.2 (`11`)**: `test_distmatrix.exe`, `test_allocator.exe`, `test_scheduler.exe`, `test_ai.exe`, `test_daily.exe`, `test_micro.exe`, `test_s4_daily.exe`, `test_s4_micro.exe`, `test_s4_ai.exe`, `test_s5_daily.exe`, `test_s6_render.exe`
-- **v3.14 (`6`)**: `test_v314_alloc_math.exe`, `test_v314_scheduler.exe`, `test_v314_graph_ai.exe`, `test_v314_daily_micro.exe`, `test_v314_pops_trade.exe`, `test_v314_render.exe`
-
----
-
-## Stage 4 — Live `stellaris.exe` Downstream Consumer Validation
-
-Deploy the newly built `version.dll` + `stellaris_mt.ini` into the local test installation(s) (`v4.6.2` and, whenever shared core or `v314/*` changed, `v3.14.1592653`) and execute all three live checks:
-
-1. **Live New-Game Boot & Early Tick Check**:
-   - Start a fresh galaxy, unpause on Fastest speed, pan/zoom the camera, enter/exit Solar System View, and hover UI tooltips (top bar resources, technology, fleet outliner).
-   - Confirm `stellaris_mt.log` prints the exact `TARGET: ...`, `ver=vX.Y.Z`, and `installed=1 hooks_failed=0` for every enabled module.
-   - Confirm **`0` tooltip flicker**, **`0` camera stutter**, and **`0` false-positive trigger sanitizations** (`uaf_children_sanitized=0` on clean saves).
-2. **Live Late-Game Save Load & Multi-Month Simulation**:
-   - Load a heavy mid/late-game save (e.g. 1,000–5,000 stars) and simulate at least 60–360 days.
-   - Confirm save-load acceleration (`distmatrix`), flat physical memory (`WorkingSet` does not climb unboundedly while visible or minimized), and `0` crashes on clean exit.
-3. **Live Shadow Verifier Sweep (`MTS_*_VERIFY=1`) & Engine `error.log` Audit**:
-   - Enable the runtime shadow verifiers corresponding to every modified subsystem (e.g. `MTS_AI_VERIFY=1`, `MTS_DAILY_VERIFY=1`, `MTS_MICRO_VERIFY=1`, `MTS_S4_DAILY_VERIFY=1`, `MTS_S4_MICRO_VERIFY=1`, `MTS_S4_AI_VERIFY=1`, `MTS_S5_DAILY_VERIFY=1`, `MTS_V314_POPS_VERIFY=1`, `MTS_V314_TRADE_VERIFY=1`).
-   - Run through multiple daily/monthly boundaries on a populated save and verify:
-     - **`0` shadow mismatches** in `stellaris_mt.log` / `MTS_PROBE_OUT` JSON.
-     - **`0` new engine thread-safety warnings** in Paradox's `logs\error.log` (specifically `0` `"Calling random inside forbidden area!"` lines).
+Run `& "$PWD\.github\Scripts\run_windows_test_matrix.ps1" -VerifyRootBuildOutput` (`0` failures across all 34 Windows suites, plus `6/6` macOS arm64 suites via `bash mt/build_macos.sh --test`):
+- **Core (`2`)**: `test_hook`, `test_target_detect`
+- **v4.6.2 (`26`)**: `test_distmatrix`, `test_allocator`, `test_scheduler`, `test_ai`, `test_daily`, `test_micro`, `test_s4_daily`, `test_s4_micro`, `test_s4_ai`, `test_s5_daily`, `test_s6_render`, `test_s7m_species_ethic`, `test_s7m_army`, `test_s7m_colony`, `test_s7m_border`, `test_s7_interior`, `test_s7_popmod`, `test_s8a_popmod_lazy`, `test_s8b_fleet_serial`, `test_s8c_pop_daily`, `test_s8d_storm_vis`, `test_s9a_phase4_fleet`, `test_s9b_weapon_target`, `test_s9c_ship_dmgmath`, `test_s9d_sys3d_render`, `test_s9_umbrella`
+- **v3.14 (`6`)**: `test_v314_alloc_math`, `test_v314_scheduler`, `test_v314_graph_ai`, `test_v314_daily_micro`, `test_v314_pops_trade`, `test_v314_render`
 
 ---
 
-## Stage 5 — Release Packaging & Checksum Sanity
+## Stage 4 — Live `stellaris.exe` Validation on the Exact Candidate `version.dll`
 
-Before pushing a `v*` tag to trigger `.github/workflows/release.yml`:
-1. Confirm `mt/dist/stellaris_mt.ini.example`, `mt/dist/README.md`, `README.md`, `README.zh-CN.md`, and `.github/workflows/release.yml` release notes match the new tag's feature set and target game build(s).
-2. Confirm the flat archive contract (`7` root entries: `version.dll`, `stellaris_mt.ini`, `stellaris_mt.ini.example`, `INSTALL.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `SHA256SUMS.txt` — never nested inside a subfolder).
+Test the **exact candidate `version.dll`** (`$CAND_DIR\version.dll`) inside real `stellaris.exe` (`v4.6.2` and `v3.14.1592653`):
+
+1. **Live Boot, Save Load & Multi-Day/Multi-Month Simulation**:
+   - Confirm `stellaris_mt.log` prints `TARGET: ...`, `ver=vX.Y.Z`, and `installed=1 hooks_failed=0` for every enabled module, flat `WorkingSet`/Commit, `0` UI tooltip flicker, and `0` crashes on clean exit.
+2. **Live Shadow Verifier Sweep (`MTS_*_VERIFY=1`) & Engine `error.log` Audit**:
+   - Enable the runtime shadow verifiers covering every modified subsystem (including `MTS_S9_COMBAT_VERIFY` for Stage 9).
+   - Confirm **`0` shadow mismatches** (`shadow_verify_mismatches == 0`) and **`0` new engine thread-safety warnings** in Paradox's `logs\error.log` (`engine_error_log_clean == true`).
+
+---
+
+## Stage 5 — Tagging & Publishing via `.github/workflows/release.yml`
+
+1. Tag the exact verified candidate commit (`git tag -a vX.Y.Z <commit_sha> -m "vX.Y.Z"` and `git push origin vX.Y.Z`).
+2. Prepare the live-verification evidence JSON matching `CANDIDATE_MANIFEST.json` (`tag`, `commit_sha`, `dll_sha256`, `zip_sha256`, `static_audit: {v462_errors: 0, v314_errors: 0}`, and `live_runs` with `shadow_verify_mismatches: 0` and `engine_error_log_clean: true`), and validate locally with `python .github\Scripts\verify_release_gate.py`.
+3. Trigger `Release (Windows x64 — Verified Candidate Only)` (`workflow_dispatch`) with `tag`, `candidate_run_id`, and `live_evidence_json`, approve the `production` deployment environment, and confirm the post-publish SHA-256 download check passes.

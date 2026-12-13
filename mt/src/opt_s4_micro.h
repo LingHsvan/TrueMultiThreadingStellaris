@@ -85,7 +85,7 @@ inline constexpr uint32_t kAuraFleetPtrsArr         = 0x02a36b18u; // CPdxArray<
 inline constexpr uint32_t kAuraDataArr              = 0x02a36ae8u; // CPdxArray<SAuraEntry> (+0x08 data @ 0x02a36af0, +0x10 cap @ 0x02a36af8, +0x14 size @ 0x02a36afc)
 inline constexpr uint32_t kInParallelFlagGlobal     = 0x02a42688u; // uint8_t g_bInParallelBlock
 inline constexpr uint32_t kParallelPhaseMaskGlobal  = 0x02a4268cu; // uint32_t g_ParallelPhaseMask
-inline constexpr uint32_t kDisableParallelFlagGlobal = 0x02a42708u; // uint8_t g_bDisableParallelShipPar
+inline constexpr uint32_t kDisableParallelFlagGlobal = 0x02a42708u; // uint8_t g_bEnableParallelShipPar (1 = parallel enabled, 0 = disabled; checked @ 0x002ef615)
 inline constexpr uint32_t kFixedTwoPiGlobal         = 0x03367260u; // int64_t 2*pi fixed point
 inline constexpr uint32_t kTurnRateDivisorGlobal    = 0x03397e08u; // int64_t turn smooth divisor
 inline constexpr uint32_t kThrusterGlowStepGlobal   = 0x03396848u; // int64_t thruster glow step per micro-tick

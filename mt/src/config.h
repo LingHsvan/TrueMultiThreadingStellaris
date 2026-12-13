@@ -11,8 +11,10 @@ struct IniLoadResult {
     uint32_t keys_loaded                  = 0; // MTS_* keys applied via SetEnvironmentVariableA
     uint32_t keys_skipped_env             = 0; // MTS_* keys skipped because already set in process env
     uint32_t keys_ignored                 = 0; // non-MTS_* keys, empty values, or malformed lines
+    uint32_t duplicate_keys_overridden    = 0; // duplicate MTS_* keys within same INI file overridden by later line
     uint32_t lines_parsed                 = 0;
     char     ini_path_utf8[MAX_PATH * 3]  = {};
+    char     skipped_keys_sample[256]     = {}; // Comma-separated sample of keys skipped due to pre-existing env vars
 };
 
 // Parse an in-memory INI buffer and apply MTS_* keys via SetEnvironmentVariableA

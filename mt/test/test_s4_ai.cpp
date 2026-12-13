@@ -323,10 +323,652 @@ void test_scope_mask_decoder() {
 }
 
 // ============================================================================
-// Test 6: Multi-Threaded Concurrent Core Stress + Default-Off Contract
+// Test 6: S4A2b Cross-Phase CBypass::CanCountryUse Cache + S4A3 Fleet Key
+// ============================================================================
+namespace {
+
+uint8_t __fastcall mock_vt_ret1(const void*) noexcept { return 1u; }
+uint8_t __fastcall mock_vt_ret0(const void*) noexcept { return 0u; }
+
+#pragma warning(push)
+#pragma warning(disable: 4324)
+
+struct MockBpEnv {
+    void* vt_valid[20]{};
+    void* vt_null[20]{};
+
+    struct alignas(64) GalObj {
+        uint8_t data[0x1600]{};
+        void* const* vt() const { return *reinterpret_cast<void* const* const*>(data); }
+        void set_vt(void** v) { *reinterpret_cast<void***>(data) = v; }
+        uint32_t handle() const     { return *reinterpret_cast<const uint32_t*>(data + mts::s4_ai_rva::kGalObjHandleOff); }
+        void set_handle(uint32_t h) { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kGalObjHandleOff) = h; }
+        void set_owner(uint32_t h)  { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kGalObjOwnerCountryOff) = h; }
+        void set_ctrl(uint32_t h)   { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kGalObjCtrlCountryOff) = h; }
+    };
+    struct alignas(64) MegaObj {
+        uint8_t data[0x200]{};
+        void set_handle(uint32_t h) { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kMegaHandleOff) = h; }
+        void set_owner(uint32_t h)  { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kMegaOwnerCountryOff) = h; }
+    };
+    struct alignas(64) DiploObj {
+        uint8_t data[0x40]{};
+        void set_vt(void** v)      { *reinterpret_cast<void***>(data) = v; }
+        void set_owner_ptr(void* p){ *reinterpret_cast<void**>(data + 0x10) = p; }
+    };
+    struct alignas(64) TechObj {
+        uint8_t data[0x40]{};
+        void set_vt(void** v)      { *reinterpret_cast<void***>(data) = v; }
+        void set_owner_ptr(void* p){ *reinterpret_cast<void**>(data + 0x10) = p; }
+    };
+    struct alignas(64) RelObj {
+        uint8_t data[0x140]{};
+        void set_truce(int32_t t)   { *reinterpret_cast<int32_t*>(data + mts::s4_ai_rva::kRelTruceOff) = t; }
+        void set_flags(uint32_t f)  { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kRelFlagsOff) = f; }
+        int32_t  truce() const      { return *reinterpret_cast<const int32_t*>(data + mts::s4_ai_rva::kRelTruceOff); }
+        uint32_t flags() const      { return *reinterpret_cast<const uint32_t*>(data + mts::s4_ai_rva::kRelFlagsOff); }
+    };
+    struct alignas(64) CountryType {
+        uint8_t data[0xa0]{};
+        void set_flags(uint32_t f)  { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kCountryTypeFlagsOff) = f; }
+    };
+    struct alignas(64) CountryObj {
+        uint8_t data[0x3a00]{};
+        void set_valid_vt(void** v) { *reinterpret_cast<void***>(data + mts::s4_ai_rva::kCountryValidIfaceOff) = v; }
+        void set_handle(uint32_t h) { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kCountryHandleOff) = h; }
+        uint32_t handle() const     { return *reinterpret_cast<const uint32_t*>(data + mts::s4_ai_rva::kCountryHandleOff); }
+        bool is_valid() const {
+            const auto* vt = *reinterpret_cast<void* const* const*>(data + mts::s4_ai_rva::kCountryValidIfaceOff);
+            return reinterpret_cast<uint8_t(__fastcall*)(const void*)>(vt[1])(data + mts::s4_ai_rva::kCountryValidIfaceOff) != 0u;
+        }
+        void set_access(const uint16_t* p, int32_t c) {
+            *reinterpret_cast<const uint16_t**>(data + mts::s4_ai_rva::kCountryAccessDataOff) = p;
+            *reinterpret_cast<int32_t*>(data + mts::s4_ai_rva::kCountryAccessCntOff) = c;
+        }
+        void set_hostile(const uint8_t* p, int32_t c) {
+            *reinterpret_cast<const uint8_t**>(data + mts::s4_ai_rva::kCountryHostileDataOff) = p;
+            *reinterpret_cast<int32_t*>(data + mts::s4_ai_rva::kCountryHostileCntOff) = c;
+        }
+        void set_type(const void* p)  { *reinterpret_cast<const void**>(data + mts::s4_ai_rva::kCountryTypePtrOff) = p; }
+        void set_diplo(const void* p) { *reinterpret_cast<const void**>(data + mts::s4_ai_rva::kCountryDiploObjOff) = p; }
+        void set_tech(const void* p)  { *reinterpret_cast<const void**>(data + mts::s4_ai_rva::kCountryTechObjOff) = p; }
+        void set_tech_vecs(const void* vec, int32_t vcnt, const int32_t* map, int32_t mcnt) {
+            *reinterpret_cast<const void**>(data + mts::s4_ai_rva::kCountryTechVecPtrOff) = vec;
+            *reinterpret_cast<int32_t*>(data + mts::s4_ai_rva::kCountryTechVecCntOff) = vcnt;
+            *reinterpret_cast<const int32_t**>(data + 0x1ad8u) = map;
+            *reinterpret_cast<int32_t*>(data + mts::s4_ai_rva::kCountryTechMapCntOff) = mcnt;
+        }
+        void set_rel_map(const void* self, const uint32_t* keys, const void** vals, int32_t cnt) {
+            uint8_t* m = data + mts::s4_ai_rva::kDiploMgrRelMapOff;
+            *reinterpret_cast<const void**>(m + 0x08) = self;
+            *reinterpret_cast<const void***>(m + mts::s4_ai_rva::kRelMapValsOff) = vals;
+            *reinterpret_cast<const uint32_t**>(m + mts::s4_ai_rva::kRelMapKeysOff) = keys;
+            *reinterpret_cast<int32_t*>(m + mts::s4_ai_rva::kRelMapCntOff) = cnt;
+        }
+        void set_usable(const void** p, uint32_t c) {
+            *reinterpret_cast<const void***>(data + mts::s4_ai_rva::kCountryUsableBpPtrOff) = p;
+            *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kCountryUsableBpCntOff) = c;
+        }
+        void set_explored(const uint32_t* p, uint32_t c) {
+            *reinterpret_cast<const uint32_t**>(data + mts::s4_ai_rva::kCountryExpBpPtrOff) = p;
+            *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kCountryExpBpCntOff) = c;
+        }
+    };
+    struct alignas(64) BpType {
+        uint8_t data[0x700]{};
+        void set_enabled(uint8_t v)       { data[mts::s4_ai_rva::kBpTypeEnabledOff] = v; }
+        void set_req_explored(uint8_t v)  { data[mts::s4_ai_rva::kBpTypeReqExploredOff] = v; }
+        void set_chk_usable(uint8_t v)    { data[mts::s4_ai_rva::kBpTypeChkUsableOff] = v; }
+        void set_chk_access(uint8_t v)    { data[mts::s4_ai_rva::kBpTypeCheckAccessOff] = v; }
+        void set_chk_hostile(uint8_t v)   { data[mts::s4_ai_rva::kBpTypeCheckHostileOff] = v; }
+        void set_trig1_cnt(int32_t c)     { *reinterpret_cast<int32_t*>(data + mts::s4_ai_rva::kBpTypeTrig1CntOff) = c; }
+        void set_prereq_cnt(int32_t c)    { *reinterpret_cast<int32_t*>(data + mts::s4_ai_rva::kBpTypePrereqCntOff) = c; }
+    };
+    struct alignas(64) BypassObj {
+        uint8_t data[0x90]{};
+        void set_handle(uint32_t h)    { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kBypassHandleOff) = h; }
+        void set_sys18(uint32_t h)     { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kBypassSys18Off) = h; }
+        void set_type(const void* t)   { *reinterpret_cast<const void**>(data + mts::s4_ai_rva::kBypassTypePtrOff) = t; }
+        void set_owner_type(int32_t t) { *reinterpret_cast<int32_t*>(data + mts::s4_ai_rva::kBypassOwnerTypeOff) = t; }
+        void set_owner_h(uint32_t h)   { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kBypassOwnerHandleOff) = h; }
+        void set_active(uint8_t a)     { data[mts::s4_ai_rva::kBypassActiveOff] = a; }
+        void set_ctrl_h(uint32_t h)    { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kBypassCtrlCountryOff) = h; }
+        void set_sys78(uint32_t h)     { *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kBypassSystemOff) = h; }
+    };
+    struct alignas(64) Pool {
+        uint8_t  data[0x30]{};
+        uint64_t slots[32]{};
+        void init(uint32_t cap) {
+            *reinterpret_cast<uint64_t**>(data + mts::s4_ai_rva::kPoolSlotsOff) = slots;
+            *reinterpret_cast<uint32_t*>(data + mts::s4_ai_rva::kPoolCapOff) = cap;
+        }
+        void put(uint32_t idx, const void* obj) {
+            slots[static_cast<size_t>(idx) * 2u + 1u] = reinterpret_cast<uintptr_t>(obj);
+        }
+    };
+
+    static inline MockBpEnv* active = nullptr;
+
+    Pool        gal_pool{}, country_pool{}, mega_pool{};
+    GalObj      null_gal{}, sys[4]{};
+    MegaObj     null_mega{}, mega0{};
+    CountryObj  null_country{}, c[3]{};
+    CountryType ctype_norm{}, ctype_fallen{};
+    DiploObj    null_diplo{}, diplo[3]{};
+    TechObj     tech[3]{};
+    RelObj      null_rel{}, rel_01{}, rel_02{}, rel_12{};
+    Pool        unused_dummy{};
+
+    uint16_t    acc_buf[3][8]{};
+    uint8_t     hos_buf[3][8]{};
+    uint32_t    rel_keys[3][4]{};
+    const void* rel_vals[3][4]{};
+    const void* usable_buf[3][4]{};
+    uint32_t    exp_buf[3][8]{};
+    uint8_t     tech_vec_buf[3][2 * 40]{};
+    int32_t     tech_map_buf[3][4]{};
+
+    BpType      bpt_gw{}, bpt_wh{}, bpt_scripted{};
+    BypassObj   bp_gw{}, bp_wh{}, bp_mega{}, bp_scripted{};
+    uint8_t     scripted_global_allow = 1u;
+    bool        unbuilt_acc_bitmap_allow = true;
+
+    void init_all() {
+        vt_valid[1]  = reinterpret_cast<void*>(&mock_vt_ret1);
+        vt_valid[17] = reinterpret_cast<void*>(&mock_vt_ret1);
+        vt_null[1]   = reinterpret_cast<void*>(&mock_vt_ret0);
+        vt_null[17]  = reinterpret_cast<void*>(&mock_vt_ret0);
+
+        gal_pool.init(8u);
+        country_pool.init(8u);
+        mega_pool.init(4u);
+
+        null_gal.set_vt(vt_null);
+        null_gal.set_handle(0xFFFFFFFFu);
+        null_gal.set_owner(0xFFFFFFFFu);
+        null_gal.set_ctrl(0xFFFFFFFFu);
+
+        null_country.set_valid_vt(vt_null);
+        null_country.set_handle(0xFFFFFFFFu);
+        null_diplo.set_vt(vt_null);
+        null_diplo.set_owner_ptr(&null_country);
+        null_mega.set_handle(0xFFFFFFFFu);
+        null_mega.set_owner(0xFFFFFFFFu);
+
+        ctype_norm.set_flags(1u << 21);
+        ctype_fallen.set_flags(0u);
+
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            sys[i].set_vt(vt_valid);
+            sys[i].set_handle(0x01000000u | i);
+            sys[i].set_owner(0x01000001u); // owned by country 1
+            sys[i].set_ctrl(0x01000001u);
+            gal_pool.put(i, &sys[i]);
+        }
+        sys[2].set_owner(0xFFFFFFFFu); // sys[2] unowned
+        sys[2].set_ctrl(0xFFFFFFFFu);
+
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            c[i].set_valid_vt(vt_valid);
+            c[i].set_handle(0x01000000u | i);
+            c[i].set_type(&ctype_norm);
+            diplo[i].set_vt(vt_valid);
+            diplo[i].set_owner_ptr(&c[i]);
+            tech[i].set_vt(vt_valid);
+            tech[i].set_owner_ptr(&c[i]);
+            c[i].set_diplo(&diplo[i]);
+            c[i].set_tech(&tech[i]);
+            for (int j = 0; j < 8; ++j) {
+                acc_buf[i][j] = (1u << 11); // pass check_access bit
+                hos_buf[i][j] = 0u;
+            }
+            c[i].set_access(acc_buf[i], 8);
+            c[i].set_hostile(hos_buf[i], 8);
+            std::memset(tech_map_buf[i], -1, sizeof(tech_map_buf[i]));
+            c[i].set_tech_vecs(tech_vec_buf[i], 0, tech_map_buf[i], 4);
+            c[i].set_usable(usable_buf[i], 0u);
+            c[i].set_explored(exp_buf[i], 0u);
+            country_pool.put(i, &c[i]);
+        }
+
+        // c[1] relation map contains c[0] (rel_01) and c[2] (rel_12); c[2] contains c[0] (rel_02)
+        rel_keys[1][0] = c[0].handle(); rel_vals[1][0] = &rel_01;
+        rel_keys[1][1] = c[2].handle(); rel_vals[1][1] = &rel_12;
+        c[1].set_rel_map(&c[1], rel_keys[1], rel_vals[1], 2);
+
+        rel_keys[2][0] = c[0].handle(); rel_vals[2][0] = &rel_02;
+        c[2].set_rel_map(&c[2], rel_keys[2], rel_vals[2], 1);
+
+        mega0.set_handle(0x02000001u);
+        mega0.set_owner(c[1].handle());
+        mega_pool.put(1u, &mega0);
+
+        bpt_gw.set_enabled(1u);
+        bpt_gw.set_chk_access(1u);
+        bpt_gw.set_chk_hostile(1u);
+
+        bpt_wh.set_enabled(1u);
+        bpt_wh.set_req_explored(1u);
+        bpt_wh.set_chk_usable(1u);
+        bpt_wh.set_chk_access(0u);
+        bpt_wh.set_chk_hostile(1u);
+
+        bpt_scripted.set_enabled(1u);
+        bpt_scripted.set_trig1_cnt(1);
+
+        usable_buf[0][0] = &bpt_wh;
+        usable_buf[1][0] = &bpt_wh;
+        c[0].set_usable(usable_buf[0], 1u);
+        c[1].set_usable(usable_buf[1], 1u);
+        exp_buf[0][0] = 0x05000001u;
+        c[0].set_explored(exp_buf[0], 1u);
+
+        bp_gw.set_handle(0x05000000u);
+        bp_gw.set_type(&bpt_gw);
+        bp_gw.set_active(1u);
+        bp_gw.set_sys78(sys[0].handle());
+        bp_gw.set_sys18(sys[0].handle());
+        bp_gw.set_ctrl_h(c[1].handle());
+
+        bp_wh.set_handle(0x05000001u);
+        bp_wh.set_type(&bpt_wh);
+        bp_wh.set_active(1u);
+        bp_wh.set_sys78(sys[2].handle()); // unowned sys[2]
+        bp_wh.set_sys18(sys[2].handle());
+        bp_wh.set_ctrl_h(0xFFFFFFFFu);
+
+        bp_mega.set_handle(0x05000002u);
+        bp_mega.set_type(&bpt_gw);
+        bp_mega.set_active(1u);
+        bp_mega.set_owner_type(6);
+        bp_mega.set_owner_h(0x02000001u); // mega0
+        bp_mega.set_sys78(sys[1].handle());
+        bp_mega.set_sys18(sys[1].handle());
+        bp_mega.set_ctrl_h(c[1].handle());
+
+        bp_scripted.set_handle(0x05000003u);
+        bp_scripted.set_type(&bpt_scripted);
+        bp_scripted.set_active(1u);
+        bp_scripted.set_sys78(sys[0].handle());
+        bp_scripted.set_sys18(sys[0].handle());
+        bp_scripted.set_ctrl_h(c[1].handle());
+    }
+
+    mts::S4AiBypassEnv make_env(uint32_t days, uint32_t ticks) const {
+        mts::S4AiBypassEnv e{};
+        e.date_days              = days;
+        e.date_ticks             = ticks;
+        e.gal_pool               = gal_pool.data;
+        e.null_gal               = null_gal.data;
+        e.country_pool           = country_pool.data;
+        e.null_country           = null_country.data;
+        e.mega_pool              = mega_pool.data;
+        e.null_mega              = null_mega.data;
+        e.null_relation          = null_rel.data;
+        e.null_diplo_obj         = null_diplo.data;
+        e.use_trig_table         = false;
+        e.allow_mock_tech_prereq = true;
+        return e;
+    }
+
+    const uint8_t* resolve_gal(uint32_t h) const {
+        const uint32_t idx = h & 0x00FFFFFFu;
+        const uint32_t cap = *reinterpret_cast<const uint32_t*>(gal_pool.data + mts::s4_ai_rva::kPoolCapOff);
+        if (idx < cap) {
+            const auto* obj = reinterpret_cast<const uint8_t*>(gal_pool.slots[static_cast<size_t>(idx) * 2u + 1u]);
+            if (obj && *reinterpret_cast<const uint32_t*>(obj + mts::s4_ai_rva::kGalObjHandleOff) == h) return obj;
+        }
+        return null_gal.data;
+    }
+    const CountryObj* resolve_country(uint32_t h) const {
+        const uint32_t idx = h & 0x00FFFFFFu;
+        const uint32_t cap = *reinterpret_cast<const uint32_t*>(country_pool.data + mts::s4_ai_rva::kPoolCapOff);
+        if (idx < cap) {
+            const auto* obj = reinterpret_cast<const CountryObj*>(country_pool.slots[static_cast<size_t>(idx) * 2u + 1u]);
+            if (obj && obj->handle() == h) return obj;
+        }
+        return &null_country;
+    }
+    const MegaObj* resolve_mega(uint32_t h) const {
+        const uint32_t idx = h & 0x00FFFFFFu;
+        const uint32_t cap = *reinterpret_cast<const uint32_t*>(mega_pool.data + mts::s4_ai_rva::kPoolCapOff);
+        if (idx < cap) {
+            const auto* raw = reinterpret_cast<const uint8_t*>(mega_pool.slots[static_cast<size_t>(idx) * 2u + 1u]);
+            if (raw && *reinterpret_cast<const uint32_t*>(raw + mts::s4_ai_rva::kMegaHandleOff) == h) {
+                return reinterpret_cast<const MegaObj*>(raw);
+            }
+        }
+        return &null_mega;
+    }
+
+    static uint8_t __fastcall oracle_can_use(const void* bp_v, const void* country_v) {
+        const MockBpEnv& m = *active;
+        const auto* bp = static_cast<const BypassObj*>(bp_v);
+        const auto* co = static_cast<const CountryObj*>(country_v);
+        const auto* bpt = *reinterpret_cast<const BpType* const*>(bp->data + mts::s4_ai_rva::kBypassTypePtrOff);
+        if (!bpt || bpt->data[mts::s4_ai_rva::kBpTypeEnabledOff] == 0u) return 0u;
+
+        // 0x00823510 check_usable
+        if (bpt->data[mts::s4_ai_rva::kBpTypeChkUsableOff] != 0u) {
+            const auto* ct = *reinterpret_cast<const uint8_t* const*>(co->data + mts::s4_ai_rva::kCountryTypePtrOff);
+            const uint32_t f = ct ? *reinterpret_cast<const uint32_t*>(ct + mts::s4_ai_rva::kCountryTypeFlagsOff) : 0u;
+            if (((f >> 21) & 1u) != 0u) {
+                const uint32_t uc = *reinterpret_cast<const uint32_t*>(co->data + mts::s4_ai_rva::kCountryUsableBpCntOff);
+                const auto* up = *reinterpret_cast<const void* const* const*>(co->data + mts::s4_ai_rva::kCountryUsableBpPtrOff);
+                bool found = false;
+                for (uint32_t i = 0u; i < uc; ++i) {
+                    if (up[i] == bpt) { found = true; break; }
+                }
+                if (!found) return 0u;
+            }
+        }
+        if (bp->data[mts::s4_ai_rva::kBypassActiveOff] == 0u) return 0u;
+
+        // Mock scripted trigger / tech prereq gate
+        const int32_t trig1_cnt = *reinterpret_cast<const int32_t*>(bpt->data + mts::s4_ai_rva::kBpTypeTrig1CntOff);
+        if (trig1_cnt > 0 && m.scripted_global_allow == 0u) return 0u;
+        const int32_t prereq_cnt = *reinterpret_cast<const int32_t*>(bpt->data + mts::s4_ai_rva::kBpTypePrereqCntOff);
+        if (prereq_cnt > 0) {
+            const int32_t vcnt = *reinterpret_cast<const int32_t*>(co->data + mts::s4_ai_rva::kCountryTechVecCntOff);
+            if (vcnt <= 0) return 0u;
+            const auto* vptr = *reinterpret_cast<const uint8_t* const*>(co->data + mts::s4_ai_rva::kCountryTechVecPtrOff);
+            const int32_t lv = *reinterpret_cast<const int32_t*>(vptr + static_cast<size_t>(vcnt - 1) * 40u + 8u);
+            if (lv < 1) return 0u;
+        }
+
+        // 0x006f0c20 HasExploredBypass
+        if (bpt->data[mts::s4_ai_rva::kBpTypeReqExploredOff] != 0u) {
+            const auto* ct = *reinterpret_cast<const uint8_t* const*>(co->data + mts::s4_ai_rva::kCountryTypePtrOff);
+            const uint32_t f = ct ? *reinterpret_cast<const uint32_t*>(ct + mts::s4_ai_rva::kCountryTypeFlagsOff) : 0u;
+            if (((f >> 21) & 1u) != 0u) {
+                const uint32_t bp_h = *reinterpret_cast<const uint32_t*>(bp->data + mts::s4_ai_rva::kBypassHandleOff);
+                const uint32_t ec   = *reinterpret_cast<const uint32_t*>(co->data + mts::s4_ai_rva::kCountryExpBpCntOff);
+                const auto* ep      = *reinterpret_cast<const uint32_t* const*>(co->data + mts::s4_ai_rva::kCountryExpBpPtrOff);
+                bool found = false;
+                for (uint32_t i = 0u; i < ec; ++i) {
+                    if (ep[i] == bp_h) { found = true; break; }
+                }
+                if (!found) return 0u;
+            }
+        }
+
+        // sys78 + owner
+        const uint32_t sys78_h = *reinterpret_cast<const uint32_t*>(bp->data + mts::s4_ai_rva::kBypassSystemOff);
+        const uint8_t* sys78   = m.resolve_gal(sys78_h);
+        uint32_t owner_h       = *reinterpret_cast<const uint32_t*>(sys78 + mts::s4_ai_rva::kGalObjOwnerCountryOff);
+        const int32_t otype    = *reinterpret_cast<const int32_t*>(bp->data + mts::s4_ai_rva::kBypassOwnerTypeOff);
+        if (otype == 6) {
+            const uint32_t oh = *reinterpret_cast<const uint32_t*>(bp->data + mts::s4_ai_rva::kBypassOwnerHandleOff);
+            const MegaObj* mo = m.resolve_mega(oh);
+            if (mo != &m.null_mega) {
+                owner_h = *reinterpret_cast<const uint32_t*>(mo->data + mts::s4_ai_rva::kMegaOwnerCountryOff);
+            }
+        }
+        const CountryObj* owner = m.resolve_country(owner_h);
+
+        // 0x0049d260 access + owner hostility
+        if (owner->is_valid() && owner != co) {
+            if (bpt->data[mts::s4_ai_rva::kBpTypeCheckAccessOff] != 0u) {
+                const uint32_t s_idx = sys78_h & 0x00FFFFFFu;
+                const int32_t ac     = *reinterpret_cast<const int32_t*>(co->data + mts::s4_ai_rva::kCountryAccessCntOff);
+                bool has_acc = false;
+                if (static_cast<int32_t>(s_idx) < ac) {
+                    const uint16_t* ap = *reinterpret_cast<const uint16_t* const*>(co->data + mts::s4_ai_rva::kCountryAccessDataOff);
+                    const uint16_t bits = ap[s_idx];
+                    has_acc = ((bits & ((1u << 11) | 0x10u)) != 0u);
+                } else {
+                    has_acc = m.unbuilt_acc_bitmap_allow;
+                }
+                if (!has_acc) {
+                    if (bpt->data[mts::s4_ai_rva::kBpTypeCheckHostileOff] == 0u) return 0u;
+                    const uint32_t co_idx = co->handle() & 0x00FFFFFFu;
+                    const int32_t hc = *reinterpret_cast<const int32_t*>(owner->data + mts::s4_ai_rva::kCountryHostileCntOff);
+                    const uint8_t* hp = *reinterpret_cast<const uint8_t* const*>(owner->data + mts::s4_ai_rva::kCountryHostileDataOff);
+                    const bool is_hos = (static_cast<int32_t>(co_idx) < hc) ? (((hp[co_idx] >> 1) & 1u) != 0u) : false;
+                    if (!is_hos) return 0u;
+                }
+            }
+        }
+
+        // 0x006f1ec0 -> 0x006f1e40 controller closed borders / hostile
+        const uint32_t ctrl_h = *reinterpret_cast<const uint32_t*>(bp->data + mts::s4_ai_rva::kBypassCtrlCountryOff);
+        const CountryObj* ctrl = m.resolve_country(ctrl_h);
+        if (!ctrl->is_valid()) {
+            const uint32_t sys18_h = *reinterpret_cast<const uint32_t*>(bp->data + mts::s4_ai_rva::kBypassSys18Off);
+            const uint8_t* sys18   = m.resolve_gal(sys18_h);
+            const uint8_t s18_ok   = reinterpret_cast<uint8_t(__fastcall*)(const void*)>(
+                (*reinterpret_cast<void* const* const*>(sys18))[1])(sys18);
+            if (s18_ok == 0u) return 1u;
+            ctrl = m.resolve_country(*reinterpret_cast<const uint32_t*>(sys18 + mts::s4_ai_rva::kGalObjCtrlCountryOff));
+            if (!ctrl->is_valid()) return 1u;
+        }
+        if (ctrl == co) return 1u;
+
+        // lookup relation in ctrl->diplo_obj->mgr->rel_map for co->handle()
+        const RelObj* rel = &m.null_rel;
+        const auto* d_obj = *reinterpret_cast<const uint8_t* const*>(ctrl->data + mts::s4_ai_rva::kCountryDiploObjOff);
+        const auto* mgr   = d_obj ? *reinterpret_cast<const uint8_t* const*>(d_obj + 0x10) : nullptr;
+        if (mgr) {
+            const auto* rm   = mgr + mts::s4_ai_rva::kDiploMgrRelMapOff;
+            const auto* keys = *reinterpret_cast<const uint32_t* const*>(rm + mts::s4_ai_rva::kRelMapKeysOff);
+            const auto* vals = *reinterpret_cast<const void* const* const*>(rm + mts::s4_ai_rva::kRelMapValsOff);
+            const int32_t cnt = *reinterpret_cast<const int32_t*>(rm + mts::s4_ai_rva::kRelMapCntOff);
+            for (int32_t i = 0; i < cnt; ++i) {
+                if (keys[i] == co->handle()) { rel = static_cast<const RelObj*>(vals[i]); break; }
+            }
+        }
+        if ((rel->flags() & 8u) != 0u && (rel->flags() & 0xC000u) == 0u && rel->truce() == 0) {
+            const uint32_t ctrl_idx = ctrl->handle() & 0x00FFFFFFu;
+            const int32_t hc        = *reinterpret_cast<const int32_t*>(co->data + mts::s4_ai_rva::kCountryHostileCntOff);
+            const uint8_t* hp       = *reinterpret_cast<const uint8_t* const*>(co->data + mts::s4_ai_rva::kCountryHostileDataOff);
+            const bool is_hos       = (static_cast<int32_t>(ctrl_idx) < hc) ? (((hp[ctrl_idx] >> 1) & 1u) != 0u) : false;
+            if (!is_hos) return 0u;
+        }
+        return 1u;
+    }
+};
+
+#pragma warning(pop)
+
+} // namespace
+
+void test_bypass_cross_phase_and_fleetpath() {
+    std::printf("[Test 6] S4A2b cross-phase CBypass::CanCountryUse cache + S4A3 fleet key...\n");
+
+    MockBpEnv m{};
+    m.init_all();
+    MockBpEnv::active = &m;
+
+    mts::S4AiBypassCache cache{};
+    check_cond(cache.init_heap(), "S4AiBypassCache::init_heap allocates 16K 64B-aligned table");
+
+    uint64_t calls = 0, hits = 0, cross_hits = 0, scope_hits = 0;
+    auto eval_and_shadow = [&](const void* bp, const void* co, const mts::S4AiBypassEnv& env,
+                               bool in_ai, uint64_t ai_ep, uint32_t s_depth, uint64_t s_ep) -> uint8_t {
+        const uint8_t got = mts::s4_ai_bypass_can_use_eval(
+            bp, co, cache, env, in_ai, ai_ep, s_depth, s_ep,
+            &MockBpEnv::oracle_can_use, &calls, &hits, &cross_hits, &scope_hits);
+        const uint8_t ref = MockBpEnv::oracle_can_use(bp, co);
+        if (got != ref) {
+            std::printf("    [MISMATCH] got=%u ref=%u in_ai=%d s_depth=%u\n", got, ref, in_ai ? 1 : 0, s_depth);
+        }
+        return got == ref ? got : 0xFFu;
+    };
+
+    auto env = m.make_env(10u, 3u);
+
+    // 6A: Multi-country interleaved cross-phase hits (in_ai=false, search_depth=0, DailyUpdate/MicroUpdate)
+    const void* bps[3]  = { &m.bp_gw, &m.bp_wh, &m.bp_mega };
+    const void* cos[3]  = { &m.c[0], &m.c[1], &m.c[2] };
+    bool ok_interleaved = true;
+    for (int iter = 0; iter < 60; ++iter) {
+        for (int b = 0; b < 3; ++b) {
+            for (int ci = 0; ci < 3; ++ci) {
+                if (eval_and_shadow(bps[b], cos[ci], env, false, 0u, 0u, 0u) == 0xFFu) {
+                    ok_interleaved = false;
+                }
+            }
+        }
+    }
+    check_cond(ok_interleaved && cross_hits >= 500u && hits == cross_hits,
+               "in_ai==false interleaved 3-country x 3-bypass achieves >90% cross-phase hits with 0 mismatches");
+
+    // 6B: Mid-tick bypass activation & type disable (SAME date_days/date_ticks!)
+    m.bp_gw.set_active(0u);
+    const uint8_t r_deact = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.bp_gw.set_active(1u);
+    const uint8_t r_react = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.bpt_gw.set_enabled(0u);
+    const uint8_t r_tdis  = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.bpt_gw.set_enabled(1u);
+    const uint8_t r_tena  = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    check_cond(r_deact == 0u && r_react == 1u && r_tdis == 0u && r_tena == 1u,
+               "mid-tick bypass activation and bp_type disable immediately update with 0 stale hits");
+
+    // 6C: Mid-tick system owner, controller fallback (sys18), and megastructure owner flips
+    m.acc_buf[0][0] = 0u; // c[0] has no access bitmap permission for sys[0] -> allowed ONLY when sys[0] owner == c[0] or invalid
+    const uint8_t r_noacc = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.sys[0].set_owner(m.c[0].handle());
+    const uint8_t r_own0  = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.sys[0].set_owner(m.c[1].handle());
+    m.acc_buf[0][0] = (1u << 11);
+
+    // Controller fallback sys18 test: set ctrl_h invalid, then flip sys[0].ctrl_h to c[1] with closed borders!
+    m.rel_01.set_flags(0x8u); // closed borders between c[1] and c[0]
+    const uint8_t r_cb1 = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.bp_gw.set_ctrl_h(0xFFFFFFFFu); // invalid -> falls back to sys[0].ctrl (c[1] -> still 0)
+    const uint8_t r_fb0 = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.sys[0].set_ctrl(m.c[0].handle()); // flip sys18 controller mid-tick -> allowed!
+    const uint8_t r_fb1 = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.bp_gw.set_ctrl_h(m.c[1].handle());
+    m.sys[0].set_ctrl(m.c[1].handle());
+    m.rel_01.set_flags(0u);
+
+    // Megastructure owner flip mid-tick
+    m.acc_buf[0][1] = 0u; // deny sys[1] access bitmap when owner != c[0]
+    const uint8_t r_mega_deny = eval_and_shadow(&m.bp_mega, &m.c[0], env, false, 0u, 0u, 0u);
+    m.mega0.set_owner(m.c[0].handle());
+    const uint8_t r_mega_own0 = eval_and_shadow(&m.bp_mega, &m.c[0], env, false, 0u, 0u, 0u);
+    m.mega0.set_owner(m.c[1].handle());
+    m.acc_buf[0][1] = (1u << 11);
+
+    // Destroyed/missing megastructure handle falls back cleanly without stale result
+    m.bp_mega.set_owner_h(0x02000003u); // unpopulated slot 3 -> null_mega
+    const uint8_t r_mega_null = eval_and_shadow(&m.bp_mega, &m.c[0], env, false, 0u, 0u, 0u);
+    m.bp_mega.set_owner_h(0x02000001u);
+
+    const bool sub6c_ok = (r_noacc == 0u && r_own0 == 1u && r_cb1 == 0u && r_fb0 == 0u && r_fb1 == 1u &&
+                           r_mega_deny == 0u && r_mega_own0 == 1u && r_mega_null == 1u);
+    if (!sub6c_ok) {
+        std::printf("    [DEBUG 6C] noacc=%u own0=%u cb1=%u fb0=%u fb1=%u m_deny=%u m_own0=%u m_null=%u\n",
+                    r_noacc, r_own0, r_cb1, r_fb0, r_fb1, r_mega_deny, r_mega_own0, r_mega_null);
+    }
+    check_cond(sub6c_ok,
+               "mid-tick sys78 owner, sys18 controller fallback, and megastructure owner flips stay 100% bit-exact");
+
+    // 6D: War / Closed Borders / Truce / Hostility / Explored / Usable / Tech / Unbuilt-bitmap fallback
+    m.rel_01.set_flags(0x8u);
+    const uint8_t w_closed = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.rel_01.set_truce(30); // truce opens bypass!
+    const uint8_t w_truce  = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.rel_01.set_truce(0);
+    m.hos_buf[0][1] = (1u << 1); // war / hostile to c[1] opens bypass!
+    const uint8_t w_war    = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.hos_buf[0][1] = 0u;
+    m.rel_01.set_flags(0x4008u); // special 0x4000 diplomacy flag opens bypass!
+    const uint8_t w_f4k    = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.rel_01.set_flags(0u);
+
+    // Wormhole exploration & usable bypass type flip mid-tick
+    const uint8_t wh_c2_no = eval_and_shadow(&m.bp_wh, &m.c[2], env, false, 0u, 0u, 0u);
+    m.usable_buf[2][0] = &m.bpt_wh;
+    m.c[2].set_usable(m.usable_buf[2], 1u);
+    const uint8_t wh_c2_u  = eval_and_shadow(&m.bp_wh, &m.c[2], env, false, 0u, 0u, 0u); // usable added, still unexplored -> 0
+    m.exp_buf[2][0] = 0x05000001u;
+    m.c[2].set_explored(m.exp_buf[2], 1u);
+    const uint8_t wh_c2_ok = eval_and_shadow(&m.bp_wh, &m.c[2], env, false, 0u, 0u, 0u); // explored -> 1!
+
+    // Country-type mutation + Tech prerequisite unlock & in-place level update
+    m.bpt_gw.set_prereq_cnt(1);
+    const uint8_t t_pre0 = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    *reinterpret_cast<int32_t*>(m.tech_vec_buf[0] + 8) = 1;
+    m.c[0].set_tech_vecs(m.tech_vec_buf[0], 1, m.tech_map_buf[0], 4);
+    const uint8_t t_pre1 = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    *reinterpret_cast<int32_t*>(m.tech_vec_buf[0] + 8) = 0; // in-place level flip with same vec ptr & count!
+    const uint8_t t_pre_rev = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    *reinterpret_cast<int32_t*>(m.tech_vec_buf[0] + 8) = 1;
+    m.bpt_gw.set_prereq_cnt(0);
+
+    m.c[2].set_type(&m.ctype_fallen); // fallen/special country_type ignores bit 21 explored/usable restrictions
+    m.c[2].set_usable(m.usable_buf[2], 0u);
+    const uint8_t wh_c2_fallen = eval_and_shadow(&m.bp_wh, &m.c[2], env, false, 0u, 0u, 0u);
+    m.c[2].set_type(&m.ctype_norm);
+
+    // Unbuilt access bitmap (access_cnt == 0): outside search_scope must NOT cache stale; inside search_scope MUST cache!
+    m.c[0].set_access(m.acc_buf[0], 0);
+    m.unbuilt_acc_bitmap_allow = true;
+    const uint8_t ub0 = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    m.unbuilt_acc_bitmap_allow = false;
+    const uint8_t ub1 = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    const uint64_t sh_before = scope_hits;
+    const uint8_t ub_sc0 = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 1u, 55u);
+    const uint8_t ub_sc1 = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 1u, 55u);
+    check_cond(scope_hits == sh_before + 1u, "unbuilt access bitmap caches safely inside FleetFindPath search scope");
+    m.c[0].set_access(m.acc_buf[0], 8);
+    m.unbuilt_acc_bitmap_allow = true;
+
+    check_cond(w_closed == 0u && w_truce == 1u && w_war == 1u && w_f4k == 1u &&
+               wh_c2_no == 0u && wh_c2_u == 0u && wh_c2_ok == 1u && wh_c2_fallen == 1u &&
+               t_pre0 == 0u && t_pre1 == 1u && t_pre_rev == 0u &&
+               ub0 == 1u && ub1 == 0u && ub_sc0 == 0u && ub_sc1 == 0u,
+               "war/closed-borders/truce/hostility/explored/usable/tech/unbuilt-bitmap flips stay 100% bit-exact");
+
+    // 6E: Scripted bypass isolation + SearchScope epoch rollover + Date rollover
+    m.scripted_global_allow = 1u;
+    const uint8_t sc_out0 = eval_and_shadow(&m.bp_scripted, &m.c[0], env, false, 0u, 0u, 0u);
+    m.scripted_global_allow = 0u; // mutated while search_depth == 0 -> must NOT be cached!
+    const uint8_t sc_out1 = eval_and_shadow(&m.bp_scripted, &m.c[0], env, false, 0u, 0u, 0u);
+
+    m.scripted_global_allow = 1u;
+    const uint64_t sh_s0 = scope_hits;
+    const uint8_t sc_in0 = eval_and_shadow(&m.bp_scripted, &m.c[0], env, false, 0u, 1u, 101u);
+    const uint8_t sc_in1 = eval_and_shadow(&m.bp_scripted, &m.c[0], env, false, 0u, 1u, 101u); // hits SearchScope
+    const uint8_t sc_in2 = eval_and_shadow(&m.bp_scripted, &m.c[0], env, false, 0u, 1u, 101u); // hits SearchScope
+    m.scripted_global_allow = 0u;
+    const uint8_t sc_in_next = eval_and_shadow(&m.bp_scripted, &m.c[0], env, false, 0u, 1u, 102u); // new FleetFindPath epoch!
+
+    // Date tick advance + UpdateAI epoch isolation
+    env.date_ticks = 4u;
+    const uint8_t d_roll = eval_and_shadow(&m.bp_gw, &m.c[0], env, false, 0u, 0u, 0u);
+    const uint8_t ai_ep1 = eval_and_shadow(&m.bp_scripted, &m.c[0], env, true, 0x0000000400000001ULL, 0u, 0u);
+    const uint8_t ai_ep1b = eval_and_shadow(&m.bp_scripted, &m.c[0], env, true, 0x0000000400000001ULL, 0u, 0u);
+    m.scripted_global_allow = 1u;
+    const uint8_t ai_ep2 = eval_and_shadow(&m.bp_scripted, &m.c[0], env, true, 0x0000000400000002ULL, 0u, 0u);
+
+    check_cond(sc_out0 == 1u && sc_out1 == 0u &&
+               sc_in0 == 1u && sc_in1 == 1u && sc_in2 == 1u && scope_hits == sh_s0 + 2u &&
+               sc_in_next == 0u && d_roll == 1u && ai_ep1 == 0u && ai_ep1b == 0u && ai_ep2 == 1u,
+               "scripted bypass, FleetFindPath SearchScope epochs, date advance, and AiEpoch isolation have 0 stale hits");
+
+    // 6F: S4A3 s4_ai_fleet_effective_key verification
+    const uint64_t ctx_no_fleet_flag[4] = { 0x1111222233334444ULL, 0xAAAAULL, 0ULL, (0x08ULL << 32) };
+    const uint64_t ctx_with_flag40[4]   = { 0x1111222233334444ULL, 0xAAAAULL, 0ULL, (0x48ULL << 32) };
+    check_cond(mts::s4_ai_fleet_effective_key(0u, ctx_no_fleet_flag) == 0ULL,
+               "S4A3 variant 0 ignores fleet* when ctx_flags bit 6 (0x40) is clear");
+    check_cond(mts::s4_ai_fleet_effective_key(0u, ctx_with_flag40) == 0x1111222233334444ULL,
+               "S4A3 variant 0 keys on fleet* when ctx_flags bit 6 (0x40) is set");
+    check_cond(mts::s4_ai_fleet_effective_key(1u, ctx_with_flag40) == 0ULL,
+               "S4A3 variant 1 (PassAlt) always ignores fleet* even when ctx_flags bit 6 is set");
+
+    cache.free_heap();
+    MockBpEnv::active = nullptr;
+}
+
+// ============================================================================
+// Test 7: Multi-Threaded Concurrent Core Stress + Default-Off Contract
 // ============================================================================
 void test_multithreaded_and_contract() {
-    std::printf("[Test 6] Concurrent 8-thread stress & default-off lifecycle contract...\n");
+    std::printf("[Test 7] Concurrent 8-thread stress & default-off lifecycle contract...\n");
 
     // Verify MTS_OPT_S4_AI default-off contract
     SetEnvironmentVariableW(L"MTS_OPT_S4_AI", nullptr);
@@ -340,11 +982,16 @@ void test_multithreaded_and_contract() {
     mts::append_opt_s4_ai_json(jbuf, sizeof(jbuf), &jpos);
     check_cond(std::strcmp(jbuf, "{\"enabled\": false}") == 0, "disabled JSON matches exact contract");
 
-    // 8 threads concurrently exercising pure algorithms
+    // 8 threads concurrently exercising pure algorithms (incl. per-thread S4AiBypassCache)
+    MockBpEnv shared_bp_env{};
+    shared_bp_env.init_all();
+    MockBpEnv::active = &shared_bp_env;
+    const auto shared_env = shared_bp_env.make_env(22u, 7u);
+
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
     for (uint32_t tid = 0; tid < 8u; ++tid) {
-        threads.emplace_back([tid, &failures]() {
+        threads.emplace_back([tid, &failures, &shared_bp_env, &shared_env]() {
             if (!mts::s4_ai_run_resumable_dijkstra_selftest(0x1000u + tid * 97u, 15u)) {
                 failures.fetch_add(1, std::memory_order_relaxed);
             }
@@ -361,14 +1008,38 @@ void test_multithreaded_and_contract() {
                     failures.fetch_add(1, std::memory_order_relaxed);
                 }
             }
+
+            mts::S4AiBypassCache bpc{};
+            if (!bpc.init_heap()) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            uint64_t bcalls = 0, bhits = 0, bcross = 0, bscope = 0;
+            const void* bps[4] = { &shared_bp_env.bp_gw, &shared_bp_env.bp_wh, &shared_bp_env.bp_mega, &shared_bp_env.bp_scripted };
+            for (uint32_t step = 0u; step < 120u; ++step) {
+                const void* bp = bps[(step + tid) & 3u];
+                const void* co = &shared_bp_env.c[(step + tid) % 3u];
+                const bool  in_scope = ((step % 5u) == 4u);
+                const uint8_t got = mts::s4_ai_bypass_can_use_eval(
+                    bp, co, bpc, shared_env, false, 0u, in_scope ? 1u : 0u, in_scope ? (100u + tid) : 0u,
+                    &MockBpEnv::oracle_can_use, &bcalls, &bhits, &bcross, &bscope);
+                if (got != MockBpEnv::oracle_can_use(bp, co)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (bcross == 0u || bscope == 0u) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+            bpc.free_heap();
         });
     }
     for (auto& th : threads) th.join();
-    check_cond(failures.load() == 0, "8-thread concurrent stress test completed with 0 failures");
+    MockBpEnv::active = nullptr;
+    check_cond(failures.load() == 0, "8-thread concurrent stress test (incl. S4AiBypassCache) completed with 0 failures");
 }
 
 // ============================================================================
-// Test 7: Live PE64 Signature, Patch & CTrigger Vtable Scan on stellaris.exe
+// Test 8: Live PE64 Signature, Patch & CTrigger Vtable Scan on stellaris.exe
 // ============================================================================
 bool rva_to_file_offset(const IMAGE_NT_HEADERS64* nt, uint32_t rva, size_t file_size, size_t* out_off) {
     const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
@@ -390,7 +1061,7 @@ bool rva_to_file_offset(const IMAGE_NT_HEADERS64* nt, uint32_t rva, size_t file_
 }
 
 void test_live_pe64_stellaris() {
-    std::printf("[Test 7] Live PE64 signature, 29B patch & .rdata CTrigger scan on stellaris.exe...\n");
+    std::printf("[Test 8] Live PE64 signature, 29B patch & .rdata CTrigger scan on stellaris.exe...\n");
     const char* exe_path = "D:\\SteamLibrary\\steamapps\\common\\Stellaris_4.6.2\\stellaris.exe";
     FILE* fp = nullptr;
     if (fopen_s(&fp, exe_path, "rb") != 0 || !fp) {
@@ -417,10 +1088,10 @@ void test_live_pe64_stellaris() {
     const uint64_t ib = nt->OptionalHeader.ImageBase;
     check_cond(ib == 0x140000000ULL, "ImageBase == 0x140000000");
 
-    // Verify all 13/13 verify table sites byte-for-byte
+    // Verify all 14/14 verify table sites byte-for-byte
     const mts::S4AiVerifyEntry* tbl = nullptr;
     const size_t tbl_cnt = mts::get_s4_ai_verify_table(&tbl);
-    check_cond(tbl_cnt == 13u, "verify table has exact 13 sites");
+    check_cond(tbl_cnt == 14u, "verify table has exact 14 sites");
 
     size_t matched = 0;
     for (size_t i = 0; i < tbl_cnt; ++i) {
@@ -434,7 +1105,7 @@ void test_live_pe64_stellaris() {
             ++matched;
         }
     }
-    check_cond(matched == tbl_cnt, "all 13/13 S4A hook/patch expected byte signatures match stellaris.exe");
+    check_cond(matched == tbl_cnt, "all 14/14 S4A hook/patch expected byte signatures match stellaris.exe");
 
     // Verify untouched loop tail at 0x017d25dd..0x017d25e4 immediately after our 29B SumCountry patch
     const uint8_t* p_exp = nullptr;
@@ -471,6 +1142,7 @@ void test_live_pe64_stellaris() {
         const size_t total_q = sec_rdata->SizeOfRawData / sizeof(uint64_t);
 
         uint32_t total_vt = 0, cnt_and = 0, cnt_or = 0, cnt_scr = 0, cnt_leaf = 0, max_probe = 0;
+        uint32_t cnt_always = 0, cnt_country_type = 0, cnt_nor = 0;
         std::vector<uint64_t> hash_tbl(4096u, 0ULL);
         uint32_t insert_fail = 0;
 
@@ -491,6 +1163,10 @@ void test_live_pe64_stellaris() {
             else if (fn_impl == va_scripted) ++cnt_scr;
             else                             ++cnt_leaf;
 
+            if (fn_impl == ib + mts::s4_ai_rva::kAlwaysTriggerEvalImpl)      ++cnt_always;
+            if (fn_impl == ib + mts::s4_ai_rva::kIsCountryTypeEvalImpl)      ++cnt_country_type;
+            if (fn_impl == ib + mts::s4_ai_rva::kNorTriggerEvalImpl)         ++cnt_nor;
+
             const uint64_t vt_va = ib + sec_rdata->VirtualAddress + i * 8u;
             uint32_t slot = static_cast<uint32_t>(((vt_va >> 3) * 11400714819323198485ULL) >> 52) & 4095u;
             bool placed = false;
@@ -505,13 +1181,49 @@ void test_live_pe64_stellaris() {
             }
             if (!placed) ++insert_fail;
         }
-        std::printf("  S4A6 live .rdata scan: %u vtables (And=%u Or=%u Scripted=%u Leaf=%u max_probe=%u fails=%u)\n",
-                    total_vt, cnt_and, cnt_or, cnt_scr, cnt_leaf, max_probe, insert_fail);
+        std::printf("  S4A6 live .rdata scan: %u vtables (And=%u Or=%u Scripted=%u Leaf=%u Always=%u CountryType=%u Nor=%u max_probe=%u fails=%u)\n",
+                    total_vt, cnt_and, cnt_or, cnt_scr, cnt_leaf, cnt_always, cnt_country_type, cnt_nor, max_probe, insert_fail);
         check_cond(total_vt >= 1100u, "S4A6 .rdata scanner discovers >= 1,100 CTrigger vtables");
         check_cond(cnt_and >= 1u && cnt_or >= 1u && cnt_scr >= 1u && cnt_leaf >= 1000u,
                    "S4A6 discovers And, Or, Scripted, and >= 1,000 Leaf trigger vtables");
+        check_cond(cnt_always >= 1u && cnt_country_type >= 1u && cnt_nor >= 1u,
+                   "S4A6 discovers Always, IsCountryType, and Nor vtables used by pure bypass triggers");
         check_cond(insert_fail == 0u && max_probe <= 16u,
                    "S4A6 4096-entry immutable hash table inserts 100% of vtables with low probe length");
+
+        // Verify Stage 7C bypass & prerequisite RVAs in stellaris.exe
+        size_t off_pr = 0;
+        const bool ok_pr_list = rva_to_file_offset(nt, mts::s4_ai_rva::kPrereqListVtRva, fsz, &off_pr) &&
+                                (*reinterpret_cast<const uint64_t*>(raw.data() + off_pr + 8) == ib + 0x00b21530ULL);
+        const bool ok_pr_or   = rva_to_file_offset(nt, mts::s4_ai_rva::kPrereqOrListVtRva, fsz, &off_pr) &&
+                                (*reinterpret_cast<const uint64_t*>(raw.data() + off_pr + 8) == ib + 0x00b21ae0ULL);
+        const bool ok_pr_tech = rva_to_file_offset(nt, mts::s4_ai_rva::kPrereqTechVtRva, fsz, &off_pr) &&
+                                (*reinterpret_cast<const uint64_t*>(raw.data() + off_pr + 8) == ib + 0x00b20af0ULL);
+        check_cond(ok_pr_list && ok_pr_or && ok_pr_tech,
+                   "Stage 7C prerequisite vtables (kPrereqListVtRva, kPrereqOrListVtRva, kPrereqTechVtRva) match stellaris.exe");
+
+        struct AuxSig { const char* name; uint32_t rva; uint8_t bytes[12]; };
+        const AuxSig aux_sigs[] = {
+            { "BypassRelCheck_0x006f1e40", 0x006f1e40u, { 0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x48,0x8b } },
+            { "BypassUsable_0x00823510",   0x00823510u, { 0x48,0x8b,0x81,0x28,0x2f,0x00,0x00,0x4c,0x8b,0xca,0x4c,0x8b } },
+            { "BypassExplored_0x00823570", 0x00823570u, { 0x48,0x8b,0x42,0x50,0x4c,0x8b,0xd1,0x80,0xb8,0x67,0x06,0x00 } },
+            { "CountryAccess_0x00824440",  0x00824440u, { 0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48 } },
+            { "CountryHostile_0x008246d0", 0x008246d0u, { 0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x48,0x8b } },
+            { "AlwaysEval_0x01b02a00",     0x01b02a00u, { 0x0f,0xb6,0x81,0x20,0x02,0x00,0x00,0xc3,0xcc,0xcc,0xcc,0xcc } },
+            { "CountryTypeEval_0x01b400a0",0x01b400a0u, { 0x48,0x83,0xec,0x28,0x4c,0x8b,0xc1,0x48,0x8b,0xca,0xe8,0x01 } },
+            { "FleetPassAlt_0x00f8a420",   0x00f8a420u, { 0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48 } },
+        };
+        bool aux_ok = true;
+        for (const auto& s : aux_sigs) {
+            size_t o = 0;
+            if (!rva_to_file_offset(nt, s.rva, fsz, &o) || o + 12u > fsz ||
+                std::memcmp(raw.data() + o, s.bytes, 12u) != 0)
+            {
+                std::printf("    [FAIL] Aux RVA %s @ 0x%08x mismatch!\n", s.name, s.rva);
+                aux_ok = false;
+            }
+        }
+        check_cond(aux_ok, "all 8 Stage 7C audited bypass/trigger/fleetpath helper RVAs match stellaris.exe");
     }
 }
 
@@ -524,6 +1236,7 @@ int main() {
     test_heap_and_resumable_dijkstra();
     test_fleet_stable_sort();
     test_scope_mask_decoder();
+    test_bypass_cross_phase_and_fleetpath();
     test_multithreaded_and_contract();
     test_live_pe64_stellaris();
 

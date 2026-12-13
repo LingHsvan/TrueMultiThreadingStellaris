@@ -447,7 +447,7 @@ constexpr uint32_t kS4MaxCounterThreads = 256u;
 // ============================================================================
 class S4MicroWorkerPool {
 public:
-    static constexpr uint32_t kMaxWorkers = 8u;
+    static constexpr uint32_t kMaxWorkers = 16u;
 
     using WorkFn = void (*)(uint32_t tid, uint32_t nthreads, void* user_ctx);
 
@@ -752,6 +752,7 @@ struct S4MicroState {
     std::vector<uint8_t*> aura_fleet_buckets[S4MicroWorkerPool::kMaxWorkers];
     std::vector<uint8_t*> aura_changed_fleets[S4MicroWorkerPool::kMaxWorkers];
     std::vector<uint8_t*> aura_dirty_ships;
+    std::vector<uint8_t*> active_combats;
 
     // Zero-contention 128B-padded per-thread counter table
     DWORD               tls_idx   = TLS_OUT_OF_INDEXES;
@@ -1426,6 +1427,7 @@ struct S4M1ShipCtx {
     uint8_t*       null_fleet;
     const uint8_t* gal_pool;
     uint8_t*       null_gal;
+    volatile LONG  next_idx;
     uint64_t       f4_stationary_zerowr[S4MicroWorkerPool::kMaxWorkers];
     uint64_t       f4_moving[S4MicroWorkerPool::kMaxWorkers];
     uint64_t       f4_combat[S4MicroWorkerPool::kMaxWorkers];
@@ -1435,8 +1437,6 @@ struct S4M1ShipCtx {
 void s4m1_f4_worker(uint32_t tid, uint32_t nthreads, void* user_ctx) {
     auto* ctx = static_cast<S4M1ShipCtx*>(user_ctx);
     const int32_t total = ctx->count;
-    const int32_t begin = static_cast<int32_t>((static_cast<int64_t>(total) * tid) / nthreads);
-    const int32_t end   = static_cast<int32_t>((static_cast<int64_t>(total) * (tid + 1u)) / nthreads);
 
     auto& dirty_vec = g_s4m.f5_dirty_ships[tid];
     dirty_vec.clear();
@@ -1454,7 +1454,17 @@ void s4m1_f4_worker(uint32_t tid, uint32_t nthreads, void* user_ctx) {
     uint64_t stat_mov  = 0;
     uint64_t stat_cmb  = 0;
 
-    for (int32_t i = begin; i < end; ++i) {
+    constexpr LONG kChunk = 32;
+    for (;;) {
+        int32_t begin = 0;
+        int32_t end   = total;
+        if (nthreads > 1u) {
+            begin = static_cast<int32_t>(InterlockedExchangeAdd(&ctx->next_idx, kChunk));
+            if (begin >= total) break;
+            end = std::min<int32_t>(begin + static_cast<int32_t>(kChunk), total);
+        }
+
+        for (int32_t i = begin; i < end; ++i) {
         if (i + 4 < end) {
             const uint8_t* pf = ships[i + 4];
             if (pf) {
@@ -1561,6 +1571,8 @@ void s4m1_f4_worker(uint32_t tid, uint32_t nthreads, void* user_ctx) {
         if (new_glow != old_glow) {
             *reinterpret_cast<int64_t*>(s + 0x1318) = new_glow;
         }
+        }
+        if (nthreads <= 1u) break;
     }
 
     ctx->f4_stationary_zerowr[tid] = stat_zero;
@@ -1624,7 +1636,7 @@ void __fastcall detour_fleet_move_mgr(void* a1, void* a2) {
         fctx.country_pool = *reinterpret_cast<const uint8_t* const*>(b + s4_micro_rva::kCountryPoolPtr);
         fctx.null_country = *reinterpret_cast<uint8_t**>(b + s4_micro_rva::kNullCountryPtr);
 
-        const uint32_t nf_threads = (n_fleets >= 128) ? g_s4m.pool.total_threads() : 1u;
+        const uint32_t nf_threads = (n_fleets >= 16) ? g_s4m.pool.total_threads() : 1u;
 
         // F1
         *in_par_ptr = 1;
@@ -2053,7 +2065,7 @@ void __fastcall detour_ship_aura_mgr() {
     actx.gal_pool       = *reinterpret_cast<const uint8_t* const*>(b + s4_micro_rva::kGalObjPoolPtr);
     actx.null_gal       = *reinterpret_cast<uint8_t**>(b + s4_micro_rva::kNullGalObjPtr);
 
-    const uint32_t nt = (nf >= 128) ? g_s4m.pool.total_threads() : 1u;
+    const uint32_t nt = (nf >= 16) ? g_s4m.pool.total_threads() : 1u;
     if (nt > 1u) {
         g_s4m.pool.dispatch(&s4m2_aura_p1_and_diff_worker, &actx);
     } else {
@@ -2261,14 +2273,13 @@ struct S4M4ShipParCtx {
     const uint8_t* fleet_pool;
     uint8_t*       null_fleet;
     const uint8_t* map_hdr;
+    volatile LONG  next_idx;
     uint64_t       combat_ran[S4MicroWorkerPool::kMaxWorkers];
 };
 
 void s4m4_ship_par_worker(uint32_t tid, uint32_t nthreads, void* user_ctx) {
     auto* ctx = static_cast<S4M4ShipParCtx*>(user_ctx);
     const int32_t total = ctx->count;
-    const int32_t begin = static_cast<int32_t>((static_cast<int64_t>(total) * tid) / nthreads);
-    const int32_t end   = static_cast<int32_t>((static_cast<int64_t>(total) * (tid + 1u)) / nthreads);
 
     uint8_t** const ships     = ctx->ships;
     const uint32_t seed       = ctx->seed;
@@ -2279,27 +2290,39 @@ void s4m4_ship_par_worker(uint32_t tid, uint32_t nthreads, void* user_ctx) {
 
     uint64_t ran = 0;
 
-    for (int32_t i = begin; i < end; ++i) {
-        if (i + 8 < end) {
-            const uint8_t* pf = ships[i + 8];
-            if (pf) {
-                _mm_prefetch(reinterpret_cast<const char*>(pf + 0xa40), _MM_HINT_T0);
-            }
+    constexpr LONG kChunk = 32;
+    for (;;) {
+        int32_t begin = 0;
+        int32_t end   = total;
+        if (nthreads > 1u) {
+            begin = static_cast<int32_t>(InterlockedExchangeAdd(&ctx->next_idx, kChunk));
+            if (begin >= total) break;
+            end = std::min<int32_t>(begin + static_cast<int32_t>(kChunk), total);
         }
-        uint8_t* const ship = ships[i];
-        const uint32_t fhandle = *reinterpret_cast<const uint32_t*>(ship + 0xa58);
-        const uint8_t* fleet   = resolve_fleet_fast(fpool, null_fleet, fhandle);
-        if (!is_fleet_in_combat_ship_check(fleet)) continue;
 
-        const uint32_t fleet_id = *reinterpret_cast<const uint32_t*>(fleet + 0x30);
-        const uint8_t* val_ptr  = s4_probe_fleet_combat_map(map_hdr, fleet_id);
-        const void* cache_ptr   = val_ptr
-            ? static_cast<const void*>(val_ptr)
-            : static_cast<const void*>(&g_s4m.empty_cache);
+        for (int32_t i = begin; i < end; ++i) {
+            if (i + 8 < end) {
+                const uint8_t* pf = ships[i + 8];
+                if (pf) {
+                    _mm_prefetch(reinterpret_cast<const char*>(pf + 0xa40), _MM_HINT_T0);
+                }
+            }
+            uint8_t* const ship = ships[i];
+            const uint32_t fhandle = *reinterpret_cast<const uint32_t*>(ship + 0xa58);
+            const uint8_t* fleet   = resolve_fleet_fast(fpool, null_fleet, fhandle);
+            if (!is_fleet_in_combat_ship_check(fleet)) continue;
 
-        const uint32_t rng_val = s4_crandom_eval_exact(seed, counter0 + static_cast<uint32_t>(i));
-        g_s4m.fn_ship_par_body(ship, rng_val, cache_ptr);
-        ++ran;
+            const uint32_t fleet_id = *reinterpret_cast<const uint32_t*>(fleet + 0x30);
+            const uint8_t* val_ptr  = s4_probe_fleet_combat_map(map_hdr, fleet_id);
+            const void* cache_ptr   = val_ptr
+                ? static_cast<const void*>(val_ptr)
+                : static_cast<const void*>(&g_s4m.empty_cache);
+
+            const uint32_t rng_val = s4_crandom_eval_exact(seed, counter0 + static_cast<uint32_t>(i));
+            g_s4m.fn_ship_par_body(ship, rng_val, cache_ptr);
+            ++ran;
+        }
+        if (nthreads <= 1u) break;
     }
 
     ctx->combat_ran[tid] = ran;
@@ -2400,8 +2423,9 @@ void __fastcall detour_update_ship_par_top(void* a1, void* a2) {
         ctx.null_fleet = *reinterpret_cast<uint8_t**>(b + s4_micro_rva::kNullFleetPtr);
         ctx.map_hdr    = reinterpret_cast<const uint8_t*>(b + s4_micro_rva::kFleetCombatBuffMap);
 
-        const bool par_disabled = (*reinterpret_cast<const uint8_t*>(b + s4_micro_rva::kDisableParallelFlagGlobal) != 0);
-        const uint32_t nt = (!par_disabled && n >= 256) ? g_s4m.pool.total_threads() : 1u;
+        // Verified @ 0x002ef615..0x002ef68c: [0x02a42708] == 1 enables parallel dispatch (0 = serial fallback)
+        const bool par_disabled = (*reinterpret_cast<const uint8_t*>(b + s4_micro_rva::kDisableParallelFlagGlobal) == 0);
+        const uint32_t nt = (!par_disabled && n >= 32) ? g_s4m.pool.total_threads() : 1u;
 
         // Clear keep_warm BEFORE dispatch so workers park immediately on SleepConditionVariableSRW upon completion!
         g_s4m.pool.set_keep_warm(false);
@@ -2425,29 +2449,47 @@ void __fastcall detour_update_ship_par_top(void* a1, void* a2) {
 // S4M5: Fast Parallel CCombat::UpdateParallel (0x003486a0) + Early-Out CCombatSerial (0x002ef97f)
 // ============================================================================
 struct S4M5CombatParCtx {
-    const uint32_t* handles;
-    int32_t         count;
-    const uint8_t*  fleet_pool;
-    uint8_t*        null_fleet;
-    uint64_t        skipped_inactive[S4MicroWorkerPool::kMaxWorkers];
+    uint8_t* const* active_combats;
+    int32_t         active_count;
+    volatile LONG   next_idx;
     uint64_t        ran[S4MicroWorkerPool::kMaxWorkers];
 };
 
-void s4m5_combat_par_worker(uint32_t tid, uint32_t nthreads, void* user_ctx) {
+void s4m5_combat_par_worker(uint32_t tid, uint32_t /*nthreads*/, void* user_ctx) {
     auto* ctx = static_cast<S4M5CombatParCtx*>(user_ctx);
-    const int32_t total = ctx->count;
-    const int32_t begin = static_cast<int32_t>((static_cast<int64_t>(total) * tid) / nthreads);
-    const int32_t end   = static_cast<int32_t>((static_cast<int64_t>(total) * (tid + 1u)) / nthreads);
+    uint8_t* const* const combats = ctx->active_combats;
+    const int32_t total           = ctx->active_count;
 
-    const uint32_t* const handles = ctx->handles;
-    const uint8_t* const fpool    = ctx->fleet_pool;
-    uint8_t* const null_fleet     = ctx->null_fleet;
-
-    uint64_t sk = 0;
     uint64_t rn = 0;
+    for (;;) {
+        const LONG idx = InterlockedIncrement(&ctx->next_idx) - 1;
+        if (idx >= static_cast<LONG>(total)) break;
+        g_s4m.fn_combat_par_body(combats[idx]);
+        ++rn;
+    }
 
-    for (int32_t i = begin; i < end; ++i) {
-        if (i + 4 < end) {
+    ctx->ran[tid] = rn;
+}
+
+void __fastcall detour_combat_par_dispatch(void* ctx_ptr, int32_t /*unused_edx*/, int32_t count, int32_t /*unused_r9d*/) {
+    ++g_s4m.m5_par_calls;
+    if (count <= 0 || !ctx_ptr) return;
+
+    const uintptr_t b = g_s4m.exe_base;
+    const uint8_t* const arr_hdr = *reinterpret_cast<const uint8_t* const*>(ctx_ptr);
+    if (!arr_hdr) return;
+    const uint32_t* const handles = *reinterpret_cast<const uint32_t* const*>(arr_hdr + 0x08);
+    if (!handles) return;
+
+    const uint8_t* const fpool = *reinterpret_cast<const uint8_t* const*>(b + s4_micro_rva::kFleetPoolPtr);
+    uint8_t* const null_fleet  = *reinterpret_cast<uint8_t**>(b + s4_micro_rva::kNullFleetPtr);
+
+    // Filter out inactive/non-combat fleets upfront (avoids waking pool at all when 0-1 fleets are in combat,
+    // and guarantees full multi-core dynamic work-stealing even when < 128 massive doomstack fleets battle!)
+    g_s4m.active_combats.clear();
+    uint64_t sk = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        if (i + 4 < count) {
             prefetch_fleet_slot(fpool, handles[i + 4], false);
         }
         uint8_t* const fleet = resolve_fleet_fast(fpool, null_fleet, handles[i]);
@@ -2469,23 +2511,23 @@ void s4m5_combat_par_worker(uint32_t tid, uint32_t nthreads, void* user_ctx) {
             ++sk;
             continue;
         }
-        g_s4m.fn_combat_par_body(c);
-        ++rn;
+        g_s4m.active_combats.push_back(c);
+    }
+    g_s4m.m5_par_skipped_inactive += sk;
+
+    const int32_t n_active = static_cast<int32_t>(g_s4m.active_combats.size());
+    if (n_active <= 0) {
+        return;
     }
 
-    ctx->skipped_inactive[tid] = sk;
-    ctx->ran[tid]              = rn;
-}
-
-void __fastcall detour_combat_par_dispatch(void* ctx_ptr, int32_t /*unused_edx*/, int32_t count, int32_t /*unused_r9d*/) {
-    ++g_s4m.m5_par_calls;
-    if (count <= 0 || !ctx_ptr) return;
-
-    const uintptr_t b = g_s4m.exe_base;
-    const uint8_t* const arr_hdr = *reinterpret_cast<const uint8_t* const*>(ctx_ptr);
-    if (!arr_hdr) return;
-    const uint32_t* const handles = *reinterpret_cast<const uint32_t* const*>(arr_hdr + 0x08);
-    if (!handles) return;
+    // LPT descending order by fleet ship count [fleet + 0x32c] prevents heavy doomstacks from becoming tail stragglers
+    if (n_active >= 4) {
+        std::sort(g_s4m.active_combats.begin(), g_s4m.active_combats.end(), [](const uint8_t* a, const uint8_t* b_ptr) {
+            const int32_t sa = *reinterpret_cast<const int32_t*>(a - 0x798 + 0x32c);
+            const int32_t sb = *reinterpret_cast<const int32_t*>(b_ptr - 0x798 + 0x32c);
+            return sa > sb;
+        });
+    }
 
     auto* const in_par_ptr = reinterpret_cast<uint8_t*>(b + s4_micro_rva::kInParallelFlagGlobal);
     const uint8_t old_par  = *in_par_ptr;
@@ -2499,17 +2541,21 @@ void __fastcall detour_combat_par_dispatch(void* ctx_ptr, int32_t /*unused_edx*/
     const bool keep_after = g_s4m.feat_shipptr || g_s4m.feat_fleetmove || g_s4m.feat_aura || g_s4m.feat_shippar;
     g_s4m.pool.set_keep_warm(keep_after);
 
-    S4M5CombatParCtx cctx{};
-    cctx.handles    = handles;
-    cctx.count      = count;
-    cctx.fleet_pool = *reinterpret_cast<const uint8_t* const*>(b + s4_micro_rva::kFleetPoolPtr);
-    cctx.null_fleet = *reinterpret_cast<uint8_t**>(b + s4_micro_rva::kNullFleetPtr);
-
-    const uint32_t nt = (count >= 128) ? g_s4m.pool.total_threads() : 1u;
-    if (nt > 1u) {
-        g_s4m.pool.dispatch(&s4m5_combat_par_worker, &cctx);
+    if (n_active == 1 || g_s4m.pool.total_threads() <= 1u) {
+        g_s4m.fn_combat_par_body(g_s4m.active_combats[0]);
+        ++g_s4m.m5_par_ran;
     } else {
-        s4m5_combat_par_worker(0u, 1u, &cctx);
+        S4M5CombatParCtx cctx{};
+        cctx.active_combats = g_s4m.active_combats.data();
+        cctx.active_count   = n_active;
+        cctx.next_idx       = 0;
+
+        g_s4m.pool.dispatch(&s4m5_combat_par_worker, &cctx);
+
+        const uint32_t nt = g_s4m.pool.total_threads();
+        for (uint32_t t = 0; t < nt; ++t) {
+            g_s4m.m5_par_ran += cctx.ran[t];
+        }
     }
 
     if (((*reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tracker) + 0x38) & 2u) != 0u) &&
@@ -2518,11 +2564,6 @@ void __fastcall detour_combat_par_dispatch(void* ctx_ptr, int32_t /*unused_edx*/
     }
     *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tracker) + 0x38) = old_dbg_flags;
     *in_par_ptr = old_par;
-
-    for (uint32_t t = 0; t < nt; ++t) {
-        g_s4m.m5_par_skipped_inactive += cctx.skipped_inactive[t];
-        g_s4m.m5_par_ran              += cctx.ran[t];
-    }
 }
 
 extern "C" void __fastcall micro_s4_phase3_combat_serial(int64_t fleet_count) {
@@ -2898,7 +2939,11 @@ OptModuleResult init_opt_s4_micro(const MtContext& ctx) {
     }
 
     const uint32_t phys = (ctx.physical_cores > 0u) ? ctx.physical_cores : 4u;
-    const int req_t = mts_env_int(L"MTS_S4_MICRO_THREADS", static_cast<int>(std::min<uint32_t>(phys, S4MicroWorkerPool::kMaxWorkers)));
+    const uint32_t smt_target = (!ctx.is_asymmetric_vcache && ctx.logical_processors > phys)
+        ? std::max<uint32_t>(phys, (ctx.logical_processors * 3u) / 4u)
+        : phys;
+    const uint32_t def_t = mts_cap_helper_pool_threads(std::min<uint32_t>(smt_target, S4MicroWorkerPool::kMaxWorkers));
+    const int req_t = mts_env_int(L"MTS_S4_MICRO_THREADS", static_cast<int>(def_t));
     const uint32_t use_t = static_cast<uint32_t>(std::clamp(req_t, 1, static_cast<int>(S4MicroWorkerPool::kMaxWorkers)));
     g_s4m.pool.configure(use_t, ctx.is_asymmetric_vcache, ctx.vcache_ccd_mask);
 

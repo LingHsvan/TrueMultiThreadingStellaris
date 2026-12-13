@@ -77,11 +77,34 @@ int  mts_env_int(const wchar_t* name, int default_val);
 // Safe bounded JSON printf helper for append_opt_*_json implementations.
 void mts_json_appendf(char* buf, size_t buf_cap, size_t* pos, const char* fmt, ...);
 
-// Optional zero-hook mid-tick render pre-gate (registered by opt_s6_render, queried by
-// opt_s5_daily's 0x00a44970 and opt_scheduler's 0x002e8390 without cross-module link coupling).
+// Optional zero-hook mid-tick render pre-gates (registered by opt_s6_render and opt_s9_combat,
+// queried by opt_s5_daily's 0x00a44970 and opt_scheduler's 0x002e8390 without cross-module link coupling).
 using MidTickPreGateFn = bool (*)() noexcept;
 void mts_set_midtick_pregate(MidTickPreGateFn fn) noexcept;
+void mts_set_midtick_s9_pregate(MidTickPreGateFn fn) noexcept;
 bool mts_check_midtick_pregate() noexcept;
+
+// Query executable trampoline near-slab usage (for MTS_MEM_DIAG commit accounting).
+void mts_get_hook_slab_stats(
+    size_t* out_slab_count,
+    size_t* out_committed_bytes,
+    size_t* out_used_bytes) noexcept;
+
+// Zero-hook periodic maintenance / memory-diagnostic poll callback (registered by mem_diag,
+// polled cheaply via GetTickCount64 throttle on outer render / daily boundaries).
+using PeriodicMaintFn = void (*)() noexcept;
+void mts_set_periodic_maint_cb(PeriodicMaintFn fn) noexcept;
+void mts_poll_periodic_maint() noexcept;
+
+// Low-memory mode helpers:
+//   - mts_is_low_mem_mode_explicit(): true when MTS_LOW_MEM_MODE=1/true/yes.
+//   - mts_is_low_memory_host(): true when MTS_LOW_MEM_MODE=1, or when MTS_LOW_MEM_MODE is
+//     unset/"auto" and host physical RAM <= 18 GiB (e.g. 16 GB laptops/PCs).
+//   - mts_cap_helper_pool_threads(): caps default helper-pool thread count to <= 4 when
+//     MTS_LOW_MEM_MODE=1 is explicitly active.
+bool     mts_is_low_mem_mode_explicit() noexcept;
+bool     mts_is_low_memory_host(uint64_t* out_total_phys_mb = nullptr) noexcept;
+uint32_t mts_cap_helper_pool_threads(uint32_t default_thr) noexcept;
 
 // ============================================================================
 // Stage 3A Optimization Module Entry Points

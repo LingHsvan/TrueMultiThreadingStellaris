@@ -661,6 +661,7 @@ AffinityPlanV314 compute_v314_affinity_plan(
             plan.short_vcache_workers = (plan.vcache_lp_count > 1u) ? (plan.vcache_lp_count - 1u) : 1u;
             plan.demote_excess_short  = true;
             plan.long_worker_win_prio = THREAD_PRIORITY_BELOW_NORMAL;
+            plan.pin_primary_short    = true;
         } else if (!is_asymmetric_vcache && plan.other_lp_count > 0u) {
             // Symmetric Dual-CCD non-X3D (5900X/7900X/9900X/9950X):
             // Do NOT restrict ShortTask workers to CCD0's vcache_lp_count - 1; allow both CCDs
@@ -668,13 +669,61 @@ AffinityPlanV314 compute_v314_affinity_plan(
             plan.short_vcache_workers = 0xFFFFFFFFu;
             plan.demote_excess_short  = false;
             plan.long_worker_win_prio = THREAD_PRIORITY_BELOW_NORMAL;
+            plan.pin_primary_short    = false;
         } else {
             plan.short_vcache_workers = 0xFFFFFFFFu;
             plan.demote_excess_short  = false;
             plan.long_worker_win_prio = THREAD_PRIORITY_LOWEST;
+            plan.pin_primary_short    = (vcache_ccd_mask != 0);
         }
     }
+    plan.primary_mask = vcache_ccd_mask;
+    plan.offload_mask = other_ccd_mask;
 
+    return plan;
+}
+
+AffinityPlanV314 compute_v314_topology_plan(
+    const CpuTopologyInfo& topo,
+    bool                   affinity_on,
+    bool                   smt_requested,
+    int32_t                raw_smt_threads,
+    int32_t                belownormal_env,
+    int32_t                zen_spin_mode,
+    bool                   symmetric_ccd_pin,
+    bool                   belownormal_lowest) noexcept
+{
+    const SchedulerTopologyPlan sp = compute_scheduler_topology_plan(
+        topo,
+        affinity_on,
+        smt_requested,
+        raw_smt_threads,
+        belownormal_env,
+        zen_spin_mode,
+        symmetric_ccd_pin,
+        belownormal_lowest);
+
+    AffinityPlanV314 plan{};
+    plan.is_hybrid_pe         = sp.is_hybrid_pe;
+    plan.primary_mask         = sp.primary_core_mask;
+    plan.offload_mask         = sp.offload_core_mask;
+    plan.vcache_lp_count      = popcnt64_u32(sp.primary_core_mask);
+    plan.other_lp_count       = popcnt64_u32(sp.offload_core_mask);
+    plan.smt_is_auto          = sp.smt_is_auto;
+    plan.effective_cpu_count  = sp.effective_smt_threads;
+    plan.short_pool_cap       = (sp.effective_smt_threads > 0)
+                                    ? (std::max<int32_t>)(2, sp.effective_smt_threads - 1)
+                                    : 0;
+    plan.long_pool_cap        = sp.bn_total_cap;
+    plan.pin_primary_short    = sp.pin_normal_to_primary;
+    plan.short_vcache_workers = sp.normal_primary_worker_cap;
+    plan.demote_excess_short  = sp.demote_excess_short_v314;
+    plan.long_worker_win_prio = affinity_on
+                                    ? (sp.bn_use_lowest_prio ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL)
+                                    : THREAD_PRIORITY_NORMAL;
+    plan.zen_spin_mode        = sp.zen_spin_mode;
+    plan.zen_spin_on          = sp.zen_spin_on;
+    plan.zen_spin_auto_off    = sp.zen_spin_auto_gated_off;
     return plan;
 }
 
@@ -746,6 +795,7 @@ using CTaskScalarDtorFn      = void*(__fastcall*)(void*, uint32_t);
 
 using GetSystemCpuSetInformationFn = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
 using SetThreadSelectedCpuSetsFn   = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+using TestPinInterceptFn           = bool (*)(bool to_primary, uint64_t mask) noexcept;
 
 #pragma warning(push)
 #pragma warning(disable: 4324)
@@ -766,8 +816,15 @@ struct SchedulerStateV314 {
     MtLogFn   log_fn               = nullptr;
     bool      is_amd_cpu           = false;
     bool      is_asymmetric_vcache = false;
-    uint64_t  vcache_ccd_mask      = 0;
-    uint64_t  other_ccd_mask       = 0;
+    uint32_t  l3_group_count       = 0;
+    uint64_t  vcache_ccd_mask      = 0; // primary fast mask: p_core_mask (Hybrid) or vcache_ccd_mask
+    uint64_t  other_ccd_mask       = 0; // offload mask: e_core_mask (Hybrid) or other_ccd_mask
+    uint64_t  p_core_mask          = 0;
+    uint64_t  e_core_mask          = 0;
+    uint32_t  p_physical_cores     = 0;
+    uint32_t  e_physical_cores     = 0;
+    uint32_t  p_logical_count      = 0;
+    uint32_t  e_logical_count      = 0;
     uint32_t  physical_cores       = 0;
     uint32_t  logical_processors   = 0;
 
@@ -778,19 +835,21 @@ struct SchedulerStateV314 {
     uint32_t  ttas_patches_ok      = 0;
 
     // CPU Set tables (SetThreadSelectedCpuSets)
-    SetThreadSelectedCpuSetsFn set_cpu_sets_fn = nullptr;
+    SetThreadSelectedCpuSetsFn set_cpu_sets_fn       = nullptr;
+    TestPinInterceptFn         test_pin_intercept_fn = nullptr;
     ULONG     vcache_cpusets[64]   = {};
     ULONG     vcache_cpuset_cnt    = 0;
     ULONG     other_cpusets[64]    = {};
     ULONG     other_cpuset_cnt     = 0;
 
     // Affinity runtime counters
-    volatile LONG pinned_main_calls      = 0;
-    volatile LONG pinned_normal_workers  = 0;
-    volatile LONG pinned_bn_workers      = 0;
-    volatile LONG short_workers_spawned  = 0;
-    volatile LONG bn_workers_capped      = 0;
-    volatile LONG bn_priority_lowered    = 0;
+    volatile LONG pinned_main_calls         = 0;
+    volatile LONG pinned_normal_workers     = 0;
+    volatile LONG pinned_bn_workers         = 0;
+    volatile LONG unpinned_overflow_workers = 0;
+    volatile LONG short_workers_spawned     = 0;
+    volatile LONG bn_workers_capped         = 0;
+    volatile LONG bn_priority_lowered       = 0;
 
     // Sleep/wakeup synchronization for g_ShortTaskPool workers
     alignas(64) volatile LONG sleeping_workers = 0;
@@ -1444,6 +1503,9 @@ static bool apply_thread_pin(HANDLE thread_handle, bool to_vcache_ccd) noexcept 
     if (mask == 0) {
         return false;
     }
+    if (g_sched.test_pin_intercept_fn) {
+        return g_sched.test_pin_intercept_fn(to_vcache_ccd, mask);
+    }
     const ULONG* ids = to_vcache_ccd ? g_sched.vcache_cpusets : g_sched.other_cpusets;
     const ULONG  cnt = to_vcache_ccd ? g_sched.vcache_cpuset_cnt : g_sched.other_cpuset_cnt;
 
@@ -1463,7 +1525,7 @@ static uint32_t __fastcall hk_GetCpuCount() {
 }
 
 static inline bool should_pin_short_to_vcache() noexcept {
-    return g_sched.is_asymmetric_vcache || (g_sched.other_ccd_mask == 0) || g_sched.symmetric_ccd_pin;
+    return g_sched.plan.pin_primary_short;
 }
 
 static uint8_t __fastcall hk_PdxTaskInit() {
@@ -1523,12 +1585,19 @@ static uint32_t __fastcall hk_WorkerTrampoline(void* worker_ptr) {
         const uintptr_t long_pool_addr = g_sched.exe_base + sched_rva::kLongTaskPool;
 
         if (pool_addr == long_pool_addr) {
-            const bool use_other = (g_sched.other_ccd_mask != 0);
-            if (apply_thread_pin(GetCurrentThread(), !use_other)) {
-                InterlockedIncrement(&g_sched.pinned_bn_workers);
+            if (g_sched.other_ccd_mask != 0) {
+                if (apply_thread_pin(GetCurrentThread(), false)) {
+                    InterlockedIncrement(&g_sched.pinned_bn_workers);
+                }
+            } else if (should_pin_short_to_vcache() && g_sched.vcache_ccd_mask != 0) {
+                if (apply_thread_pin(GetCurrentThread(), true)) {
+                    InterlockedIncrement(&g_sched.pinned_bn_workers);
+                }
             }
             int32_t win_prio = g_sched.plan.long_worker_win_prio;
-            if (g_sched.other_ccd_mask == 0 && !g_sched.belownormal_lowest) {
+            if ((!g_sched.plan.is_hybrid_pe && g_sched.other_ccd_mask == 0 && !g_sched.belownormal_lowest) ||
+                g_sched.plan.is_hybrid_pe)
+            {
                 win_prio = THREAD_PRIORITY_BELOW_NORMAL;
             }
             if (win_prio != THREAD_PRIORITY_NORMAL) {
@@ -1539,20 +1608,21 @@ static uint32_t __fastcall hk_WorkerTrampoline(void* worker_ptr) {
         } else {
             const uint32_t idx = static_cast<uint32_t>(
                 InterlockedIncrement(&g_sched.short_workers_spawned) - 1L);
-            if (g_sched.plan.demote_excess_short &&
-                idx >= g_sched.plan.short_vcache_workers &&
-                g_sched.other_ccd_mask != 0)
-            {
+            if (idx < g_sched.plan.short_vcache_workers) {
+                if (should_pin_short_to_vcache() && g_sched.vcache_ccd_mask != 0) {
+                    if (apply_thread_pin(GetCurrentThread(), true)) {
+                        InterlockedIncrement(&g_sched.pinned_normal_workers);
+                    }
+                }
+            } else if (g_sched.plan.demote_excess_short && g_sched.other_ccd_mask != 0) {
                 if (apply_thread_pin(GetCurrentThread(), false)) {
                     InterlockedIncrement(&g_sched.pinned_bn_workers);
                 }
                 if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)) {
                     InterlockedIncrement(&g_sched.bn_priority_lowered);
                 }
-            } else if (should_pin_short_to_vcache() && g_sched.vcache_ccd_mask != 0) {
-                if (apply_thread_pin(GetCurrentThread(), true)) {
-                    InterlockedIncrement(&g_sched.pinned_normal_workers);
-                }
+            } else {
+                InterlockedIncrement(&g_sched.unpinned_overflow_workers);
             }
         }
     }
@@ -1561,7 +1631,9 @@ static uint32_t __fastcall hk_WorkerTrampoline(void* worker_ptr) {
 
 static int32_t __fastcall hk_SetThreadPriorityPdx(int32_t prio) {
     if (prio == 0 && g_sched.affinity_on) {
-        const int32_t win_prio = (g_sched.other_ccd_mask == 0 && g_sched.belownormal_lowest)
+        const int32_t win_prio = (!g_sched.plan.is_hybrid_pe &&
+                                  g_sched.other_ccd_mask == 0 &&
+                                  g_sched.belownormal_lowest)
             ? THREAD_PRIORITY_LOWEST
             : THREAD_PRIORITY_BELOW_NORMAL;
         SetThreadPriority(GetCurrentThread(), win_prio);
@@ -1704,40 +1776,71 @@ OptModuleResult init_opt_scheduler(const MtContext& ctx) {
     OptModuleResult res{};
     res.name = "scheduler";
 
+    CpuTopologyInfo topo = query_cpu_topology();
+    if (ctx.physical_cores > 0 &&
+        (ctx.physical_cores != topo.physical_cores ||
+         ctx.logical_processors != topo.logical_processors ||
+         ctx.is_amd_cpu != topo.is_amd_cpu ||
+         ctx.is_asymmetric_vcache != topo.is_asymmetric_vcache))
+    {
+        topo.physical_cores       = ctx.physical_cores;
+        topo.logical_processors   = ctx.logical_processors;
+        topo.l3_group_count       = ctx.l3_group_count;
+        topo.is_asymmetric_vcache = ctx.is_asymmetric_vcache;
+        topo.vcache_ccd_mask      = ctx.vcache_ccd_mask;
+        topo.other_ccd_mask       = ctx.other_ccd_mask;
+        topo.is_amd_cpu           = ctx.is_amd_cpu;
+        topo.is_hybrid_pe         = false;
+        topo.p_core_mask          = 0;
+        topo.e_core_mask          = 0;
+        topo.p_physical_cores     = 0;
+        topo.e_physical_cores     = 0;
+        topo.p_logical_count      = 0;
+        topo.e_logical_count      = 0;
+    }
+
     g_sched = SchedulerStateV314{};
     g_sched.exe_base             = ctx.exe_base;
     g_sched.log_fn               = ctx.log_fn;
-    g_sched.is_amd_cpu           = ctx.is_amd_cpu;
-    g_sched.is_asymmetric_vcache = ctx.is_asymmetric_vcache;
-    g_sched.vcache_ccd_mask      = ctx.vcache_ccd_mask;
-    g_sched.other_ccd_mask       = ctx.other_ccd_mask;
-    g_sched.physical_cores       = ctx.physical_cores;
-    g_sched.logical_processors   = ctx.logical_processors;
+    g_sched.is_amd_cpu           = topo.is_amd_cpu;
+    g_sched.is_asymmetric_vcache = topo.is_asymmetric_vcache;
+    g_sched.l3_group_count       = topo.l3_group_count;
+    g_sched.p_core_mask          = topo.p_core_mask;
+    g_sched.e_core_mask          = topo.e_core_mask;
+    g_sched.p_physical_cores     = topo.p_physical_cores;
+    g_sched.e_physical_cores     = topo.e_physical_cores;
+    g_sched.p_logical_count      = topo.p_logical_count;
+    g_sched.e_logical_count      = topo.e_logical_count;
+    g_sched.physical_cores       = topo.physical_cores;
+    g_sched.logical_processors   = topo.logical_processors;
 
-    g_sched.wakefix_on      = mts_env_bool(L"MTS_OPT_WAKEFIX", false);
-    g_sched.taskslab_on     = mts_env_bool(L"MTS_OPT_TASKSLAB", false);
+    g_sched.wakefix_on         = mts_env_bool(L"MTS_OPT_WAKEFIX", false);
+    g_sched.taskslab_on        = mts_env_bool(L"MTS_OPT_TASKSLAB", false);
     g_sched.affinity_on        = mts_env_bool(L"MTS_OPT_AFFINITY", false);
     g_sched.strict_affinity    = mts_env_bool(L"MTS_STRICT_AFFINITY", false);
     g_sched.symmetric_ccd_pin  = mts_env_bool(L"MTS_SYMMETRIC_CCD_PIN", false);
     g_sched.belownormal_lowest = mts_env_bool(L"MTS_BELOWNORMAL_LOWEST", false);
-    g_sched.zen_spin_on     = mts_env_bool(L"MTS_OPT_ZEN_SPIN", false);
-    g_sched.ttas_on         = mts_env_bool(L"MTS_OPT_TTAS", false);
-    g_sched.smt_threads     = mts_env_int(L"MTS_SMT_THREADS", 0);
-    g_sched.midtick_hz      = mts_env_int(L"MTS_MIDTICK_RENDER_HZ", -1);
+    const int32_t zen_mode     = parse_zen_spin_mode_env();
+    g_sched.ttas_on            = mts_env_bool(L"MTS_OPT_TTAS", false);
+    const int32_t raw_smt      = mts_env_int(L"MTS_SMT_THREADS", 0);
+    const bool smt_requested   = is_smt_threads_env_present() || g_sched.affinity_on;
+    const int32_t bn_env       = mts_env_int(L"MTS_BELOWNORMAL_MAX", 0);
+    g_sched.midtick_hz         = mts_env_int(L"MTS_MIDTICK_RENDER_HZ", -1);
 
-    if (g_sched.smt_threads > 0) {
-        if (g_sched.smt_threads < 4)  g_sched.smt_threads = 4;
-        if (g_sched.smt_threads > 60) g_sched.smt_threads = 60;
-    }
-
-    const int32_t bn_env = mts_env_int(L"MTS_BELOWNORMAL_MAX", 0);
-    g_sched.plan = compute_v314_affinity_plan(
+    g_sched.plan = compute_v314_topology_plan(
+        topo,
         g_sched.affinity_on,
-        g_sched.smt_threads,
+        smt_requested,
+        raw_smt,
         bn_env,
-        g_sched.is_asymmetric_vcache,
-        g_sched.vcache_ccd_mask,
-        g_sched.other_ccd_mask);
+        zen_mode,
+        g_sched.symmetric_ccd_pin,
+        g_sched.belownormal_lowest);
+
+    g_sched.vcache_ccd_mask = g_sched.plan.primary_mask;
+    g_sched.other_ccd_mask  = g_sched.plan.offload_mask;
+    g_sched.smt_threads     = g_sched.plan.effective_cpu_count;
+    g_sched.zen_spin_on     = g_sched.plan.zen_spin_on;
 
     const bool s6_pregate_need =
         mts_env_bool(L"MTS_OPT_S6_RENDER", false) ||
@@ -1928,25 +2031,41 @@ OptModuleResult init_opt_scheduler(const MtContext& ctx) {
     res.hooks_failed = g_sched.hooks_failed;
     res.installed    = (g_sched.hooks_ok > 0);
 
+    const int32_t p_cap_report = (g_sched.plan.short_vcache_workers == 0xFFFFFFFFu)
+                                     ? -1
+                                     : static_cast<int32_t>(g_sched.plan.short_vcache_workers);
+
     std::snprintf(
         res.summary,
         sizeof(res.summary),
-        "v314 wakefix=%d taskslab=%d affinity=%d(strict=%d,asym=%d) smt=%d(long_cap=%d) zenspin=%d ttas=%d(%u/7) midtick_hz=%d",
+        "v314 wakefix=%d taskslab=%d affinity=%d(strict=%d,asym=%d,hybrid=%d) smt=%d(auto=%d,long_cap=%d,p_cap=%d) zenspin=%d(mode=%d) ttas=%d(%u/7) midtick_hz=%d",
         g_sched.wakefix_on ? 1 : 0,
         g_sched.taskslab_on ? 1 : 0,
         g_sched.affinity_on ? 1 : 0,
         g_sched.strict_affinity ? 1 : 0,
         g_sched.is_asymmetric_vcache ? 1 : 0,
+        g_sched.plan.is_hybrid_pe ? 1 : 0,
         g_sched.smt_threads,
+        g_sched.plan.smt_is_auto ? 1 : 0,
         g_sched.plan.long_pool_cap,
+        p_cap_report,
         g_sched.zen_spin_on ? 1 : 0,
+        g_sched.plan.zen_spin_mode,
         g_sched.ttas_on ? 1 : 0,
         g_sched.ttas_patches_ok,
         g_sched.midtick_hz);
 
     if (ctx.log_fn) {
-        ctx.log_fn("opt_v314_scheduler: %s (cpusets vcache=%lu other=%lu)",
+        ctx.log_fn("opt_v314_scheduler: %s | amd=%d hybrid_pe=%d p=%uC/%uT(0x%llx) e=%uC/%uT(0x%llx) cpusets(pri=%lu,off=%lu)",
                    res.summary,
+                   g_sched.is_amd_cpu ? 1 : 0,
+                   g_sched.plan.is_hybrid_pe ? 1 : 0,
+                   g_sched.p_physical_cores,
+                   g_sched.p_logical_count,
+                   static_cast<unsigned long long>(g_sched.p_core_mask),
+                   g_sched.e_physical_cores,
+                   g_sched.e_logical_count,
+                   static_cast<unsigned long long>(g_sched.e_core_mask),
                    static_cast<unsigned long>(g_sched.vcache_cpuset_cnt),
                    static_cast<unsigned long>(g_sched.other_cpuset_cnt));
     }
@@ -2012,6 +2131,10 @@ void append_opt_scheduler_json(char* buf, size_t buf_cap, size_t* pos) {
                static_cast<double>(g_sched.midtick_gate.qpc_freq))
             : 0.0;
 
+    const int32_t p_cap_report = (g_sched.plan.short_vcache_workers == 0xFFFFFFFFu)
+                                     ? -1
+                                     : static_cast<int32_t>(g_sched.plan.short_vcache_workers);
+
     mts_json_appendf(
         buf, buf_cap, pos,
         "{\"enabled\": true, \"target\": \"v3.14\", \"hooks_ok\": %u, \"hooks_failed\": %u, "
@@ -2019,9 +2142,11 @@ void append_opt_scheduler_json(char* buf, size_t buf_cap, size_t* pos) {
         "\"signals\": %llu, \"broadcasts\": %llu, \"skipped_redundant\": %llu}, "
         "\"taskslab\": {\"on\": %s, \"allocs\": %llu, \"frees\": %llu, \"batch_pops\": %llu, "
         "\"batch_pushes\": %llu, \"fb_allocs\": %llu, \"fb_frees\": %llu}, "
-        "\"affinity\": {\"on\": %s, \"smt\": %d, \"bn_cap\": %d, \"pin_main\": %ld, "
-        "\"pin_n\": %ld, \"pin_bn\": %ld, \"bn_capped\": %ld, \"bn_low\": %ld}, "
-        "\"zenspin\": {\"on\": %s, \"calls\": %llu, \"yields\": %llu}, "
+        "\"affinity\": {\"on\": %s, \"smt\": %d, \"smt_auto\": %s, \"bn_cap\": %d, \"p_worker_cap\": %d, \"pin_main\": %ld, "
+        "\"pin_n\": %ld, \"pin_bn\": %ld, \"unpinned_overflow\": %ld, \"bn_capped\": %ld, \"bn_low\": %ld}, "
+        "\"hybrid_topology\": {\"is_hybrid_pe\": %s, \"is_amd_cpu\": %s, \"p_physical_cores\": %u, \"e_physical_cores\": %u, "
+        "\"p_logical_count\": %u, \"e_logical_count\": %u, \"p_core_mask\": \"0x%llx\", \"e_core_mask\": \"0x%llx\"}, "
+        "\"zenspin\": {\"on\": %s, \"mode\": %d, \"auto_gated_off\": %s, \"calls\": %llu, \"yields\": %llu}, "
         "\"ttas\": {\"on\": %s, \"patches\": %u}, "
         "\"midtick\": {\"hz\": %d, \"allowed\": %llu, \"throttled\": %llu, \"render_ms\": %.2f}}",
         g_sched.hooks_ok,
@@ -2042,13 +2167,26 @@ void append_opt_scheduler_json(char* buf, size_t buf_cap, size_t* pos) {
         static_cast<unsigned long long>(rec_st.push_overflow),
         g_sched.affinity_on ? "true" : "false",
         g_sched.smt_threads,
+        g_sched.plan.smt_is_auto ? "true" : "false",
         g_sched.plan.long_pool_cap,
+        p_cap_report,
         static_cast<long>(g_sched.pinned_main_calls),
         static_cast<long>(g_sched.pinned_normal_workers),
         static_cast<long>(g_sched.pinned_bn_workers),
+        static_cast<long>(g_sched.unpinned_overflow_workers),
         static_cast<long>(g_sched.bn_workers_capped),
         static_cast<long>(g_sched.bn_priority_lowered),
+        g_sched.plan.is_hybrid_pe ? "true" : "false",
+        g_sched.is_amd_cpu ? "true" : "false",
+        g_sched.p_physical_cores,
+        g_sched.e_physical_cores,
+        g_sched.p_logical_count,
+        g_sched.e_logical_count,
+        static_cast<unsigned long long>(g_sched.p_core_mask),
+        static_cast<unsigned long long>(g_sched.e_core_mask),
         g_sched.zen_spin_on ? "true" : "false",
+        g_sched.plan.zen_spin_mode,
+        g_sched.plan.zen_spin_auto_off ? "true" : "false",
         static_cast<unsigned long long>(spin_calls),
         static_cast<unsigned long long>(spin_yields),
         g_sched.ttas_on ? "true" : "false",
@@ -2057,6 +2195,179 @@ void append_opt_scheduler_json(char* buf, size_t buf_cap, size_t* pos) {
         static_cast<unsigned long long>(g_sched.midtick_gate.allowed_count),
         static_cast<unsigned long long>(g_sched.midtick_gate.throttled_count),
         midtick_ms);
+}
+
+bool run_v314_scheduler_topology_policy_selftest() noexcept {
+    static uint32_t s_pri_pins      = 0;
+    static uint32_t s_off_pins      = 0;
+    static uint64_t s_last_pri_mask = 0;
+    static uint64_t s_last_off_mask = 0;
+
+    auto mock_pin = [](bool to_primary, uint64_t mask) noexcept -> bool {
+        if (to_primary) {
+            ++s_pri_pins;
+            s_last_pri_mask = mask;
+        } else {
+            ++s_off_pins;
+            s_last_off_mask = mask;
+        }
+        return true;
+    };
+    auto mock_init  = []() -> uint8_t { return 1u; };
+    auto mock_tramp = [](void*) -> uint32_t { return 0u; };
+    auto mock_add   = [](void*, int32_t cnt) -> int32_t { return cnt; };
+    auto mock_prio  = [](int32_t) -> int32_t { return 0; };
+    auto mock_cpus  = []() -> uint32_t { return 99u; };
+
+    static_assert(sched_rva::kLongTaskPool > sched_rva::kShortTaskPool &&
+                  (sched_rva::kLongTaskPool - sched_rva::kShortTaskPool) == 0x300u,
+                  "Short/Long pools are contiguous 0x300B globals");
+    alignas(64) uint8_t fake_pools[0x700] = {};
+    const uintptr_t base = reinterpret_cast<uintptr_t>(fake_pools) - sched_rva::kShortTaskPool;
+    uint8_t* short_pool  = fake_pools;
+    uint8_t* long_pool   = fake_pools + (sched_rva::kLongTaskPool - sched_rva::kShortTaskPool);
+
+    auto setup = [&](const CpuTopologyInfo& topo, int32_t raw_smt, int32_t zen_mode, bool sym_pin, bool bn_low) {
+        g_sched = SchedulerStateV314{};
+        g_sched.exe_base              = base;
+        g_sched.affinity_on           = true;
+        g_sched.is_amd_cpu            = topo.is_amd_cpu;
+        g_sched.is_asymmetric_vcache  = topo.is_asymmetric_vcache;
+        g_sched.l3_group_count        = topo.l3_group_count;
+        g_sched.symmetric_ccd_pin     = sym_pin;
+        g_sched.belownormal_lowest    = bn_low;
+        g_sched.plan                  = compute_v314_topology_plan(topo, true, true, raw_smt, 0, zen_mode, sym_pin, bn_low);
+        g_sched.vcache_ccd_mask       = g_sched.plan.primary_mask;
+        g_sched.other_ccd_mask        = g_sched.plan.offload_mask;
+        g_sched.smt_threads           = g_sched.plan.effective_cpu_count;
+        g_sched.zen_spin_on           = g_sched.plan.zen_spin_on;
+        g_sched.test_pin_intercept_fn = +mock_pin;
+        g_sched.orig_pdx_task_init    = +mock_init;
+        g_sched.orig_worker_trampoline= +mock_tramp;
+        g_sched.orig_add_workers      = +mock_add;
+        g_sched.orig_set_prio_pdx     = +mock_prio;
+        g_sched.orig_get_cpu_count    = +mock_cpus;
+        *reinterpret_cast<int32_t*>(short_pool + sched_rva::kPoolWorkerCountOff) = 0;
+        *reinterpret_cast<int32_t*>(long_pool + sched_rva::kPoolWorkerCountOff)  = 0;
+        s_pri_pins = 0;
+        s_off_pins = 0;
+        s_last_pri_mask = 0;
+        s_last_off_mask = 0;
+    };
+
+    const int saved_prio = GetThreadPriority(GetCurrentThread());
+    bool ok = true;
+
+    // 1. i7-14700HX (8P/16T + 12E/12T = 20C/28T): auto SMT=16, 15 ShortTask -> p_core_mask, 8 LongTask -> e_core_mask @ BELOW_NORMAL
+    {
+        CpuTopologyInfo t{};
+        t.is_amd_cpu         = false;
+        t.physical_cores     = 20u;
+        t.logical_processors = 28u;
+        t.l3_group_count     = 1u;
+        t.vcache_ccd_mask    = 0x0FFFFFFFull;
+        t.is_hybrid_pe       = true;
+        t.p_core_mask        = 0x0000FFFFull;
+        t.e_core_mask        = 0x0FFF0000ull;
+        t.p_physical_cores   = 8u;
+        t.e_physical_cores   = 12u;
+        t.p_logical_count    = 16u;
+        t.e_logical_count    = 12u;
+        setup(t, 0, 1, false, true);
+
+        if (hk_GetCpuCount() != 16u || g_sched.zen_spin_on || !g_sched.plan.zen_spin_auto_off ||
+            hk_AddWorkers(short_pool, 27) != 15 || hk_AddWorkers(long_pool, 27) != 8)
+        {
+            ok = false;
+        }
+        hk_PdxTaskInit();
+        void* w_short = short_pool;
+        void* w_long  = long_pool;
+        for (int i = 0; i < 15; ++i) hk_WorkerTrampoline(&w_short);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        for (int i = 0; i < 8; ++i) hk_WorkerTrampoline(&w_long);
+
+        if (g_sched.pinned_main_calls != 1 ||
+            g_sched.pinned_normal_workers != 15 ||
+            g_sched.unpinned_overflow_workers != 0 ||
+            g_sched.pinned_bn_workers != 8 ||
+            s_last_pri_mask != 0x0000FFFFull ||
+            s_last_off_mask != 0x0FFF0000ull ||
+            GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_BELOW_NORMAL)
+        {
+            ok = false;
+        }
+    }
+
+    // 2. Core Ultra 7 270K Plus (8P/8T + 16E/16T = 24C/24T): auto SMT=16 -> first 7 ShortTask on p_core_mask, 8 overflow unpinned @ NORMAL!
+    {
+        CpuTopologyInfo t{};
+        t.is_amd_cpu         = false;
+        t.physical_cores     = 24u;
+        t.logical_processors = 24u;
+        t.l3_group_count     = 1u;
+        t.vcache_ccd_mask    = 0x00FFFFFFull;
+        t.is_hybrid_pe       = true;
+        t.p_core_mask        = 0x000000FFull;
+        t.e_core_mask        = 0x00FFFF00ull;
+        t.p_physical_cores   = 8u;
+        t.e_physical_cores   = 16u;
+        t.p_logical_count    = 8u;
+        t.e_logical_count    = 16u;
+        setup(t, 0, 1, false, false);
+
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        hk_PdxTaskInit();
+        hk_AddWorkers(short_pool, 15);
+        void* w_short = short_pool;
+        for (int i = 0; i < 15; ++i) hk_WorkerTrampoline(&w_short);
+
+        if (hk_GetCpuCount() != 16u ||
+            g_sched.pinned_main_calls != 1 ||
+            g_sched.pinned_normal_workers != 7 ||
+            g_sched.unpinned_overflow_workers != 8 ||
+            GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_NORMAL ||
+            s_last_pri_mask != 0x000000FFull)
+        {
+            ok = false;
+        }
+    }
+
+    // 3. i5-13600K (6P/12T + 8E/8T = 14C/20T): auto SMT=14 -> first 11 ShortTask on p_core_mask, 2 overflow unpinned, 8 LongTask on e_core_mask!
+    {
+        CpuTopologyInfo t{};
+        t.is_amd_cpu         = false;
+        t.physical_cores     = 14u;
+        t.logical_processors = 20u;
+        t.l3_group_count     = 1u;
+        t.vcache_ccd_mask    = 0x000FFFFFull;
+        t.is_hybrid_pe       = true;
+        t.p_core_mask        = 0x00000FFFull;
+        t.e_core_mask        = 0x000FF000ull;
+        t.p_physical_cores   = 6u;
+        t.e_physical_cores   = 8u;
+        t.p_logical_count    = 12u;
+        t.e_logical_count    = 8u;
+        setup(t, 0, 1, false, false);
+
+        hk_PdxTaskInit();
+        hk_AddWorkers(short_pool, 19);
+        void* w_short = short_pool;
+        for (int i = 0; i < 13; ++i) hk_WorkerTrampoline(&w_short);
+
+        if (hk_GetCpuCount() != 14u ||
+            g_sched.plan.short_pool_cap != 13 ||
+            g_sched.plan.long_pool_cap != 8 ||
+            g_sched.pinned_normal_workers != 11 ||
+            g_sched.unpinned_overflow_workers != 2)
+        {
+            ok = false;
+        }
+    }
+
+    SetThreadPriority(GetCurrentThread(), saved_prio);
+    g_sched = SchedulerStateV314{};
+    return ok;
 }
 
 } // namespace mts::v314

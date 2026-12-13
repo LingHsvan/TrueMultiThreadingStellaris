@@ -1,5 +1,6 @@
 #include "../src/config.h"
 #include "../src/hook.h"
+#include "../src/mem_diag.h"
 #include "../src/mt_module.h"
 #include "../src/probe.h"
 #include "../src/topology.h"
@@ -460,6 +461,58 @@ int main() {
         CHECK(st_adv.calls == 2 && st_work.calls == 8 && st_skip.calls == 0 &&
               gsnap.valid && gsnap.game_year == 2700 && gsnap.systems == 5000 && gsnap.ships == 48900,
               "Perf-window test: exact pure-window gating & entity snapshot");
+    }
+
+    // Issue #11: MTS_MEM_DIAG VirtualQuery + PrivateUsage snapshot, skipped INI key tracking & low-mem helper cap
+    {
+        mts::MemDiagSnapshot msnap = mts::mem_diag_capture_snapshot(GetModuleHandleW(nullptr));
+        std::printf("  MemDiag Snapshot: PrivCommit=%.2fMB WS=%.2fMB VQPriv=%.2fMB Stacks=%u(%.2fMB) RWX=%u(%.2fMB) HookCommit=%zuKB\n",
+                    msnap.private_usage_mb, msnap.working_set_mb, msnap.vq_commit_private_mb,
+                    msnap.thread_stacks_count, msnap.thread_stacks_commit_mb,
+                    msnap.rwx_slabs_count, msnap.rwx_slabs_commit_mb,
+                    msnap.hook_slabs_commit_bytes / 1024u);
+        CHECK(msnap.phys_total_mb > 0 && msnap.sys_commit_limit_mb >= msnap.phys_total_mb,
+              "MemDiag GlobalMemoryStatusEx physical & commit limit valid");
+        CHECK(msnap.private_usage_mb > 0.1 && msnap.working_set_mb > 0.1,
+              "MemDiag K32GetProcessMemoryInfo PrivateUsage & WorkingSet valid");
+        CHECK(msnap.vq_commit_total_mb >= msnap.vq_commit_private_mb &&
+              msnap.vq_commit_private_mb > 0.1 &&
+              msnap.thread_stacks_count >= 1 &&
+              msnap.dll_image_bytes > 0,
+              "MemDiag VirtualQuery breakdown & PE image inspection valid");
+
+        SetEnvironmentVariableW(L"MTS_MEM_DIAG", L"1");
+        mts::mem_diag_init(GetModuleHandleW(nullptr), &mts::probe_logf, nullptr);
+        mts::mts_poll_periodic_maint();
+        mts::mem_diag_shutdown();
+        SetEnvironmentVariableW(L"MTS_MEM_DIAG", nullptr);
+
+        // Verify INI skipped_keys_sample & duplicate_keys_overridden tracking
+        SetEnvironmentVariableA("MTS_TEST_ISS11_SKIP", "1");
+        const char* ini_iss11 =
+            "MTS_TEST_ISS11_SKIP = 0\n"
+            "MTS_TEST_ISS11_DUP = 4\n"
+            "MTS_TEST_ISS11_DUP = 8\n";
+        mts::IniLoadResult ir = mts::config_apply_ini_buffer(ini_iss11, std::strlen(ini_iss11));
+        CHECK(ir.keys_skipped_env == 1 &&
+              std::strstr(ir.skipped_keys_sample, "MTS_TEST_ISS11_SKIP") != nullptr &&
+              ir.duplicate_keys_overridden == 1 &&
+              mts::mts_env_int(L"MTS_TEST_ISS11_DUP", 0) == 8,
+              "INI skipped_keys_sample & duplicate_keys_overridden tracking valid");
+        SetEnvironmentVariableA("MTS_TEST_ISS11_SKIP", nullptr);
+        SetEnvironmentVariableA("MTS_TEST_ISS11_DUP", nullptr);
+
+        // Verify MTS_LOW_MEM_MODE helper-pool thread cap
+        SetEnvironmentVariableW(L"MTS_LOW_MEM_MODE", L"0");
+        CHECK(!mts::mts_is_low_mem_mode_explicit() && mts::mts_cap_helper_pool_threads(8u) == 8u,
+              "MTS_LOW_MEM_MODE=0 preserves default 8T helper pool");
+        SetEnvironmentVariableW(L"MTS_LOW_MEM_MODE", L"1");
+        CHECK(mts::mts_is_low_mem_mode_explicit() &&
+              mts::mts_is_low_memory_host() &&
+              mts::mts_cap_helper_pool_threads(8u) == 4u &&
+              mts::mts_cap_helper_pool_threads(2u) == 2u,
+              "MTS_LOW_MEM_MODE=1 caps default helper pool threads at <= 4");
+        SetEnvironmentVariableW(L"MTS_LOW_MEM_MODE", nullptr);
     }
 
     // Live test compiled stellaris_mt.dll version.dll proxy exports (if DLL already built)

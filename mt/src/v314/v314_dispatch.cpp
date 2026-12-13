@@ -1,5 +1,10 @@
 #include "v314_dispatch.h"
+#include "../mem_diag.h"
+#ifdef MTS_ENABLE_V314_ALLOCATOR
+#include "opt_v314_allocator.h"
+#endif
 
+#include <cstdio>
 #include <iterator>
 
 namespace mts::v314 {
@@ -123,6 +128,26 @@ static void emit_v314_opt_modules_json(char* buf, size_t buf_cap, size_t* pos) {
     mts::mts_json_appendf(buf, buf_cap, pos, "\n  }");
 }
 
+static void format_v314_mem_module_summary(char* buf, size_t cap) noexcept {
+    if (!buf || cap == 0) return;
+#ifdef MTS_ENABLE_V314_ALLOCATOR
+    const mts::v314::AllocatorStatsSnapshot al = mts::v314::get_opt_allocator_stats();
+    std::snprintf(
+        buf,
+        cap,
+        "| v314_alloc=%s(eager=%d,decommit=%d,arena=%ldMB,allocs=%llu,frees=%llu) low_mem=%d",
+        al.installed ? "on" : "off",
+        al.eager_commit ? 1 : 0,
+        al.purge_decommits ? 1 : 0,
+        al.arena_reserve_mb,
+        static_cast<unsigned long long>(al.mi_allocs),
+        static_cast<unsigned long long>(al.mi_frees),
+        mts::mts_is_low_mem_mode_explicit() ? 1 : 0);
+#else
+    std::snprintf(buf, cap, "| v314_alloc=disabled");
+#endif
+}
+
 } // namespace
 
 const HookSpec* get_probe_hooks(size_t* out_count) noexcept {
@@ -165,6 +190,12 @@ void init_all(const MtContext& ctx, const ProbeConfig& cfg) {
 
     // 2. Install v3.14 probe timing hooks (after opt modules so double-hook protection is automatic)
     mts::probe_set_opt_modules_json_cb(&emit_v314_opt_modules_json);
+#ifdef MTS_ENABLE_V314_ALLOCATOR
+    if (mts::v314::get_opt_allocator_stats().installed) {
+        mts::mem_diag_set_purge_cb(&mts::v314::opt_allocator_force_purge);
+    }
+#endif
+    mts::mem_diag_init(ctx.dll_module, &mts::probe_logf, &format_v314_mem_module_summary);
 
     if (cfg.enable_profiling || cfg.stop_after_bench) {
         const bool wakefix_on = mts::mts_env_bool(L"MTS_OPT_WAKEFIX", false);
@@ -197,6 +228,7 @@ void init_all(const MtContext& ctx, const ProbeConfig& cfg) {
 }
 
 void shutdown_all(bool process_terminating) {
+    mts::mem_diag_shutdown();
     // Flush final probe JSON BEFORE tearing down opt modules so JSON captures final opt stats
     mts::probe_core_shutdown(process_terminating);
 

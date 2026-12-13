@@ -91,7 +91,7 @@ $suiteTable = @{
         TestSrc  = "test\test_hook.cpp"
         Asm      = $true
         Mimalloc = $false
-        Sources  = @("src\config.cpp", "src\hook.cpp", "src\topology.cpp", "src\target_detect.cpp", "src\probe.cpp")
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\mem_diag.cpp", "src\topology.cpp", "src\target_detect.cpp", "src\probe.cpp")
         Defines  = @()
         Libs     = @("kernel32.lib", "user32.lib")
     }
@@ -100,7 +100,7 @@ $suiteTable = @{
         Asm      = $true
         Mimalloc = $true
         Sources  = @(
-            "src\config.cpp", "src\hook.cpp", "src\topology.cpp", "src\target_detect.cpp", "src\probe.cpp",
+            "src\config.cpp", "src\hook.cpp", "src\mem_diag.cpp", "src\topology.cpp", "src\target_detect.cpp", "src\probe.cpp",
             "src\v314\v314_dispatch.cpp", "src\v314\opt_v314_allocator.cpp", "src\v314\opt_v314_fastmath.cpp",
             "src\v314\opt_v314_distmatrix.cpp", "src\v314\opt_v314_scheduler.cpp", "src\v314\opt_v314_ai.cpp",
             "src\v314\opt_v314_daily.cpp", "src\v314\opt_v314_micro.cpp", "src\v314\opt_v314_pops_trade.cpp",
@@ -194,6 +194,126 @@ $suiteTable = @{
         Asm      = $false
         Mimalloc = $false
         Sources  = @("src\hook.cpp", "src\opt_s6_render.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s7m_species_ethic" = @{
+        TestSrc  = "test\test_s7m_species_ethic.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s7m_species_ethic.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s7m_army" = @{
+        TestSrc  = "test\test_s7m_army.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s7m_army.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s7m_colony" = @{
+        TestSrc  = "test\test_s7m_colony.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\topology.cpp", "src\opt_s7m_colony.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s7m_border" = @{
+        TestSrc  = "test\test_s7m_border.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s7m_border.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s7_interior" = @{
+        TestSrc  = "test\test_s7_interior.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s7_interior.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s7_popmod" = @{
+        TestSrc  = "test\test_s7_popmod.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s7_popmod.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s8a_popmod_lazy" = @{
+        TestSrc  = "test\test_s8a_popmod_lazy.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s8a_popmod_lazy.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s8b_fleet_serial" = @{
+        TestSrc  = "test\test_s8b_fleet_serial.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s8b_fleet_serial.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s8c_pop_daily" = @{
+        TestSrc  = "test\test_s8c_pop_daily.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s8c_pop_daily.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s8d_storm_vis" = @{
+        TestSrc  = "test\test_s8d_storm_vis.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\topology.cpp", "src\opt_s8d_storm_vis.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s9a_phase4_fleet" = @{
+        TestSrc  = "test\test_s9a_phase4_fleet.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s9a_phase4_fleet.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s9b_weapon_target" = @{
+        TestSrc  = "test\test_s9b_weapon_target.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s9b_weapon_target.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s9c_ship_dmgmath" = @{
+        TestSrc  = "test\test_s9c_ship_dmgmath.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s9c_ship_dmgmath.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s9d_sys3d_render" = @{
+        TestSrc  = "test\test_s9d_sys3d_render.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s9d_sys3d_render.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib")
+    }
+    "test_s9_umbrella" = @{
+        TestSrc  = "test\test_s9_umbrella.cpp"
+        Asm      = $false
+        Mimalloc = $false
+        Sources  = @("src\config.cpp", "src\hook.cpp", "src\opt_s9_combat.cpp")
         Defines  = @()
         Libs     = @("kernel32.lib", "user32.lib")
     }

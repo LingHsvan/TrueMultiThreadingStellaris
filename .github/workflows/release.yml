@@ -1,304 +1,384 @@
-name: Release (Windows x64)
+name: Release (Windows x64 — Verified Candidate Only)
 
 on:
-  push:
-    tags:
-      - 'v*'
-  delete:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name to publish (e.g. v1.1.0)'
-        required: false
-        default: 'v1.1.0'
+        description: "Existing pushed SemVer tag to publish (e.g. v1.2.0; NO default, never overwrites existing releases)"
+        required: true
+        type: string
+      candidate_run_id:
+        description: "Completed Build & Test (ci.yml) workflow run ID that produced the live-verified candidate artifact"
+        required: true
+        type: string
+      live_evidence_json:
+        description: "Live stellaris.exe verification JSON (commit_sha, dll_sha256, zip_sha256, static_audit 0/0, live_runs with shadow_verify_mismatches=0)"
+        required: true
+        type: string
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
-  delete-on-tag-removal:
-    if: github.event_name == 'delete' && github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Delete GitHub Release matching deleted tag
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.event.ref }}
-        run: |
-          echo "Deleting release for deleted tag: $TAG"
-          gh release delete "$TAG" --repo "$REPO" --yes || true
-
-  release:
-    if: github.event_name != 'delete'
+  verify-candidate:
+    name: Verify Tag, Candidate Artifact & Live Game Evidence (Read-Only)
     runs-on: windows-latest
+    timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      tag_commit_sha: ${{ steps.resolve.outputs.tag_commit_sha }}
+      dll_sha256: ${{ steps.gate.outputs.dll_sha256 }}
+      zip_sha256: ${{ steps.gate.outputs.zip_sha256 }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Setup MSVC x64 developer environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Build universal stellaris_mt.dll (v4.6.2 + v3.14.1592653), rip_profiler.exe & 19 unit test suites
-        shell: cmd
-        run: mt\build.bat
-
-      - name: Run all 19 standalone CI-safe unit test suites (no stellaris.exe required)
-        shell: pwsh
-        working-directory: mt
-        run: |
-          $tests = @(
-            'test_hook',
-            'test_target_detect',
-            'test_distmatrix',
-            'test_allocator',
-            'test_scheduler',
-            'test_ai',
-            'test_daily',
-            'test_micro',
-            'test_s4_daily',
-            'test_s4_ai',
-            'test_s4_micro',
-            'test_s5_daily',
-            'test_s6_render',
-            'test_v314_alloc_math',
-            'test_v314_scheduler',
-            'test_v314_graph_ai',
-            'test_v314_daily_micro',
-            'test_v314_pops_trade',
-            'test_v314_render'
-          )
-          foreach ($t in $tests) {
-            Write-Host "=== Running $t.exe ==="
-            & ".\build\$t.exe"
-            if ($LASTEXITCODE -ne 0) {
-              Write-Error "$t.exe failed with exit code $LASTEXITCODE"
-              exit $LASTEXITCODE
-            }
-          }
-
-      - name: Verify DLL PE imports & 17/17 version.dll proxy exports
-        shell: pwsh
-        run: |
-          python -m pip install --quiet pefile
-          python -c @"
-          import pefile, sys
-          pe = pefile.PE(r'mt\build\stellaris_mt.dll')
-          imports = [e.dll.decode() for e in pe.DIRECTORY_ENTRY_IMPORT]
-          allowed = {'KERNEL32.dll', 'USER32.dll', 'ADVAPI32.dll'}
-          print('Imports:', imports)
-          assert set(imports).issubset(allowed), f'Unexpected imports: {imports}'
-          exports = [e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name]
-          print('Export count:', len(exports))
-          assert len(exports) == 17, f'Expected 17 version.dll proxy exports, got {len(exports)}'
-          print('PE verification PASS!')
-          "@
-
-      - name: Package release zip, SHA256SUMS.txt & bilingual RELEASE_NOTES.md
-        shell: pwsh
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $env:GITHUB_REF_NAME
-          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
-            $env:INPUT_TAG.Trim()
-          } else {
-            'v1.1.0'
-          }
-
-          $stage = Join-Path $env:RUNNER_TEMP 'release_stage'
-          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          New-Item -ItemType Directory -Path $stage | Out-Null
-
-          Copy-Item 'mt\build\stellaris_mt.dll' (Join-Path $stage 'version.dll')
-          Copy-Item 'mt\dist\stellaris_mt.ini.example' (Join-Path $stage 'stellaris_mt.ini')
-          Copy-Item 'mt\dist\stellaris_mt.ini.example' (Join-Path $stage 'stellaris_mt.ini.example')
-          Copy-Item 'mt\dist\README.md' (Join-Path $stage 'INSTALL.md')
-          Copy-Item 'LICENSE' (Join-Path $stage 'LICENSE')
-          Copy-Item 'THIRD_PARTY_NOTICES.md' (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
-
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          $dllHash = (Get-FileHash -Algorithm SHA256 (Join-Path $stage 'version.dll')).Hash.ToLowerInvariant()
-          [System.IO.File]::WriteAllText((Join-Path $stage 'SHA256SUMS.txt'), "$dllHash  version.dll`n", $utf8NoBom)
-
-          $zipName = 'stellaris_mt_universal_win64.zip'
-          $zipPath = Join-Path $PWD $zipName
-          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
-
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
-          $entries = @($zip.Entries | ForEach-Object { $_.FullName })
-          $zip.Dispose()
-          Write-Host "Archive entries ($($entries.Count)): $($entries -join ', ')"
-          $expected = @(
-            'version.dll',
-            'stellaris_mt.ini',
-            'stellaris_mt.ini.example',
-            'INSTALL.md',
-            'LICENSE',
-            'THIRD_PARTY_NOTICES.md',
-            'SHA256SUMS.txt'
-          )
-          foreach ($e in $expected) {
-            if ($entries -notcontains $e) {
-              throw "Missing expected flat root entry '$e' in $zipName! Found: $($entries -join ', ')"
-            }
-          }
-          if ($entries.Count -ne $expected.Count) {
-            throw "Unexpected archive entry count ($($entries.Count)) in $zipName! Found: $($entries -join ', ')"
-          }
-
-          $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
-          $topSums = "$dllHash  version.dll`n$zipHash  $zipName`n"
-          [System.IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS.txt'), $topSums, $utf8NoBom)
-          Write-Host "Computed SHA-256 checksums:`n$topSums"
-
-          $notesTemplate = @'
-          ## Stellaris Multi-Thread Optimizer `__TAG__` (Universal: Stellaris v4.6.2 / `9281` & v3.14.1592653 / `b9c5`, Windows x64)
-
-          Plug-and-play universal single-binary C++20 runtime performance & multi-threading optimizer (`version.dll` + `stellaris_mt.ini`) for Windows x64. Zero gameplay rule cuts, no checksum changes, strict x64 machine-code signature verification, and **100% bit-exact SHA-256 gamestate parity** across both supported Stellaris eras.
-
-          ### What's New in `__TAG__`
-          - **Universal Single-Binary Dual-Version Support**: One `version.dll` automatically detects **Stellaris v4.6.2 "Corona Borealis" (`9281`)** (11 modules, 154 verified sites) and **Stellaris v3.14.1592653 "Circinus" (`b9c5`)** (9 modules, 101 verified sites) via PE header & prologue validation, with zero-hook safe pass-through on any unknown executable.
-          - **L2-Resident Sparse CSR + Bidirectional / Resumable Dijkstra (`opt_ai` / `opt_v314_ai`)**: Replaced `O(K^3)` Floyd-Warshall, `O(N^2)` global portal tables, and the `512`-portal cap with `<220 KB` L2-resident Forward/Reverse Sparse CSR + Bidirectional 4-ary Heap Dijkstra / Level-BFS + 8-slot Resumable Source/Sink Cache (**`10.49×` faster `RecalcCachedData` save-load** and **`+22.4%` faster simulation** than `v1.0.0` on 920-hyper-relay late-game galaxies, `-120 MB` lower RAM on 5,000-star galaxies, `0` fallbacks).
-          - **Stellaris v3.14 "Circinus" Full Engine Port (`mt/src/v314/`)**: Lock-free Vyukov MPMC `CPdxTaskPool` replacing pre-4.0 dual global mutexes, `mimalloc` v2.2.7, 16T CSR `RecalcGalacticDistanceMatrix` (`79–88×` faster), `CModifierNode` 40k-mutex-stall elimination (`26.5×` fewer worker lock stalls), AVX2 `CPop` / `CPlanet` job weights & `CTradeRoute` Dijkstra, and Stage 6/6.5 UI & render pacing (**`2.05×` faster 2,500-star save load**, **`1.82×` faster 2,500-star 1-year simulation**, **`4.5×` less OS kernel CPU**, **`-930 MB` RAM**, 100% 30-day uncompressed `gamestate` SHA-256 parity).
-          - **Symmetric Dual-CCD Ryzen 9 (`5900X` / `7900X` / `9900X` / `9950X`) Scheduling & Sub-16ms Frame Pacing ([#1](https://github.com/tom63001/TrueMultiThreadingStellaris/issues/1), [#5](https://github.com/tom63001/TrueMultiThreadingStellaris/issues/5))**: Unpinned dual-CCD default scheduling on non-X3D multi-CCD CPUs (with `BelowNormal` kept at native priority to avoid async mesh stalls), `UpdateAI` main-thread freeze shield, `S5A7` `double` VSync gate fix, and `S5A8` 64-fleet `DailyUpdateSerial` mid-tick render checkpoints.
-          - **UI Hover Tooltip Stability ([#3](https://github.com/tom63001/TrueMultiThreadingStellaris/issues/3)) & Broken-Trigger Mod UAF Guard ([#2](https://github.com/tom63001/TrueMultiThreadingStellaris/issues/2), [#5](https://github.com/tom63001/TrueMultiThreadingStellaris/issues/5))**: Preserves `CGui::m_pTopHoveredElement`, `m_HoveredElements`, and `m_pFocusedElement` across `MidTickRender` and paced frames on both v4.6.2 and v3.14; includes `.rdata` `CCompositeTrigger::CheckSynchronized` UAF-child sanitizer (whitelisting DLL guard VA alongside `.text`) and iterative `CTrigger` null/vtable guards protecting `mimalloc` from broken modded script macros.
-          - **Hardened `build.bat` & `.github` C++ Coding-Agent Architecture**: Pure 7-bit ASCII + `CRLF` batch scripts safe under Simplified Chinese `CP936` `cmd.exe`, multi-drive MSVC `vcvars64.bat` auto-detection, and structured `.github` engineering guidelines (`AGENTS.md`, `Guidelines/`, `KnowledgeBase/`, `Scripts/`).
-
-          ### Quick Install & How to Use (Out of the Box — No Mod Activation, Zero Launch Options)
-          1. **Open your Stellaris folder**: In Steam, right-click **Stellaris** → **Manage** → **Browse local files** (the root folder containing `stellaris.exe`).
-          2. **Extract next to `stellaris.exe`**: Download **`stellaris_mt_universal_win64.zip`** below and extract **`version.dll`** and **`stellaris_mt.ini`** directly into the folder containing `stellaris.exe` (do **not** place them inside a subfolder!). Works automatically on both **v4.6.2 (`9281`)** and **v3.14.1592653 (`b9c5`)**.
-          3. **(Optional) Tune `stellaris_mt.ini` in Notepad for your CPU**:
-             - **Single-CCD AMD 3D V-Cache** (`5800X3D` / `5700X3D` / `7800X3D` / `9800X3D`) or standard 6–8 core CPUs — **active by default; no edits needed**.
-             - **Dual-CCD AMD 3D V-Cache** (`7950X3D` / `9950X3D`) — delete the leading `# ` on each line under `[preset_dual_ccd_x3d]` and save.
-             - **Dual-CCD Non-X3D AMD Ryzen 9** (`5900X` / `5950X` / `7900X` / `7950X` / `9900X` / `9950X`) — unpinned default out of the box; optionally delete the leading `# ` under `[preset_dual_ccd_non_x3d]` to scale `MTS_SMT_THREADS` to `14–16`.
-             - **Intel Hybrid / Non-AMD** (`13900K` / `14900K` / Core Ultra) — delete the leading `# ` on each line under `[preset_intel_hybrid]` and save.
-             - *(Optional)* Delete the leading `# ` on `# MTS_RENDER_FAST_HZ = 30` in `[render_stage6]` for faster idle Galaxy-Map fast-forwarding (instantly restores native 60–240 FPS on any zoom, pan, click, wheel scroll, pause, or solar-system view).
-          4. **Launch & Verify**: Start Stellaris normally from Steam or the Paradox Launcher (**no mod activation in Launcher and no launch options needed**). Check line 1 of `stellaris_mt.log` beside `stellaris.exe` (`stellaris_mt __TAG__ initialized ...` + `TARGET: ...`) and confirm enabled modules show `installed=1 hooks_failed=0`.
-          5. **Uninstall**: Close Stellaris and delete `version.dll`, `stellaris_mt.ini`, and `stellaris_mt.log`. Zero game files are modified on disk.
-
-          ### Verified Performance & Correctness Highlights (Ryzen 7 5800X3D + RTX 4080)
-          - **Stellaris v4.6.2 (`9281`)**:
-            - **`11.62×` faster 5,000-star save load** (`483.42 s -> 41.61 s`) and **`10.49×` faster `RecalcCachedData` save-load** / **`+22.4%` faster sim** vs `v1.0.0` on 920-hyper-relay galaxies (`-120 MB` RAM on 5,000-star galaxies, `0` fallbacks).
-            - **`3.33×` faster live Year-2300 5,000-star 1-year simulation** (`371.70 s -> 111.68 s`, `310.2 ms/day`, `tpt=1`, visible D3D11 + Smart 30Hz); 80-year continuous run (`2220 -> 2300`) completed with `0` crashes and flat `PeakWS = 5,268 MB`.
-            - **`4.53×` faster Year-2700 5,000-star late-game pure simulation** (`547.11 s -> 120.65 s`, `53,678` ships, `36` wars; **`~4.34×`** live playable D3D11 at Smart 30Hz); **`1.59×` faster & `-2.19 GB` RAM** across a 100-year 10-Mod playthrough (`49.03 min -> 30.75 min`).
-          - **Stellaris v3.14.1592653 (`b9c5`)**:
-            - **`2.05×` faster 2,500-star pure save load** (`77.61 s -> 37.80 s`), **`1.82×` faster 2,500-star 1-year pure simulation** (`216.95 s -> 119.15 s`, `4.54×` less OS kernel CPU, `11.1×` fewer page faults), and **`1.61×` faster live `tpt=1` simulation** (`265.44 s -> 165.03 s`, **`-930 MB` RAM**).
-            - **`88.3×` faster 1,000-star DistMatrix** (`602.4 ms -> 6.82 ms`), `26.5×` fewer `CModifierNode` worker mutex stalls, and `100%` `MergeParent` / `WaitGroup` spin-tail elimination.
-          - **Bit-exact SHA-256 parity**: Byte-for-byte identical uncompressed `debug_dumpgamestate` on 30-day test saves for **both** v4.6.2 (`0` diffs) and v3.14.1592653 (`11,859,109 B`, `0` diffs) + live shadow verifiers with **`0` mismatches**.
-
-          ---
-
-          ## 群星（Stellaris）多线程性能优化插件 `__TAG__`（双版本通用版：v4.6.2 `9281` & v3.14.1592653 `b9c5`，Windows x64）
-
-          即插即用、单 DLL 双版本通用的原生 C++20 运行时性能与多线程优化插件（`version.dll` + `stellaris_mt.ini`）——**不阉割人口、不砍 AI、不修改游戏规则与校验和**；全位点执行严格 x64 机器码特征校验，在两大主力版本上均通过 **30 天未压缩存档逐字节 SHA-256 一致性验证**。
-
-          ### `__TAG__` 核心更新内容
-          - **单文件双版本智能通用支持**：同一份 `version.dll` 自动识别 **Stellaris v4.6.2 "Corona Borealis"（校验和 `9281`）**（11 个优化模块、154 个已验证位点）与 **Stellaris v3.14.1592653 "Circinus"（校验和 `b9c5`）**（9 个优化模块、101 个已验证位点）；遇到未适配版本或非游戏进程时零 Hook 安全直通放行。
-          - **L2 驻留稀疏 CSR + 双向 / 可续跑 Dijkstra（`opt_ai` / `opt_v314_ai`）**：彻底淘汰 `O(K^3)` Floyd-Warshall、`O(N^2)` 全局传送门大表以及 `512` 传送门上限，改用 `<220 KB` L2 缓存驻留的正/反向稀疏 CSR + 双向 4 叉堆 Dijkstra / 层次 BFS + 8 槽位可续跑源/汇缓存——在 920 座超空间中继器后期大银河上相比 `v1.0.0` 实现 **`RecalcCachedData` 读档提速 `10.49×`**、**模拟速度额外提升 `+22.4%`**，5,000 星内存再降 **`120 MB`** 且 **`0` 回退**。
-          - **Stellaris v3.14 "Circinus" 全引擎深度移植（`mt/src/v314/`）**：无锁 Vyukov MPMC `CPdxTaskPool` 替代 4.0 前双全局互斥锁池、`mimalloc` v2.2.7 内存分配器、16 线程 CSR 银河距离矩阵（`79–88×` 提速）、消除 `CModifierNode` 4 万次互斥锁争用（工作线程锁阻塞骤降 `26.5×`）、AVX2 加速 `CPop` / `CPlanet` 岗位权重与 `CTradeRoute` 贸易路径搜索，以及 Stage 6/6.5 UI 与渲染节流（**2,500 星读档提速 `2.05×`**、**1 年推演提速 `1.82×`**、**OS 内核 CPU 占用降低 `4.5×`**、**物理内存下降 `930 MB`**、30 天未压缩 `gamestate` 100% SHA-256 逐字节一致）。
-          - **对称双 CCD 锐龙 9（`5900X` / `7900X` / `9900X` / `9950X`）调度与亚 16ms 帧步调优化（[#1](https://github.com/tom63001/TrueMultiThreadingStellaris/issues/1)、[#5](https://github.com/tom63001/TrueMultiThreadingStellaris/issues/5)）**：非 X3D 双 CCD 处理器默认取消 CCD0 死绑（并保持 `BelowNormal` 原生优先级避免异步网格任务饿死）、`UpdateAI` 主线程防卡死保护、修复 `S5A7` `double` 精度 VSync 门控，以及新增 `S5A8` 每 64 支舰队 `DailyUpdateSerial` 日内插帧检查点。
-          - **修复鼠标悬停 Tooltip 闪烁（[#3](https://github.com/tom63001/TrueMultiThreadingStellaris/issues/3)）与残缺脚本触发器 UAF 崩溃（[#2](https://github.com/tom63001/TrueMultiThreadingStellaris/issues/2)、[#5](https://github.com/tom63001/TrueMultiThreadingStellaris/issues/5)）**：双版本均在 `MidTickRender` 与快进节流帧中完整保留 `CGui` 悬停/聚焦控件状态；新增 `.rdata` `CCompositeTrigger::CheckSynchronized` 悬垂子触发器清洗器（放行 DLL 防护地址以完整保留嵌套复合触发器）及迭代式 `CTrigger` 空/虚表边界保护。
-          - **加固 `build.bat` 与 `.github` C++ 编程智能体工程体系**：`.bat` 脚本严格遵循纯 7 位 ASCII + `CRLF`（彻底兼容简体中文 `CP936` `cmd.exe`）、多盘符 MSVC 工具链自动发现，并沉淀完整的 `.github` 规范文档与隔离测试脚本。
-
-          ### 下载与使用教程（解压即用，无需勾选 Mod / 无需启动项）
-          1. **打开游戏根目录**：在 Steam 库右键 **《Stellaris（群星）》** → **管理** → **浏览本地文件**，打开包含 `stellaris.exe` 的安装根目录。
-          2. **直接解压到根目录**：下载下方 **`stellaris_mt_universal_win64.zip`**，将里面的 **`version.dll`** 和 **`stellaris_mt.ini`** 直接解压到 `stellaris.exe` 同级目录下（**注意不要多套一层子文件夹！** 同一份文件即可自动适配 **v4.6.2 `9281`** 与 **v3.14.1592653 `b9c5`**）。
-          3. **（可选）按你的 CPU 用记事本微调 `stellaris_mt.ini`**：
-             - **单 CCD AMD 3D V-Cache**（`5800X3D` / `5700X3D` / `7800X3D` / `9800X3D`）或常规 6–8 核 CPU —— **默认即为最佳配置，无需修改**。
-             - **双 CCD AMD 3D V-Cache**（`7950X3D` / `9950X3D`）—— 删掉 `[preset_dual_ccd_x3d]` 小节每行开头的 `# ` 并保存。
-             - **双 CCD 非 X3D 锐龙 9**（`5900X` / `5950X` / `7900X` / `7950X` / `9900X` / `9950X`）—— 默认已跨双 CCD 调度；如需进一步将 `MTS_SMT_THREADS` 调至 `14–16`，可删掉 `[preset_dual_ccd_non_x3d]` 小节每行开头的 `# ` 并保存。
-             - **Intel 12/13/14 代大小核 / 酷睿 Ultra / 其它多核处理器** —— 删掉 `[preset_intel_hybrid]` 小节每行开头的 `# ` 并保存。
-             - *（可选进阶）* 删掉 `[render_stage6]` 中 `# MTS_RENDER_FAST_HZ = 30` 开头的 `# ` 并保存，可在银河全图静置 5 速推演时进一步提速（缩放、平移、点击、滚轮、暂停或切入恒星系视图时自动瞬间恢复 60–240 FPS 原生满帧）。
-          4. **启动与验证生效**：直接通过 Steam 或 Paradox 启动器正常点击「开始游戏」（**不需要在启动器勾选任何 Mod，也不需要设启动项**）。启动后打开 `stellaris.exe` 旁边自动生成的 **`stellaris_mt.log`**，第 1 行将显示 `stellaris_mt __TAG__ initialized ...` 与识别到的 `TARGET:`，看到各模块 `installed=1 hooks_failed=0` 即代表已成功生效。
-          5. **卸载**：关闭游戏后直接删除 `version.dll`、`stellaris_mt.ini` 和 `stellaris_mt.log` 即可无痕还原，不修改任何原始游戏文件。
-
-          ### 核心实测加速比与正确性验证（Ryzen 7 5800X3D + RTX 4080）
-          - **Stellaris v4.6.2（`9281`）**：
-            - **5,000 星大银河读档提速 `11.62×`**（`483.42 秒 -> 41.61 秒`）；在 920 座超空间中继器大后期银河下相比 `v1.0.0` 实现 **`RecalcCachedData` 提速 `10.49×`**、**模拟提速 `+22.4%`**（5,000 星内存降 `120 MB`，`0` 回退）。
-            - **5,000 星 2300 年实机渲染推演 1 年提速 `3.33×`**（`371.70 秒 -> 111.68 秒`，`310.2 ms/天`，`tpt=1` 可见 D3D11 + 智能 30Hz）；连续 80 年演化（`2220 -> 2300`）`0` 崩溃且 `PeakWS = 5,268 MB`。
-            - **5,000 星 2700 年大后期纯模拟提速 `4.53×`**（`547.11 秒 -> 120.65 秒`，`53,678` 艘舰船、`36` 场战争；实机 D3D11 智能 30Hz 可流畅游玩提速 **`~4.34×`**）；**100 年 10 个重度 Mod 同开提速 `1.59×`、内存下降 `2.19 GB`**（`49.03 分钟 -> 30.75 分钟`）。
-          - **Stellaris v3.14.1592653（`b9c5`）**：
-            - **2,500 星后期大银河读档提速 `2.05×`**（`77.61 秒 -> 37.80 秒`）、**1 年纯模拟提速 `1.82×`**（`216.95 秒 -> 119.15 秒`，OS 内核 CPU 降 `4.54×`，缺页中断降 `11.1×`）、**实机 `tpt=1` 推演提速 `1.61×`**（`265.44 秒 -> 165.03 秒`，**物理内存降 `930 MB`**）。
-            - **1,000 星距离矩阵提速 `88.3×`**（`602.4 ms -> 6.82 ms`），`CModifierNode` 互斥锁争用骤降 `26.5×`，`MergeParent` / `WaitGroup` 自旋尾 100% 消除。
-          - **逐字节 SHA-256 存档一致性**：v4.6.2 与 v3.14.1592653（`11,859,109 B`）30 天测试未压缩 `debug_dumpgamestate` 均与原版 **100% 逐字节一致（`0` 差异）**，全量实时影测 **`0` 偏差**。
-
-          ---
-
-          ### SHA-256 Checksums / 文件校验和
-
-          ```text
-          __DLL_SHA256__  version.dll
-          __ZIP_SHA256__  stellaris_mt_universal_win64.zip
-          ```
-          '@
-
-          $notes = ($notesTemplate -replace "`r`n", "`n").Replace('__TAG__', $tag).Replace('__DLL_SHA256__', $dllHash).Replace('__ZIP_SHA256__', $zipHash) + "`n"
-          [System.IO.File]::WriteAllText((Join-Path $PWD 'RELEASE_NOTES.md'), $notes, $utf8NoBom)
-
-      - name: Publish GitHub Release
+      - name: Validate tag syntax, peel remote tag SHA & verify release does not exist
+        id: resolve
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          INPUT_TAG: ${{ inputs.tag }}
+          RAW_TAG: ${{ inputs.tag }}
+          RAW_RUN_ID: ${{ inputs.candidate_run_id }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $env:GITHUB_REF_NAME
-          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
-            $env:INPUT_TAG.Trim()
-          } else {
-            throw "Release workflow requires a pushed v* tag or workflow_dispatch tag input."
+          $tag = $env:RAW_TAG.Trim()
+          if ($tag -ne $env:RAW_TAG -or [string]::IsNullOrWhiteSpace($tag)) {
+            throw "Release tag input must be non-empty without surrounding whitespace."
+          }
+          if ($tag -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid SemVer release tag '$tag'."
+          }
+          $runId = $env:RAW_RUN_ID.Trim()
+          if ($runId -notmatch '^[0-9]+$') {
+            throw "Invalid numeric candidate_run_id '$runId'."
           }
 
-          $title = "Stellaris Multi-Thread Optimizer $tag (Universal: Stellaris v4.6.2 / 9281 & v3.14.1592653 / b9c5)"
-          Write-Host "Publishing release '$tag' ($title) to $env:GH_REPO ..."
-
+          # Refuse to overwrite an existing GitHub Release before doing any work
+          $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
           gh release view "$tag" --repo "$env:GH_REPO" *> $null
-          $exists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = 'Stop'
-
-          if ($exists) {
-            Write-Host "Release $tag already exists; updating notes and clobbering assets..."
-            gh release edit "$tag" `
-              --repo "$env:GH_REPO" `
-              --title "$title" `
-              --notes-file .\RELEASE_NOTES.md `
-              --latest
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-            gh release upload "$tag" `
-              .\stellaris_mt_universal_win64.zip `
-              .\SHA256SUMS.txt `
-              --repo "$env:GH_REPO" `
-              --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            $createArgs = @(
-              'release', 'create', "$tag",
-              '.\stellaris_mt_universal_win64.zip',
-              '.\SHA256SUMS.txt',
-              '--repo', "$env:GH_REPO",
-              '--title', "$title",
-              '--notes-file', '.\RELEASE_NOTES.md',
-              '--latest'
-            )
-            if ($env:GITHUB_REF_TYPE -ne 'tag') {
-              $createArgs += @('--target', "$env:GITHUB_SHA")
-            }
-            & gh @createArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $relExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($relExists) {
+            throw "GitHub Release '$tag' already exists! Immutable release policy forbids clobbering existing releases."
           }
+
+          # Resolve lightweight or annotated tag on remote to exact commit SHA
+          $repoUrl = "https://github.com/$($env:GH_REPO).git"
+          $lsOut = (git ls-remote --tags $repoUrl "refs/tags/$tag" "refs/tags/$tag^{}" | Out-String)
+          if ([string]::IsNullOrWhiteSpace($lsOut)) {
+            throw "Tag '$tag' does not exist on origin ($repoUrl). Push the signed/annotated tag after local live verification."
+          }
+
+          $peeledSha = $null
+          $directSha = $null
+          foreach ($line in ($lsOut -split "`r?`n")) {
+            if ($line -match '^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})\s+(.+)$') {
+              $sha = $Matches[1].ToLowerInvariant()
+              $ref = $Matches[2].Trim()
+              if ($ref -eq "refs/tags/$tag^{}") { $peeledSha = $sha }
+              elseif ($ref -eq "refs/tags/$tag") { $directSha = $sha }
+            }
+          }
+          $tagSha = if ($peeledSha) { $peeledSha } else { $directSha }
+          if ([string]::IsNullOrWhiteSpace($tagSha)) {
+            throw "Failed to resolve commit SHA for tag '$tag'."
+          }
+
+          # Verify candidate CI run metadata (workflow, status, conclusion, head_sha)
+          $runJson = (gh api "repos/$($env:GH_REPO)/actions/runs/$runId" | Out-String) | ConvertFrom-Json
+          if ($runJson.status -ne 'completed' -or $runJson.conclusion -ne 'success') {
+            throw "Candidate workflow run $runId is not completed/success (status=$($runJson.status), conclusion=$($runJson.conclusion))."
+          }
+          if ($runJson.path -ne '.github/workflows/ci.yml') {
+            throw "Candidate workflow run $runId belongs to '$($runJson.path)', expected '.github/workflows/ci.yml'."
+          }
+          $candRunSha = "$($runJson.head_sha)".ToLowerInvariant()
+          if ($candRunSha -ne $tagSha) {
+            throw "Candidate run $runId head_sha ($candRunSha) != tag '$tag' commit SHA ($tagSha)."
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag_commit_sha=$tagSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "candidate_run_id=$runId" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "candidate_run_sha=$candRunSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "[PASS] Resolved tag '$tag' -> commit $tagSha (matched CI run $runId)"
+
+      - name: Checkout exact tag commit SHA (read-only, no persisted credentials)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.resolve.outputs.tag_commit_sha }}
+          persist-credentials: false
+
+      - name: Download pre-built live-verified candidate artifact from CI run
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ steps.resolve.outputs.candidate_run_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dlDir = Join-Path $env:RUNNER_TEMP "verified_candidate"
+          if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          gh run download $env:RUN_ID `
+            --repo $env:GH_REPO `
+            --name stellaris-mt-candidate-win64 `
+            --dir $dlDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download stellaris-mt-candidate-win64 from run $($env:RUN_ID)"
+          }
+
+      - name: Verify PE64 contract, version_info.h, live-game evidence & render release notes
+        id: gate
+        shell: pwsh
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          TAG_SHA: ${{ steps.resolve.outputs.tag_commit_sha }}
+          CAND_RUN_SHA: ${{ steps.resolve.outputs.candidate_run_sha }}
+          EVIDENCE_RAW: ${{ inputs.live_evidence_json }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checkedOutSha = (git rev-parse HEAD | Out-String).Trim().ToLowerInvariant()
+          $dlDir = Join-Path $env:RUNNER_TEMP "verified_candidate"
+          $zipPath = Join-Path $dlDir "stellaris_mt_universal_win64.zip"
+          $dllPath = Join-Path $dlDir "version.dll"
+          $sumsPath = Join-Path $dlDir "SHA256SUMS.txt"
+
+          # 1. Strict PE64 export/ordinal/forwarder/import/TLS verification on exact candidate DLL
+          python -m pip install --quiet --require-hashes --no-deps -r .github\requirements-ci.txt
+          python mt\verify_all.py --dll-only --dll $dllPath --selftest-negative
+          if ($LASTEXITCODE -ne 0) { throw "PE64 verification failed on candidate DLL!" }
+
+          # 2. Write evidence JSON to temp file (avoids command-line quoting issues) and run P0-01/P0-02 gate
+          $evFile = Join-Path $env:RUNNER_TEMP "live_evidence.json"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($evFile, $env:EVIDENCE_RAW, $utf8NoBom)
+
+          python .github\Scripts\verify_release_gate.py `
+            --tag $env:TAG `
+            --tag-commit-sha $env:TAG_SHA `
+            --checked-out-sha $checkedOutSha `
+            --candidate-run-sha $env:CAND_RUN_SHA `
+            --version-header "mt\src\version_info.h" `
+            --zip-path $zipPath `
+            --release-exists "false" `
+            --evidence-file $evFile
+          if ($LASTEXITCODE -ne 0) { throw "Pre-release verification gate rejected candidate!" }
+
+          # 3. Verify outer SHA256SUMS.txt matches exact DLL & ZIP hashes
+          $dllHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dllPath).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          $expectedSums = "$dllHash  version.dll`n$zipHash  stellaris_mt_universal_win64.zip"
+          $actualSums = ([System.IO.File]::ReadAllText($sumsPath, [System.Text.Encoding]::UTF8) -replace "`r`n", "`n").Trim()
+          if ($actualSums -ne $expectedSums) {
+            throw "Outer SHA256SUMS.txt mismatch! Expected:`n$expectedSums`nActual:`n$actualSums"
+          }
+
+          # 4. Render versioned RELEASE_NOTES.md from mt/dist/release_notes/<tag>.md
+          $notesSrc = Join-Path $PWD "mt\dist\release_notes\$($env:TAG).md"
+          if (-not (Test-Path -LiteralPath $notesSrc -PathType Leaf)) {
+            throw "Missing versioned release notes file: $notesSrc"
+          }
+          $rawNotes = [System.IO.File]::ReadAllText($notesSrc, [System.Text.Encoding]::UTF8)
+          $rendered = ($rawNotes -replace "`r`n", "`n").
+            Replace("__TAG__", $env:TAG).
+            Replace("__COMMIT_SHA__", $env:TAG_SHA).
+            Replace("__DLL_SHA256__", $dllHash).
+            Replace("__ZIP_SHA256__", $zipHash).TrimEnd() + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $dlDir "RELEASE_NOTES.md"), $rendered, $utf8NoBom)
+
+          "dll_sha256=$dllHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_sha256=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload verified publish staging bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-release-bundle-${{ steps.resolve.outputs.tag }}
+          path: |
+            ${{ runner.temp }}/verified_candidate/stellaris_mt_universal_win64.zip
+            ${{ runner.temp }}/verified_candidate/SHA256SUMS.txt
+            ${{ runner.temp }}/verified_candidate/RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    name: Publish Immutable GitHub Release (Protected Production Environment)
+    needs: verify-candidate
+    runs-on: windows-latest
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-release-bundle-${{ needs.verify-candidate.outputs.tag }}
+          path: ${{ runner.temp }}/publish_bundle
+
+      - name: Re-verify bundle hashes, confirm tag did not move & release does not exist
+        id: preflight
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify-candidate.outputs.tag }}
+          EXPECTED_TAG_SHA: ${{ needs.verify-candidate.outputs.tag_commit_sha }}
+          EXPECTED_DLL_SHA: ${{ needs.verify-candidate.outputs.dll_sha256 }}
+          EXPECTED_ZIP_SHA: ${{ needs.verify-candidate.outputs.zip_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bDir = Join-Path $env:RUNNER_TEMP "publish_bundle"
+          $zipPath = Join-Path $bDir "stellaris_mt_universal_win64.zip"
+          $sumsPath = Join-Path $bDir "SHA256SUMS.txt"
+
+          $actualZipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          if ($actualZipSha -ne $env:EXPECTED_ZIP_SHA) {
+            throw "Publish bundle ZIP SHA-256 mismatch ($actualZipSha != $($env:EXPECTED_ZIP_SHA))!"
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zf = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $dllEntry = $zf.GetEntry("version.dll")
+            if (-not $dllEntry) { throw "version.dll missing inside release ZIP!" }
+            $ms = New-Object System.IO.MemoryStream
+            $s = $dllEntry.Open()
+            $s.CopyTo($ms)
+            $s.Dispose()
+            $sha256Alg = [System.Security.Cryptography.SHA256]::Create()
+            $actualDllSha = ([System.BitConverter]::ToString($sha256Alg.ComputeHash($ms.ToArray())) -replace '-', '').ToLowerInvariant()
+            $ms.Dispose()
+          } finally {
+            $zf.Dispose()
+          }
+          if ($actualDllSha -ne $env:EXPECTED_DLL_SHA) {
+            throw "Inner version.dll SHA-256 mismatch ($actualDllSha != $($env:EXPECTED_DLL_SHA))!"
+          }
+
+          # Re-check remote tag has NOT moved while waiting for production environment approval
+          $repoUrl = "https://github.com/$($env:GH_REPO).git"
+          $lsOut = (git ls-remote --tags $repoUrl "refs/tags/$($env:TAG)" "refs/tags/$($env:TAG)^{}" | Out-String)
+          $peeledSha = $null
+          $directSha = $null
+          foreach ($line in ($lsOut -split "`r?`n")) {
+            if ($line -match '^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})\s+(.+)$') {
+              $sha = $Matches[1].ToLowerInvariant()
+              $ref = $Matches[2].Trim()
+              if ($ref -eq "refs/tags/$($env:TAG)^{}") { $peeledSha = $sha }
+              elseif ($ref -eq "refs/tags/$($env:TAG)") { $directSha = $sha }
+            }
+          }
+          $currentTagSha = if ($peeledSha) { $peeledSha } else { $directSha }
+          if ($currentTagSha -ne $env:EXPECTED_TAG_SHA) {
+            throw "ABORT: Tag '$($env:TAG)' moved before publish! Expected $($env:EXPECTED_TAG_SHA), remote now points to '$currentTagSha'."
+          }
+
+          # Re-check release still does not exist (zero clobber)
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view "$($env:TAG)" --repo "$env:GH_REPO" *> $null
+          $relExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($relExists) {
+            throw "ABORT: Release '$($env:TAG)' already exists! Refusing to modify or overwrite."
+          }
+
+          # Compute SemVer --latest flag safely (never set Latest for prereleases or older SemVer patches)
+          $existingTags = @(gh release list --repo "$env:GH_REPO" --limit 100 --json tagName | ConvertFrom-Json | ForEach-Object { $_.tagName })
+          $isPre = ($env:TAG -match '-')
+          $isLatest = -not $isPre
+          if ($isLatest -and ($env:TAG -match '^v(\d+)\.(\d+)\.(\d+)$')) {
+            $candVer = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
+            foreach ($et in $existingTags) {
+              if ($et -match '^v(\d+)\.(\d+)\.(\d+)$') {
+                $otherVer = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
+                if ($otherVer -ge $candVer) {
+                  $isLatest = $false
+                  break
+                }
+              }
+            }
+          }
+          $latestFlag = if ($isLatest) { "true" } else { "false" }
+          $preFlag    = if ($isPre)    { "true" } else { "false" }
+          "is_latest=$latestFlag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$preFlag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Attest build provenance for release ZIP & SHA256SUMS.txt
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/publish_bundle/stellaris_mt_universal_win64.zip
+            ${{ runner.temp }}/publish_bundle/SHA256SUMS.txt
+
+      - name: Create immutable GitHub Release (--verify-tag, zero --clobber) & re-verify downloaded assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify-candidate.outputs.tag }}
+          IS_LATEST: ${{ steps.preflight.outputs.is_latest }}
+          IS_PRERELEASE: ${{ steps.preflight.outputs.is_prerelease }}
+          EXPECTED_ZIP_SHA: ${{ needs.verify-candidate.outputs.zip_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bDir = Join-Path $env:RUNNER_TEMP "publish_bundle"
+          $zipPath   = Join-Path $bDir "stellaris_mt_universal_win64.zip"
+          $sumsPath  = Join-Path $bDir "SHA256SUMS.txt"
+          $notesPath = Join-Path $bDir "RELEASE_NOTES.md"
+          $expectedSumsSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $sumsPath).Hash.ToLowerInvariant()
+
+          $title = "Stellaris Multi-Thread Optimizer $($env:TAG) (Universal: Stellaris v4.6.2 / 9281 & v3.14.1592653 / b9c5)"
+          $createArgs = @(
+            'release', 'create', $env:TAG,
+            $zipPath,
+            $sumsPath,
+            '--repo', $env:GH_REPO,
+            '--verify-tag',
+            '--title', $title,
+            '--notes-file', $notesPath,
+            "--latest=$($env:IS_LATEST)"
+          )
+          if ($env:IS_PRERELEASE -eq 'true') {
+            $createArgs += '--prerelease'
+          }
+
+          & gh @createArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }
+
+          # Post-publish verification: download published assets from GitHub Release and verify SHA-256
+          $verifyDl = Join-Path $env:RUNNER_TEMP "post_publish_verify"
+          if (Test-Path $verifyDl) { Remove-Item -Recurse -Force $verifyDl }
+          New-Item -ItemType Directory -Force -Path $verifyDl | Out-Null
+
+          gh release download $env:TAG `
+            --repo $env:GH_REPO `
+            --dir $verifyDl `
+            --pattern "stellaris_mt_universal_win64.zip" `
+            --pattern "SHA256SUMS.txt"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Post-publish gh release download failed!"
+          }
+
+          $dlZipSha  = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $verifyDl "stellaris_mt_universal_win64.zip")).Hash.ToLowerInvariant()
+          $dlSumsSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $verifyDl "SHA256SUMS.txt")).Hash.ToLowerInvariant()
+          if ($dlZipSha -ne $env:EXPECTED_ZIP_SHA) {
+            throw "POST-PUBLISH HASH MISMATCH on ZIP: expected $($env:EXPECTED_ZIP_SHA), downloaded $dlZipSha"
+          }
+          if ($dlSumsSha -ne $expectedSumsSha) {
+            throw "POST-PUBLISH HASH MISMATCH on SHA256SUMS.txt: expected $expectedSumsSha, downloaded $dlSumsSha"
+          }
+          Write-Host "[PASS] Post-publish download verification succeeded for $($env:TAG) (ZIP SHA-256=$dlZipSha)"

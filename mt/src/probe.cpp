@@ -1061,6 +1061,9 @@ extern "C" uintptr_t probe_on_enter(
 
     if (e.flags & kHookFlagAdvanceTick) {
         g_main_tid = slot->tid;
+        const DWORD saved_gle = GetLastError();
+        mts_poll_periodic_maint();
+        SetLastError(saved_gle);
     } else if (e.flags & kHookFlagSubmitBatchTask) {
         if (is_worker) {
             ++slot->submit_worker_nested_count;

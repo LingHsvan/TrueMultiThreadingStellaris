@@ -2346,6 +2346,7 @@ OptModuleResult init_opt_s4_daily(const MtContext& ctx) {
         const uint32_t phys = (ctx.physical_cores > 0u) ? ctx.physical_cores : 4u;
         pool_threads = (phys > 8u) ? 8u : phys;
     }
+    pool_threads = mts_cap_helper_pool_threads(pool_threads);
     if (req_threads > 0) {
         pool_threads = static_cast<uint32_t>(req_threads > 16 ? 16 : req_threads);
     }

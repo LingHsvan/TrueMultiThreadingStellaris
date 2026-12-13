@@ -839,6 +839,68 @@ static void run_allocator_benchmark() {
     bench_med("mimalloc   24-64KiB (8T)", true,  &mi_med_ms,  &mi_med_pf);
     const double med_speedup = (mi_med_ms > 0.0) ? (lfh_med_ms / mi_med_ms) : 0.0;
     std::printf("  --> Medium-block (24-64KiB) Speedup vs Win32 Heap (8T): %.2fx\n", med_speedup);
+
+    // Issue #11 regression test: verify transient multi-MB burst decommits PrivateUsage after opt_allocator_force_purge
+    // and verify MTS_LOW_MEM_MODE=1 cleanly disables init_opt_allocator when requested.
+    {
+        PROCESS_MEMORY_COUNTERS_EX pmc_base{}, pmc_peak{}, pmc_after{};
+        pmc_base.cb = pmc_peak.cb = pmc_after.cb = sizeof(PROCESS_MEMORY_COUNTERS_EX);
+
+        mts::AllocatorCustomTargets t{};
+        t.free_base_nonnull = reinterpret_cast<uintptr_t>(&sim_free_base_nonnull);
+        t.realloc_base      = reinterpret_cast<uintptr_t>(&sim_realloc_base);
+        t.msize_base        = reinterpret_cast<uintptr_t>(&sim_msize_base);
+        t.malloc_base       = reinterpret_cast<uintptr_t>(&sim_malloc_base);
+        t.calloc_base       = reinterpret_cast<uintptr_t>(&sim_calloc_base);
+        t.aligned_free      = reinterpret_cast<uintptr_t>(&sim_aligned_free);
+        t.aligned_malloc    = reinterpret_cast<uintptr_t>(&sim_aligned_malloc);
+
+        mts::OptModuleResult r_on = mts::init_opt_allocator_for_test(t, 0, nullptr);
+        CHECK(r_on.installed, "Issue #11 test: init_opt_allocator_for_test installed");
+        const mts::AllocatorStatsSnapshot st_cfg = mts::get_opt_allocator_stats();
+        CHECK(!st_cfg.eager_commit && st_cfg.purge_decommits,
+              "Issue #11 test: default eager_commit=false and purge_decommits=true");
+
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc_base), sizeof(pmc_base));
+        std::vector<void*> burst;
+        burst.reserve(128);
+        for (int i = 0; i < 128; ++i) {
+            void* p = sim_malloc_base(512 * 1024); // 64 MiB transient mod-load burst
+            std::memset(p, 0x5A, 4096);
+            burst.push_back(p);
+        }
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc_peak), sizeof(pmc_peak));
+        for (void* p : burst) {
+            sim_free_base(p);
+        }
+        burst.clear();
+        mts::opt_allocator_force_purge();
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc_after), sizeof(pmc_after));
+
+        const double base_mb  = static_cast<double>(pmc_base.PrivateUsage) / (1024.0 * 1024.0);
+        const double peak_mb  = static_cast<double>(pmc_peak.PrivateUsage) / (1024.0 * 1024.0);
+        const double after_mb = static_cast<double>(pmc_after.PrivateUsage) / (1024.0 * 1024.0);
+        std::printf("  [Issue #11] Transient 64 MiB burst PrivateUsage: base=%.1fMB -> peak=%.1fMB -> post-purge=%.1fMB\n",
+                    base_mb, peak_mb, after_mb);
+        CHECK(peak_mb > base_mb + 32.0 && after_mb < peak_mb - 24.0,
+              "Expected MEM_DECOMMIT purge to release transient Commit Charge (peak=%.1fMB, after=%.1fMB)",
+              peak_mb, after_mb);
+
+        mts::shutdown_opt_allocator(false);
+        mts::mts_uninstall_all_detours();
+        mts::reset_opt_allocator_for_test();
+
+        // Verify MTS_LOW_MEM_MODE=1 disables init_opt_allocator cleanly
+        SetEnvironmentVariableW(L"MTS_OPT_ALLOCATOR", L"1");
+        SetEnvironmentVariableW(L"MTS_LOW_MEM_MODE", L"1");
+        mts::MtContext dummy_ctx{};
+        dummy_ctx.exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        mts::OptModuleResult r_low = mts::init_opt_allocator(dummy_ctx);
+        CHECK(!r_low.enabled && !r_low.installed && std::strstr(r_low.summary, "MTS_LOW_MEM_MODE=1") != nullptr,
+              "MTS_LOW_MEM_MODE=1 disables opt_allocator cleanly (%s)", r_low.summary);
+        SetEnvironmentVariableW(L"MTS_LOW_MEM_MODE", nullptr);
+        SetEnvironmentVariableW(L"MTS_OPT_ALLOCATOR", nullptr);
+    }
 }
 
 } // namespace

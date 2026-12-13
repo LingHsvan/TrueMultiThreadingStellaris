@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mt_module.h"
+#include "topology.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -211,5 +212,8 @@ bool get_ttas_markdirty_patch(
     const uint8_t** out_expected,
     const uint8_t** out_patch,
     size_t*         out_len);
+
+// Query currently committed LockFreeTaskSlab bytes (0 when disabled) for MTS_MEM_DIAG.
+uint64_t get_opt_scheduler_slab_commit_bytes() noexcept;
 
 } // namespace mts

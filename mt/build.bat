@@ -68,16 +68,19 @@ if exist "%ROOT%third_party\mimalloc\src\static.c" (
     echo [3/7] WARNING: third_party\mimalloc\src\static.c not found yet
 )
 
-echo [4/7] Compiling stellaris_mt C++20 universal core, v4.6.2 (11 modules) and v3.14 (9 modules) (/O2 /MT /W4 /std:c++20)...
+echo [4/7] Compiling stellaris_mt C++20 universal core, v4.6.2 (20 modules) and v3.14 (9 modules) (/O2 /MT /W4 /std:c++20)...
 cl /nologo /c /O2 /Oi /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /DMI_STATIC_LIB /DMI_BUILD_RELEASE /DMI_DEBUG=0 ^
     /DMTS_ENABLE_OPT_AI /DMTS_ENABLE_OPT_DAILY /DMTS_ENABLE_OPT_MICRO ^
     /DMTS_ENABLE_OPT_S4_DAILY /DMTS_ENABLE_OPT_S4_MICRO /DMTS_ENABLE_OPT_S4_AI ^
     /DMTS_ENABLE_OPT_S5_DAILY /DMTS_ENABLE_OPT_S6_RENDER ^
+    /DMTS_ENABLE_OPT_S7_MONTHLY /DMTS_ENABLE_OPT_S7_INTERIOR /DMTS_ENABLE_OPT_S7_POPMOD ^
+    /DMTS_ENABLE_OPT_S8_DAILY /DMTS_ENABLE_OPT_S9_COMBAT ^
     /DMTS_ENABLE_V314_MODULES ^
     /I"%ROOT%src" !MIMALLOC_INC! /Fo"%OBJ%\\" ^
     "%ROOT%src\config.cpp" ^
     "%ROOT%src\hook.cpp" ^
+    "%ROOT%src\mem_diag.cpp" ^
     "%ROOT%src\topology.cpp" ^
     "%ROOT%src\target_detect.cpp" ^
     "%ROOT%src\probe.cpp" ^
@@ -92,6 +95,23 @@ cl /nologo /c /O2 /Oi /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /D
     "%ROOT%src\opt_s4_ai.cpp" ^
     "%ROOT%src\opt_s5_daily.cpp" ^
     "%ROOT%src\opt_s6_render.cpp" ^
+    "%ROOT%src\opt_s7m_species_ethic.cpp" ^
+    "%ROOT%src\opt_s7m_army.cpp" ^
+    "%ROOT%src\opt_s7m_colony.cpp" ^
+    "%ROOT%src\opt_s7m_border.cpp" ^
+    "%ROOT%src\opt_s7_monthly.cpp" ^
+    "%ROOT%src\opt_s7_interior.cpp" ^
+    "%ROOT%src\opt_s7_popmod.cpp" ^
+    "%ROOT%src\opt_s8a_popmod_lazy.cpp" ^
+    "%ROOT%src\opt_s8b_fleet_serial.cpp" ^
+    "%ROOT%src\opt_s8c_pop_daily.cpp" ^
+    "%ROOT%src\opt_s8d_storm_vis.cpp" ^
+    "%ROOT%src\opt_s8_daily.cpp" ^
+    "%ROOT%src\opt_s9a_phase4_fleet.cpp" ^
+    "%ROOT%src\opt_s9b_weapon_target.cpp" ^
+    "%ROOT%src\opt_s9c_ship_dmgmath.cpp" ^
+    "%ROOT%src\opt_s9d_sys3d_render.cpp" ^
+    "%ROOT%src\opt_s9_combat.cpp" ^
     "%ROOT%src\v314\v314_dispatch.cpp" ^
     "%ROOT%src\v314\opt_v314_allocator.cpp" ^
     "%ROOT%src\v314\opt_v314_fastmath.cpp" ^
@@ -113,6 +133,7 @@ link /nologo /DLL /OPT:REF /OPT:ICF /PDBALTPATH:%%_PDB%% ^
     "%OBJ%\trampoline.obj" ^
     "%OBJ%\config.obj" ^
     "%OBJ%\hook.obj" ^
+    "%OBJ%\mem_diag.obj" ^
     "%OBJ%\topology.obj" ^
     "%OBJ%\target_detect.obj" ^
     "%OBJ%\probe.obj" ^
@@ -127,6 +148,23 @@ link /nologo /DLL /OPT:REF /OPT:ICF /PDBALTPATH:%%_PDB%% ^
     "%OBJ%\opt_s4_ai.obj" ^
     "%OBJ%\opt_s5_daily.obj" ^
     "%OBJ%\opt_s6_render.obj" ^
+    "%OBJ%\opt_s7m_species_ethic.obj" ^
+    "%OBJ%\opt_s7m_army.obj" ^
+    "%OBJ%\opt_s7m_colony.obj" ^
+    "%OBJ%\opt_s7m_border.obj" ^
+    "%OBJ%\opt_s7_monthly.obj" ^
+    "%OBJ%\opt_s7_interior.obj" ^
+    "%OBJ%\opt_s7_popmod.obj" ^
+    "%OBJ%\opt_s8a_popmod_lazy.obj" ^
+    "%OBJ%\opt_s8b_fleet_serial.obj" ^
+    "%OBJ%\opt_s8c_pop_daily.obj" ^
+    "%OBJ%\opt_s8d_storm_vis.obj" ^
+    "%OBJ%\opt_s8_daily.obj" ^
+    "%OBJ%\opt_s9a_phase4_fleet.obj" ^
+    "%OBJ%\opt_s9b_weapon_target.obj" ^
+    "%OBJ%\opt_s9c_ship_dmgmath.obj" ^
+    "%OBJ%\opt_s9d_sys3d_render.obj" ^
+    "%OBJ%\opt_s9_combat.obj" ^
     "%OBJ%\v314_dispatch.obj" ^
     "%OBJ%\opt_v314_allocator.obj" ^
     "%OBJ%\opt_v314_fastmath.obj" ^
@@ -146,13 +184,14 @@ if errorlevel 1 exit /b 1
 copy /Y "%BUILD%\stellaris_mt.dll" "%BUILD%\version.dll" >nul
 if exist "%BUILD%\stellaris_mt.ini" del /Q "%BUILD%\stellaris_mt.ini" >nul 2>&1
 
-echo [6/7] Building standalone self-test executables (19 suites)...
+echo [6/7] Building standalone self-test executables (34 suites)...
 cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_hook.exe" ^
     "%ROOT%test\test_hook.cpp" ^
     "%OBJ%\trampoline.obj" ^
     "%OBJ%\config.obj" ^
     "%OBJ%\hook.obj" ^
+    "%OBJ%\mem_diag.obj" ^
     "%OBJ%\topology.obj" ^
     "%OBJ%\target_detect.obj" ^
     "%OBJ%\probe.obj" ^
@@ -166,6 +205,7 @@ if exist "%ROOT%test\test_target_detect.cpp" (
         "%OBJ%\trampoline.obj" ^
         "%OBJ%\config.obj" ^
         "%OBJ%\hook.obj" ^
+        "%OBJ%\mem_diag.obj" ^
         "%OBJ%\topology.obj" ^
         "%OBJ%\target_detect.obj" ^
         "%OBJ%\probe.obj" ^
@@ -297,6 +337,175 @@ if exist "%ROOT%test\test_s6_render.cpp" (
     if errorlevel 1 exit /b 1
 )
 
+if exist "%ROOT%test\test_s7m_species_ethic.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s7m_species_ethic.exe" ^
+        "%ROOT%test\test_s7m_species_ethic.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s7m_species_ethic.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s7m_army.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s7m_army.exe" ^
+        "%ROOT%test\test_s7m_army.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s7m_army.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s7m_colony.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s7m_colony.exe" ^
+        "%ROOT%test\test_s7m_colony.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\mem_diag.obj" ^
+        "%OBJ%\topology.obj" ^
+        "%OBJ%\opt_s7m_colony.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s7m_border.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s7m_border.exe" ^
+        "%ROOT%test\test_s7m_border.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s7m_border.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s7_interior.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s7_interior.exe" ^
+        "%ROOT%test\test_s7_interior.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s7_interior.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s7_popmod.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s7_popmod.exe" ^
+        "%ROOT%test\test_s7_popmod.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s7_popmod.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s8a_popmod_lazy.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s8a_popmod_lazy.exe" ^
+        "%ROOT%test\test_s8a_popmod_lazy.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s8a_popmod_lazy.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s8b_fleet_serial.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s8b_fleet_serial.exe" ^
+        "%ROOT%test\test_s8b_fleet_serial.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s8b_fleet_serial.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s8c_pop_daily.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s8c_pop_daily.exe" ^
+        "%ROOT%test\test_s8c_pop_daily.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s8c_pop_daily.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s8d_storm_vis.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s8d_storm_vis.exe" ^
+        "%ROOT%test\test_s8d_storm_vis.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\mem_diag.obj" ^
+        "%OBJ%\topology.obj" ^
+        "%OBJ%\opt_s8d_storm_vis.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s9a_phase4_fleet.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s9a_phase4_fleet.exe" ^
+        "%ROOT%test\test_s9a_phase4_fleet.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s9a_phase4_fleet.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s9b_weapon_target.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s9b_weapon_target.exe" ^
+        "%ROOT%test\test_s9b_weapon_target.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s9b_weapon_target.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s9c_ship_dmgmath.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s9c_ship_dmgmath.exe" ^
+        "%ROOT%test\test_s9c_ship_dmgmath.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s9c_ship_dmgmath.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s9d_sys3d_render.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s9d_sys3d_render.exe" ^
+        "%ROOT%test\test_s9d_sys3d_render.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s9d_sys3d_render.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
+if exist "%ROOT%test\test_s9_umbrella.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_s9_umbrella.exe" ^
+        "%ROOT%test\test_s9_umbrella.cpp" ^
+        "%OBJ%\config.obj" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\opt_s9_combat.obj" ^
+        /link kernel32.lib user32.lib
+    if errorlevel 1 exit /b 1
+)
+
 if exist "%ROOT%test\test_v314_alloc_math.cpp" (
     cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
         /DMI_STATIC_LIB /DMI_BUILD_RELEASE /DMI_DEBUG=0 ^
@@ -376,6 +585,6 @@ echo.
 echo [OK] Universal (v4.6.2 + v3.14.1592653) Build Succeeded:
 echo   DLL  : %BUILD%\version.dll (and %BUILD%\stellaris_mt.dll)
 echo   TOOL : %BUILD%\rip_profiler.exe
-echo   TESTS: 19 suites (test_hook, test_target_detect, 11 v4.6.2 suites, 6 v3.14 suites)
+echo   TESTS: 34 suites (test_hook, test_target_detect, 26 v4.6.2 suites, 6 v3.14 suites)
 endlocal
 exit /b 0

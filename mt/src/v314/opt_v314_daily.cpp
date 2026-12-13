@@ -1103,9 +1103,13 @@ static void run_country_update_sys_access(void* country) {
 
     g_daily.d4_systems.fetch_add(static_cast<uint64_t>(act_sys_cnt), std::memory_order_relaxed);
 
-    // 2. Build O(1) generation-safe blocked & restricted system tables + owner access memo table
-    static thread_local AccessOwnerMemoTable tls_owner_memo;
-    static thread_local TlsSysHandleTable    tls_sys_tbl;
+    // 2. Build O(1) generation-safe blocked & restricted system tables + lazy owner access memo table
+    static thread_local std::unique_ptr<AccessOwnerMemoTable> tls_owner_memo_ptr;
+    if (!tls_owner_memo_ptr) {
+        tls_owner_memo_ptr = std::make_unique<AccessOwnerMemoTable>();
+    }
+    AccessOwnerMemoTable& tls_owner_memo = *tls_owner_memo_ptr;
+    static thread_local TlsSysHandleTable tls_sys_tbl;
     tls_owner_memo.begin_country();
 
     const int32_t   blocked_cnt  = *reinterpret_cast<const int32_t*>(cb + daily_rva::kCountryBlockedCountOff);

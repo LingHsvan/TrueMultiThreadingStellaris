@@ -1,0 +1,104 @@
+# ==============================================================================
+# stellaris_mt.ini - Apple Silicon (macos-arm64) Config for Stellaris v4.6.2 (9281)
+# ==============================================================================
+# HOW TO USE (ZERO RE-SIGNING REQUIRED):
+#   1. Run `./mt/dist/install_macos.sh` (or build `mt/build_macos/libstellaris_mt.dylib`
+#      via `./mt/build_macos.sh` and copy this file next to it as `stellaris_mt.ini`).
+#   2. Launch Stellaris either by:
+#      a) Double-clicking `run_stellaris_mt_macos.command`, OR
+#      b) Adding the 1-line Steam Launch Option (Steam -> Stellaris -> Properties):
+#           DYLD_INSERT_LIBRARIES="/path/to/libstellaris_mt.dylib" %command% -threads=8
+#         (Replace `8` with your P-core count from `sysctl -n hw.perflevel0.physicalcpu`.)
+#   3. Target Gate: `libstellaris_mt.dylib` checks Mach-O `arm64` `LC_UUID`
+#      (`7187791D-5227-3B7C-A4D1-E39760ED1DA2`) and every 12-byte prologue signature
+#      before patching via `mach_vm_remap`. Unrecognized binaries pass through cleanly
+#      with 0 hooks installed.
+#
+# PRECEDENCE RULE:
+#   - Any `MTS_*` environment variable set before launching `stellaris`
+#     ALWAYS overrides the corresponding key in `stellaris_mt.ini`.
+#   - Later duplicate keys in this file override earlier lines in this file.
+#   - Comments start with `#` or `;`, and `[section]` headers are ignored.
+#   - If `stellaris_mt.ini` is removed (and no `MTS_*` env vars are set),
+#     `libstellaris_mt.dylib` acts as a zero-overhead pass-through.
+# ==============================================================================
+#
+# ALLOCATOR & QoS DESIGN NOTES (EMPIRICALLY VERIFIED ON APPLE SILICON):
+#   1. Native macOS `nanov2` / `_xzm_malloc` (`libsystem_malloc`) IS PRESERVED:
+#      On Darwin `arm64`, Apple's native per-CPU magazine allocator uses only
+#      ~1.14% active CPU, whereas `MI_OSX_ZONE=1` (`mimalloc`) forces every `free()`
+#      through `malloc_zone` ownership lookups (~4.83% CPU and +400 MB RSS).
+#      Instead of wrapping `malloc`, `libstellaris_mt.dylib` keeps native `nanov2`
+#      and eliminates modifier/task heap churn at the source via Stage 8A Lazy
+#      Pop-Modifier Trees (`MTS_OPT_POPMOD=1`) and `128 B` TaskSlab (`MTS_OPT_SCHEDULER=1`).
+#   2. AMP P-Core / E-Core QoS Rule (Avoiding Metal Priority Inversion):
+#      `Task_N` simulation workers are matched to physical P-cores (`hw.perflevel0`)
+#      and kept at default / `QOS_CLASS_USER_INITIATED` (NEVER `USER_INTERACTIVE`,
+#      which starves `AppleMetalOpenGLRenderer` GCD workqueues). Background
+#      `Task_BN` workers offload cleanly onto E-cores via `QOS_CLASS_UTILITY`.
+# ==============================================================================
+
+
+# ------------------------------------------------------------------------------
+# APPLE SILICON AUTO-TUNED DEFAULTS (M1 / M2 / M3 / M4 Family)
+# ------------------------------------------------------------------------------
+[apple_silicon_core]
+MTS_OPT_SCHEDULER     = 1   # AMP P/E scheduler: P-core Task_N cap, E-core QOS_CLASS_UTILITY Task_BN, 128B TaskSlab, ISB backoff, per-task timer skip, CNTVCT_EL0 MidTick gate
+MTS_OPT_DISTMATRIX    = 1   # Parallel CSR all-pairs galactic distance matrix (~10x+ faster 5,000-star save load)
+MTS_OPT_AI            = 1   # <250 KB L1/L2-resident Forward/Reverse Sparse CSR Dijkstra, Resumable SSSP, CAICountry LPT & iterative CTrigger AST
+MTS_OPT_POPMOD        = 1   # Stage 8A demand-driven lazy CPopGroup modifier trees + 4x2 unrolled ARM NEON (`vceqq_u32`) CModifier/ShipModDualLookup kernels
+MTS_OPT_DAILY_MICRO   = 1   # S4D3 O(1) 5,000-star sensor table, D4 UpdateSystemAccessCache memoization, D1 SectorHopBFS, Sin_QuarterTurn LUT & stationary fleet skip
+MTS_OPT_RENDER        = 1   # AppleMetalOpenGLRenderer dynamic VBO stream orphaning (3.02x faster 6,300-ship 3D fleet battles!), frame pacing & App Nap token
+MTS_MIDTICK_RENDER_HZ = 15  # Mid-tick render rate during Fastest speed (15 Hz = smooth UI + ~10.5% speedup; 0 = max sim speed when unpaused)
+MTS_DISABLE_APP_NAP   = 1   # Hold NSProcessInfo latency-critical token to prevent macOS App Nap throttling during background/occluded runs
+
+[logging]
+# Writes startup LC_UUID verification, P/E topology, and hook status next to the dylib (or current dir).
+# Comment out or clear to disable logging completely.
+MTS_MT_LOG            = stellaris_mt.log
+
+
+# ------------------------------------------------------------------------------
+# OPTIONAL CHIP-FAMILY PRESET OVERRIDES
+# (Auto-detected from sysctl hw.perflevel0 / hw.perflevel1 by default; uncomment a
+#  preset below ONLY if you want to pin a custom P/E thread budget.)
+# ------------------------------------------------------------------------------
+
+# Preset A: M1 / M2 / M3 / M4 Air & Base (4P + 4E, 8-core)
+# [preset_apple_air_base_4p4e]
+# MTS_P_THREADS         = 4
+# MTS_BN_CAP            = 4
+# MTS_MIDTICK_RENDER_HZ = 15
+
+# Preset B: M1 / M2 / M3 / M4 Pro & Max (8P..12P + 2E..6E)
+#   - M1 Pro (8P+2E), M2 Pro (8P+4E), M3 Pro (6P+6E), M4 Pro (8P..10P+4E), Max (10P..12P+4E)
+# [preset_apple_pro_max_8p_12p]
+# MTS_P_THREADS         = 8   # Set to 6 (M3 Pro), 8 (M1/M2 Pro), 10 (M4 Pro / M1-M2 Max), or 12 (M3/M4 Max)
+# MTS_BN_CAP            = 4   # Clamped internally to available E-cores if fewer
+# MTS_MIDTICK_RENDER_HZ = 15
+
+# Preset C: M1 / M2 / M3 / M4 Ultra (16P..24P + 4E..8E)
+# [preset_apple_ultra_16p_24p]
+# MTS_P_THREADS         = 16  # Set to 16 (M1/M2 Ultra) or 20..24 (M3 Ultra)
+# MTS_BN_CAP            = 8
+# MTS_MIDTICK_RENDER_HZ = 15
+
+
+# ==============================================================================
+# OPTIONAL / ADVANCED TUNING & SHADOW VERIFICATION KNOBS
+# ==============================================================================
+[optional_tuning]
+# Manual P-core / E-core worker overrides (0 = auto-detect from sysctl hw.perflevel*)
+# MTS_P_THREADS         = 0
+# MTS_BN_CAP            = 0
+
+# Smart Galaxy-Map fast-forward render pacing (default: unset = unthrottled native FPS when paused/active;
+# set e.g. 30 to cap idle stationary Galaxy-Map Fastest rendering while auto-restoring full FPS on input/solar-system view):
+# MTS_RENDER_FAST_HZ    = 30
+
+# Live bit-exactness shadow verifiers (0 = off for maximum speed; 1 = compare fast path vs original trampoline):
+# MTS_DISTMATRIX_VERIFY = 0
+# MTS_AI_VERIFY         = 0
+# MTS_POPMOD_VERIFY     = 0
+# MTS_DAILY_VERIFY      = 0
+# MTS_MICRO_VERIFY      = 0

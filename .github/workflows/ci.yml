@@ -1,4 +1,4 @@
-name: Build & Test (Windows x64)
+name: Build & Test (Windows x64 + macOS arm64)
 
 on:
   push:
@@ -11,69 +11,63 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  windows-x64:
+    name: Windows x64 (20 v4.6.2 + 9 v3.14 modules, 34 suites)
     runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Setup MSVC x64 developer environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          arch: x64
+          persist-credentials: false
 
-      - name: Build universal stellaris_mt.dll (v4.6.2 + v3.14.1592653), rip_profiler.exe & 19 unit test suites
-        shell: cmd
-        run: mt\build.bat
+      - name: Build, run 34-suite test matrix & verify PE64 forwarder contract
+        uses: ./.github/actions/windows-build-and-verify
+        with:
+          per_suite_timeout_sec: "120"
 
-      - name: Run all 19 standalone CI-safe unit test suites (no stellaris.exe required)
-        shell: pwsh
-        working-directory: mt
-        run: |
-          $tests = @(
-            'test_hook',
-            'test_target_detect',
-            'test_distmatrix',
-            'test_allocator',
-            'test_scheduler',
-            'test_ai',
-            'test_daily',
-            'test_micro',
-            'test_s4_daily',
-            'test_s4_ai',
-            'test_s4_micro',
-            'test_s5_daily',
-            'test_s6_render',
-            'test_v314_alloc_math',
-            'test_v314_scheduler',
-            'test_v314_graph_ai',
-            'test_v314_daily_micro',
-            'test_v314_pops_trade',
-            'test_v314_render'
-          )
-          foreach ($t in $tests) {
-            Write-Host "=== Running $t.exe ==="
-            & ".\build\$t.exe"
-            if ($LASTEXITCODE -ne 0) {
-              Write-Error "$t.exe failed with exit code $LASTEXITCODE"
-              exit $LASTEXITCODE
-            }
-          }
-
-      - name: Verify DLL PE imports & 17/17 version.dll proxy exports
+      - name: Package immutable release candidate bundle & manifest
         shell: pwsh
         run: |
-          python -m pip install --quiet pefile
-          python -c @"
-          import pefile, sys
-          pe = pefile.PE(r'mt\build\stellaris_mt.dll')
-          imports = [e.dll.decode() for e in pe.DIRECTORY_ENTRY_IMPORT]
-          allowed = {'KERNEL32.dll', 'USER32.dll', 'ADVAPI32.dll'}
-          print('Imports:', imports)
-          assert set(imports).issubset(allowed), f'Unexpected imports: {imports}'
-          exports = [e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name]
-          print('Export count:', len(exports))
-          assert len(exports) == 17, f'Expected 17 version.dll proxy exports, got {len(exports)}'
-          print('PE verification PASS!')
-          "@
+          $candDir = Join-Path $env:RUNNER_TEMP "candidate_win64"
+          & "$PWD\.github\Scripts\package_release.ps1" `
+            -RepoRoot $PWD `
+            -DllPath (Join-Path $PWD "mt\build\stellaris_mt.dll") `
+            -OutDir $candDir `
+            -CommitSha $env:GITHUB_SHA
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "windows_test_summary.json") `
+            -Destination (Join-Path $candDir "WINDOWS_TEST_SUMMARY.json") -Force
+
+      - name: Upload release candidate artifact (reused verbatim for local live verification & release)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stellaris-mt-candidate-win64
+          path: |
+            ${{ runner.temp }}/candidate_win64/stellaris_mt_universal_win64.zip
+            ${{ runner.temp }}/candidate_win64/version.dll
+            ${{ runner.temp }}/candidate_win64/SHA256SUMS.txt
+            ${{ runner.temp }}/candidate_win64/CANDIDATE_MANIFEST.json
+            ${{ runner.temp }}/candidate_win64/WINDOWS_TEST_SUMMARY.json
+          if-no-files-found: error
+          retention-days: 30
+
+  macos-arm64:
+    name: macOS arm64 Apple Silicon (75 hooks, 6 suites)
+    runs-on: macos-14
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build libstellaris_mt.dylib & run all 6 macOS arm64 test suites
+        shell: bash
+        run: |
+          bash mt/build_macos.sh --test

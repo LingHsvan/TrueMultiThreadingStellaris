@@ -1777,7 +1777,8 @@ OptModuleResult init_opt_micro(const MtContext& ctx) {
 
     // Configure lazy M1 worker pool (<= min(physical_cores, 8), pinned to V-Cache CCD on asymmetric X3D)
     const uint32_t phys = (ctx.physical_cores > 0u) ? ctx.physical_cores : 4u;
-    const int req_t = mts_env_int(L"MTS_MICRO_THREADS", static_cast<int>(std::min<uint32_t>(phys, MicroWorkerPool::kMaxWorkers)));
+    const uint32_t def_t = mts_cap_helper_pool_threads(std::min<uint32_t>(phys, MicroWorkerPool::kMaxWorkers));
+    const int req_t = mts_env_int(L"MTS_MICRO_THREADS", static_cast<int>(def_t));
     const uint32_t use_t = static_cast<uint32_t>(std::clamp(req_t, 1, static_cast<int>(MicroWorkerPool::kMaxWorkers)));
     g_micro.pool.configure(use_t, ctx.is_asymmetric_vcache, ctx.vcache_ccd_mask);
 

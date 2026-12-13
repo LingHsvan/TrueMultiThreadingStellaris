@@ -1,0 +1,47 @@
+name: "Windows x64 Build, 34-Suite Matrix & PE64 Contract Verification"
+description: "Shared composite action for script format audit, root build.bat smoke test, 34-suite timeout-enforced test matrix, and strict PE64 export/ordinal/forwarder verification."
+
+inputs:
+  per_suite_timeout_sec:
+    description: "Per-suite execution timeout in seconds"
+    required: false
+    default: "120"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Verify .bat 7-bit ASCII + CRLF, .sh LF, and Windows test manifest parity
+      shell: pwsh
+      run: |
+        & "$PWD\.github\Scripts\verify_static.ps1" -AsciiCheckOnly
+
+    - name: Setup MSVC x64 developer environment
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      with:
+        arch: x64
+
+    - name: Build universal plugin, 34 unit test suites, rip_profiler.exe & user install bundle (build.bat)
+      shell: cmd
+      env:
+        CI: "1"
+      run: build.bat
+
+    - name: Run all 34 standalone CI-safe unit test suites with per-suite timeout & summary
+      shell: pwsh
+      env:
+        PER_SUITE_TIMEOUT: ${{ inputs.per_suite_timeout_sec }}
+      run: |
+        $summaryJson = Join-Path $env:RUNNER_TEMP "windows_test_summary.json"
+        & "$PWD\.github\Scripts\run_windows_test_matrix.ps1" `
+          -RepoRoot $PWD `
+          -PerSuiteTimeoutSec ([int]$env:PER_SUITE_TIMEOUT) `
+          -VerifyRootBuildOutput `
+          -SummaryJsonPath $summaryJson
+
+    - name: Verify PE64 headers, static .tls, delay/normal imports, 17/17 ordinals & forwarders (+ negative self-tests)
+      shell: pwsh
+      run: |
+        python -m pip install --quiet --require-hashes --no-deps -r .github\requirements-ci.txt
+        python mt\verify_all.py --dll-only --dll mt\build\stellaris_mt.dll --selftest-negative
+        python mt\verify_all.py --dll-only --dll build\version.dll
+        python .github\Scripts\verify_release_gate.py --selftest

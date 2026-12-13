@@ -11,6 +11,57 @@
 
 namespace mts {
 
+// Pure testable S6R7 helpers (forward-declared here and in test_s6_render.cpp; no .h edit required)
+void s6_resolve_smooth_config(int32_t* out_budget_ms, int32_t* out_hold_ms) noexcept;
+
+bool s6_eval_smooth_cam_trigger(
+    int64_t      now_qpc,
+    int64_t      sample_period_qpc,
+    int32_t      viewed_system_id,
+    const float* cam_vp,
+    const float* cam_pos,
+    bool         focused_or_inside,
+    bool         cam_locked,
+    bool         cam_input_active,
+    bool*        io_initialized,
+    int32_t*     io_last_viewed_sys,
+    float*       io_last_vp,
+    float*       io_last_pos,
+    int64_t*     io_last_sample_qpc,
+    bool*        out_is_sys_switch,
+    bool*        out_perceptible_cam_moved,
+    bool*        out_lock_suppressed) noexcept;
+
+bool s6_smooth_budget_should_defer(
+    int64_t   now_qpc,
+    int64_t   smooth_until_qpc,
+    int64_t   frame_period_qpc,
+    int64_t   sim_budget_qpc,
+    bool      is_single_player,
+    bool      window_active,
+    uint8_t   game_paused,
+    int32_t   game_speed,
+    uint8_t   in_midtick,
+    bool      upcoming_is_day_tick,
+    bool*     io_window_active,
+    int64_t*  io_window_start_qpc,
+    int64_t*  io_sim_used_qpc,
+    uint32_t* io_ticks_in_window,
+    uint32_t  rendered_since_tick,
+    int64_t   est_subtick_qpc,
+    int64_t   last_day_tick_qpc) noexcept;
+
+void s6_smooth_budget_record_tick(
+    int64_t   tick_start_qpc,
+    int64_t   tick_dur_qpc,
+    bool      was_day_tick,
+    bool*     io_window_active,
+    int64_t*  io_window_start_qpc,
+    int64_t*  io_sim_used_qpc,
+    uint32_t* io_ticks_in_window,
+    int64_t*  io_est_subtick_qpc,
+    int64_t*  io_last_day_tick_qpc) noexcept;
+
 namespace {
 
 using CollectRenderObjectsFn = void(__fastcall*)(
@@ -206,7 +257,12 @@ private:
     uint32_t             job_num_workers_ = 1u;
 };
 
-static constexpr size_t kMaxFilterWorkers = 12u;
+static constexpr size_t   kMaxFilterWorkers         = 12u;
+static constexpr uint32_t kV462IdlerCamLockTypeOff  = 0x4a0u; // CCamera+0x288 (10 = unlocked)
+static constexpr uint32_t kV462IdlerCamLockIdOff    = 0x4a4u; // CCamera+0x28c (-1 = unlocked)
+static constexpr uint32_t kV462GameStateSubTickOff  = 0x08u;  // sub-tick counter (inc, %10==0 -> DailyUpdate)
+static constexpr int32_t  kS6DefaultSmoothHoldMs    = 150;    // tightened post-interaction hold (was 400ms)
+static constexpr int32_t  kS6DefaultSmoothBudgetMs  = 10;     // cumulative sim budget per 16ms frame (was 16ms/tick)
 
 struct S6RenderRuntime {
     uintptr_t exe_base = 0;
@@ -223,19 +279,23 @@ struct S6RenderRuntime {
     bool enable_render_pace     = false;
     bool enable_smooth_interact = false;
 
-    int32_t fast_hz             = -1;  // -1 = unthrottled visible; 0 = skip all idle FF; 1..240 = Hz
-    int32_t grace_ms            = 500; // native FPS grace after real Stellaris interaction
-    int32_t smooth_ms           = 400; // smooth-interact tick pacing window on zoom/pan/system-entry
-    int32_t smooth_tick_ms      = 50;  // min ms between ticks during active zoom/system-entry (20 ticks/s)
+    int32_t fast_hz             = -1;                     // -1 = unthrottled visible; 0 = skip all idle FF; 1..240 = Hz
+    int32_t grace_ms            = 500;                    // native FPS grace after real Stellaris interaction
+    int32_t smooth_ms           = kS6DefaultSmoothHoldMs; // post-interaction hold window (default 150ms)
+    int32_t smooth_tick_ms      = kS6DefaultSmoothBudgetMs; // cumulative sim budget per 16ms frame (default 10ms)
 
-    int64_t qpc_freq                = 10000000;
-    int64_t pace_interval_qpc       = 0;
-    int64_t icon_interval_qpc       = 0;
-    int64_t min_drain_interval_qpc  = 2500000; // 250 ms (4 Hz) minimized D3D11/Gfx drain floor
-    int64_t ff_drain_interval_qpc   = 5000000; // 500 ms (2 Hz) fast_hz==0 D3D11/Gfx drain floor
-    int64_t smooth_window_qpc       = 0;
-    int64_t smooth_sys_window_qpc   = 0;
-    int64_t smooth_tick_interval    = 0;
+    int64_t qpc_freq                     = 10000000;
+    int64_t pace_interval_qpc            = 0;
+    int64_t icon_interval_qpc            = 0;
+    int64_t min_drain_interval_qpc       = 2500000; // 250 ms (4 Hz) minimized D3D11/Gfx drain floor
+    int64_t ff_drain_interval_qpc        = 5000000; // 500 ms (2 Hz) fast_hz==0 D3D11/Gfx drain floor
+    int64_t smooth_window_qpc            = 0;
+    int64_t smooth_sys_window_qpc        = 0;
+    int64_t smooth_tick_interval         = 0;
+    int64_t smooth_tick_budget_qpc       = 0;
+    int64_t smooth_frame_period_qpc      = 0;
+    int64_t smooth_cam_sample_period_qpc = 0;
+    int64_t cam_input_grace_qpc          = 0;
 
     // Original trampolines
     CollectRenderObjectsFn orig_collect_render  = nullptr;
@@ -298,10 +358,26 @@ struct S6RenderRuntime {
     uint64_t               pregate_ttl_tsc        = 3400000ULL; // ~1.0 ms RDTSC fast-path (matches S5A7)
     bool                   pregate_cached_allow   = true;
 
-    // S6R7 smooth-interact state
-    int64_t                smooth_until_qpc       = 0;
-    int64_t                last_tick_qpc          = 0;
-    uint32_t               rendered_since_tick    = 1u;
+    // S6R7 smooth-interact state (cumulative per-frame budget + lock-on/lerp-tail filtering)
+    int64_t                smooth_until_qpc             = 0;
+    int64_t                last_tick_qpc                = 0;
+    uint32_t               rendered_since_tick          = 1u;
+    int64_t                cam_input_until_qpc          = 0;
+    POINT                  last_evt_cursor_pos          = { -99999, -99999 };
+    bool                   evt_cursor_initialized       = false;
+    uint64_t               last_cam_key_poll_ms         = 0;
+    bool                   cached_cam_key_active        = false;
+    bool                   smooth_cam_initialized       = false;
+    int32_t                smooth_last_viewed_sys       = -2;
+    float                  smooth_last_vp[16]           = {};
+    float                  smooth_last_pos[3]           = {};
+    int64_t                smooth_last_sample_qpc       = 0;
+    bool                   smooth_budget_win_active     = false;
+    int64_t                smooth_budget_win_start_qpc  = 0;
+    int64_t                smooth_sim_used_qpc          = 0;
+    uint32_t               smooth_ticks_in_window       = 0u;
+    int64_t                smooth_est_subtick_qpc       = 0;
+    int64_t                smooth_last_day_tick_qpc     = 0;
 
     // Telemetry counters
     uint64_t gui_collect_calls       = 0;
@@ -350,6 +426,7 @@ struct S6RenderRuntime {
     uint64_t native_fps_restores     = 0;
     uint64_t smooth_ticks_deferred   = 0;
     uint64_t smooth_bursts_triggered = 0;
+    uint64_t smooth_lock_suppressed  = 0;
     uint64_t cam_change_events       = 0;
     uint64_t input_active_events     = 0;
     int32_t  diag_last_viewed_sys    = -99;
@@ -1367,6 +1444,33 @@ static bool s6_check_user_input_active() noexcept {
     return false;
 }
 
+static bool s6_check_cam_control_keys() noexcept {
+    if (!g_s6.main_hwnd || GetForegroundWindow() != g_s6.main_hwnd) {
+        g_s6.cached_cam_key_active = false;
+        return false;
+    }
+    const uint64_t now_ms = GetTickCount64();
+    if (g_s6.last_cam_key_poll_ms != 0u && (now_ms - g_s6.last_cam_key_poll_ms) < 16u) {
+        return g_s6.cached_cam_key_active;
+    }
+    g_s6.last_cam_key_poll_ms = now_ms;
+
+    static constexpr int kCamKeys[] = {
+        VK_RBUTTON, VK_MBUTTON,
+        'W', 'A', 'S', 'D', 'Q', 'E',
+        VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT,
+        VK_OEM_PLUS, VK_OEM_MINUS, VK_ADD, VK_SUBTRACT
+    };
+    for (int vk : kCamKeys) {
+        if ((GetAsyncKeyState(vk) & 0x8000) != 0) {
+            g_s6.cached_cam_key_active = true;
+            return true;
+        }
+    }
+    g_s6.cached_cam_key_active = false;
+    return false;
+}
+
 static inline void s6_bump_smooth_interact(int64_t now_qpc, bool is_sys_switch) noexcept {
     if (!g_s6.enable_smooth_interact) return;
     const int64_t target = now_qpc + (is_sys_switch ? g_s6.smooth_sys_window_qpc : g_s6.smooth_window_qpc);
@@ -1399,7 +1503,7 @@ static S6PaceDecision s6_eval_live_pace(int64_t now_qpc) noexcept {
     }
 
     if (in.window_active && in.has_idler && !in.exiting &&
-        (g_s6.fast_hz >= 0 || g_s6.enable_smooth_interact) &&
+        g_s6.fast_hz >= 0 &&
         in.game_paused == 0u && in.game_speed >= 3) {
         in.user_input_active = s6_check_user_input_active();
         if (in.user_input_active) {
@@ -1407,21 +1511,52 @@ static S6PaceDecision s6_eval_live_pace(int64_t now_qpc) noexcept {
         }
     }
 
-    const bool prev_init = g_s6.pace_state.cam_initialized;
-    const bool sys_diff  = prev_init && in.has_idler && (in.viewed_system_id != g_s6.pace_state.last_viewed_sys);
-    const bool cam_diff  = prev_init && in.has_idler &&
-        (s6_float_arr_changed(in.cam_vp,  g_s6.pace_state.last_vp,  16, 1e-3f) ||
-         s6_float_arr_changed(in.cam_pos, g_s6.pace_state.last_pos,  3, 1e-2f));
-    if (cam_diff) {
-        ++g_s6.cam_change_events;
-    }
+    // Trigger S6R7 smooth-interact burst ONLY on real system-switch or perceptible user-driven
+    // camera motion (excluding sub-pixel lerp tail & passive entity lock-on / fleet-follow!).
+    if (g_s6.enable_smooth_interact && in.window_active && in.has_idler && !in.exiting) {
+        const int32_t lock_type = *reinterpret_cast<const int32_t*>(idler + kV462IdlerCamLockTypeOff);
+        const int32_t lock_id   = *reinterpret_cast<const int32_t*>(idler + kV462IdlerCamLockIdOff);
+        const bool cam_locked   = (lock_type != 10 && lock_id != -1);
 
-    // Trigger smooth-interact burst ONLY on real user system-switch or focused camera zoom/pan
-    // (never on plain 1-pixel cursor hover or Spacebar unpause; zero impact on hands-free benchmarks!).
-    if (sys_diff) {
-        s6_bump_smooth_interact(now_qpc, true);
-    } else if (cam_diff && s6_is_window_focused_or_cursor_inside(nullptr)) {
-        s6_bump_smooth_interact(now_qpc, false);
+        if (cam_locked && in.game_paused == 0u && in.game_speed >= 3) {
+            if (s6_check_cam_control_keys()) {
+                const int64_t target = now_qpc + g_s6.cam_input_grace_qpc;
+                if (target > g_s6.cam_input_until_qpc) {
+                    g_s6.cam_input_until_qpc = target;
+                }
+            }
+        }
+        const bool cam_input_active  = (now_qpc < g_s6.cam_input_until_qpc);
+        const bool focused_or_inside = s6_is_window_focused_or_cursor_inside(nullptr);
+        bool is_sys_switch           = false;
+        bool perceptible_cam_moved   = false;
+        bool lock_suppressed         = false;
+
+        if (s6_eval_smooth_cam_trigger(
+                now_qpc,
+                g_s6.smooth_cam_sample_period_qpc,
+                in.viewed_system_id,
+                in.cam_vp,
+                in.cam_pos,
+                focused_or_inside,
+                cam_locked,
+                cam_input_active,
+                &g_s6.smooth_cam_initialized,
+                &g_s6.smooth_last_viewed_sys,
+                g_s6.smooth_last_vp,
+                g_s6.smooth_last_pos,
+                &g_s6.smooth_last_sample_qpc,
+                &is_sys_switch,
+                &perceptible_cam_moved,
+                &lock_suppressed)) {
+            s6_bump_smooth_interact(now_qpc, is_sys_switch);
+        }
+        if (perceptible_cam_moved) {
+            ++g_s6.cam_change_events;
+        }
+        if (lock_suppressed) {
+            ++g_s6.smooth_lock_suppressed;
+        }
     }
 
     const bool was_paced_eligible = (now_qpc >= g_s6.pace_state.input_grace_until_qpc);
@@ -1771,6 +1906,25 @@ void __fastcall detour_gui_handle_input(void* gui, void* mouse, void* arg3, void
         g_s6.pregate_cache_tsc                = 0u;
         g_s6.pregate_cached_allow             = true;
         ++g_s6.handle_input_evt_wakes;
+
+        if (g_s6.enable_smooth_interact) {
+            POINT cur_pt{};
+            const bool got_pt = (GetCursorPos(&cur_pt) != 0);
+            const bool cursor_same =
+                got_pt && g_s6.evt_cursor_initialized &&
+                (cur_pt.x == g_s6.last_evt_cursor_pos.x) &&
+                (cur_pt.y == g_s6.last_evt_cursor_pos.y);
+            if (evt_count > 1 || cursor_same || !g_s6.evt_cursor_initialized || !got_pt) {
+                const int64_t target = now + g_s6.cam_input_grace_qpc;
+                if (target > g_s6.cam_input_until_qpc) {
+                    g_s6.cam_input_until_qpc = target;
+                }
+            }
+            if (got_pt) {
+                g_s6.last_evt_cursor_pos    = cur_pt;
+                g_s6.evt_cursor_initialized = true;
+            }
+        }
     } else if (gui != nullptr) {
         auto* const g = static_cast<uint8_t*>(gui);
         const bool minimized = !s6_read_window_active();
@@ -1913,6 +2067,7 @@ void __fastcall detour_app_update_one_frame(void* app, uint8_t b_outer_loop) {
 // prevent unbounded GPU/staging memory growth during long minimized or fast-forward runs.
 void __fastcall detour_ingame_idler_render(void* idler, uint8_t b_allow_throttle) {
     ++g_s6.outer_renders_seen;
+    mts_poll_periodic_maint();
     const int64_t now = s6_qpc_now();
     const S6PaceDecision dec = s6_eval_live_pace(now);
 
@@ -1950,38 +2105,65 @@ void __fastcall detour_ingame_idler_render(void* idler, uint8_t b_allow_throttle
     ++g_s6.rendered_since_tick;
 }
 
-// S6R7: CInGameIdler::UpdateTickSpeed (0x00a44a00) — smooth interactive zoom/pan/system-entry budget
+// S6R7: CInGameIdler::UpdateTickSpeed (0x00a44a00) — cumulative per-frame simulation budget
 uint8_t __fastcall detour_update_tick_speed(void* idler_p, float dt) {
-    if (g_s6.enable_smooth_interact && idler_p != nullptr) {
-        const int64_t now = s6_qpc_now();
-        if (now < g_s6.smooth_until_qpc) {
-            auto* const idler = static_cast<const uint8_t*>(idler_p);
-            auto* const gs = *reinterpret_cast<const uint8_t* const*>(
-                g_s6.exe_base + s6_render_rva::kGameStatePtr);
-            const int32_t num_players = gs ? *reinterpret_cast<const int32_t*>(gs + 0x24u) : 1;
+    if (!g_s6.enable_smooth_interact || idler_p == nullptr) {
+        return g_s6.orig_update_tick_spd(idler_p, dt);
+    }
 
-            S6SmoothTickInput st{};
-            st.now_qpc             = now;
-            st.smooth_until_qpc    = g_s6.smooth_until_qpc;
-            st.last_tick_qpc       = g_s6.last_tick_qpc;
-            st.min_tick_interval   = g_s6.smooth_tick_interval;
-            st.rendered_since_tick = g_s6.rendered_since_tick;
-            st.is_single_player    = (num_players <= 1);
-            st.window_active       = s6_read_window_active();
-            st.game_paused         = idler[s6_render_rva::kIdlerGamePausedOff];
-            st.game_speed          = *reinterpret_cast<const int32_t*>(idler + s6_render_rva::kIdlerGameSpeedOff);
-            st.in_midtick          = idler[s6_render_rva::kIdlerInMidTickOff];
+    auto* const idler = static_cast<const uint8_t*>(idler_p);
+    auto* const gs = *reinterpret_cast<const uint8_t* const*>(
+        g_s6.exe_base + s6_render_rva::kGameStatePtr);
+    const int32_t  num_players = gs ? *reinterpret_cast<const int32_t*>(gs + 0x24u) : 1;
+    const uint32_t cur_subtick = gs
+        ? static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(gs + kV462GameStateSubTickOff))
+        : 0u;
+    const bool upcoming_is_day_tick = (gs != nullptr) && ((cur_subtick % 10u) == 9u);
 
-            if (s6_should_defer_tick_for_smooth_interact(st)) {
-                ++g_s6.smooth_ticks_deferred;
-                return 0u;
-            }
+    const int64_t t_start = s6_qpc_now();
+    if (t_start < g_s6.smooth_until_qpc) {
+        if (s6_smooth_budget_should_defer(
+                t_start,
+                g_s6.smooth_until_qpc,
+                g_s6.smooth_frame_period_qpc,
+                g_s6.smooth_tick_budget_qpc,
+                (num_players <= 1),
+                s6_read_window_active(),
+                idler[s6_render_rva::kIdlerGamePausedOff],
+                *reinterpret_cast<const int32_t*>(idler + s6_render_rva::kIdlerGameSpeedOff),
+                idler[s6_render_rva::kIdlerInMidTickOff],
+                upcoming_is_day_tick,
+                &g_s6.smooth_budget_win_active,
+                &g_s6.smooth_budget_win_start_qpc,
+                &g_s6.smooth_sim_used_qpc,
+                &g_s6.smooth_ticks_in_window,
+                g_s6.enable_render_pace ? g_s6.rendered_since_tick : 1u,
+                g_s6.smooth_est_subtick_qpc,
+                g_s6.smooth_last_day_tick_qpc)) {
+            ++g_s6.smooth_ticks_deferred;
+            return 0u;
         }
+    } else {
+        g_s6.smooth_budget_win_active = false;
+        g_s6.smooth_sim_used_qpc      = 0;
+        g_s6.smooth_ticks_in_window   = 0u;
     }
 
     const uint8_t ran = g_s6.orig_update_tick_spd(idler_p, dt);
     if (ran != 0u) {
-        g_s6.last_tick_qpc       = s6_qpc_now();
+        const int64_t t_end   = s6_qpc_now();
+        const int64_t tick_dt = (t_end > t_start) ? (t_end - t_start) : 0;
+        s6_smooth_budget_record_tick(
+            t_start,
+            tick_dt,
+            upcoming_is_day_tick,
+            &g_s6.smooth_budget_win_active,
+            &g_s6.smooth_budget_win_start_qpc,
+            &g_s6.smooth_sim_used_qpc,
+            &g_s6.smooth_ticks_in_window,
+            &g_s6.smooth_est_subtick_qpc,
+            &g_s6.smooth_last_day_tick_qpc);
+        g_s6.last_tick_qpc       = t_end;
         g_s6.rendered_since_tick = 0u;
     }
     return ran;
@@ -2745,6 +2927,205 @@ bool s6_should_skip_outer_render(
     return false;
 }
 
+void s6_resolve_smooth_config(int32_t* out_budget_ms, int32_t* out_hold_ms) noexcept {
+    int32_t budget_ms = mts_env_int(L"MTS_RENDER_SMOOTH_TICK_MS", -1);
+    if (budget_ms < 0) {
+        budget_ms = mts_env_int(L"MTS_SMOOTH_INTERACT_TICK_MS", kS6DefaultSmoothBudgetMs);
+    }
+    if (budget_ms < 1)  budget_ms = 1;
+    if (budget_ms > 16) budget_ms = 16;
+
+    int32_t hold_ms = mts_env_int(L"MTS_RENDER_SMOOTH_MS", -1);
+    if (hold_ms < 0) {
+        hold_ms = mts_env_int(L"MTS_SMOOTH_INTERACT_MS", kS6DefaultSmoothHoldMs);
+    }
+    if (hold_ms < 0)    hold_ms = 0;
+    if (hold_ms > 2000) hold_ms = 2000;
+
+    if (out_budget_ms) *out_budget_ms = budget_ms;
+    if (out_hold_ms)   *out_hold_ms   = hold_ms;
+}
+
+bool s6_eval_smooth_cam_trigger(
+    int64_t      now_qpc,
+    int64_t      sample_period_qpc,
+    int32_t      viewed_system_id,
+    const float* cam_vp,
+    const float* cam_pos,
+    bool         focused_or_inside,
+    bool         cam_locked,
+    bool         cam_input_active,
+    bool*        io_initialized,
+    int32_t*     io_last_viewed_sys,
+    float*       io_last_vp,
+    float*       io_last_pos,
+    int64_t*     io_last_sample_qpc,
+    bool*        out_is_sys_switch,
+    bool*        out_perceptible_cam_moved,
+    bool*        out_lock_suppressed) noexcept
+{
+    if (out_is_sys_switch)         *out_is_sys_switch = false;
+    if (out_perceptible_cam_moved) *out_perceptible_cam_moved = false;
+    if (out_lock_suppressed)       *out_lock_suppressed = false;
+    if (!cam_vp || !cam_pos || !io_initialized || !io_last_viewed_sys ||
+        !io_last_vp || !io_last_pos || !io_last_sample_qpc) {
+        return false;
+    }
+
+    if (!*io_initialized) {
+        *io_initialized     = true;
+        *io_last_viewed_sys = viewed_system_id;
+        std::memcpy(io_last_vp,  cam_vp,  16u * sizeof(float));
+        std::memcpy(io_last_pos, cam_pos, 3u * sizeof(float));
+        *io_last_sample_qpc = now_qpc;
+        return false;
+    }
+
+    if (viewed_system_id != *io_last_viewed_sys) {
+        *io_last_viewed_sys = viewed_system_id;
+        std::memcpy(io_last_vp,  cam_vp,  16u * sizeof(float));
+        std::memcpy(io_last_pos, cam_pos, 3u * sizeof(float));
+        *io_last_sample_qpc = now_qpc;
+        if (out_is_sys_switch) *out_is_sys_switch = true;
+        return true;
+    }
+
+    constexpr float kSmoothVpRotEps   = 5e-3f;
+    constexpr float kSmoothVpTransEps = 0.25f;
+    constexpr float kSmoothPosEps     = 0.25f;
+
+    const bool rot_diff   = s6_float_arr_changed(cam_vp,      io_last_vp,      12u, kSmoothVpRotEps);
+    const bool trans_diff = s6_float_arr_changed(cam_vp + 12, io_last_vp + 12, 4u,  kSmoothVpTransEps);
+    const bool pos_diff   = s6_float_arr_changed(cam_pos,     io_last_pos,     3u,  kSmoothPosEps);
+    const bool moved      = rot_diff || trans_diff || pos_diff;
+
+    if (moved) {
+        std::memcpy(io_last_vp,  cam_vp,  16u * sizeof(float));
+        std::memcpy(io_last_pos, cam_pos, 3u * sizeof(float));
+        *io_last_sample_qpc = now_qpc;
+        if (out_perceptible_cam_moved) *out_perceptible_cam_moved = true;
+
+        if (!focused_or_inside) {
+            return false;
+        }
+        if (cam_locked && !cam_input_active && !rot_diff) {
+            if (out_lock_suppressed) *out_lock_suppressed = true;
+            return false;
+        }
+        return true;
+    }
+
+    if (sample_period_qpc <= 0 || now_qpc < *io_last_sample_qpc ||
+        (now_qpc - *io_last_sample_qpc) >= sample_period_qpc) {
+        std::memcpy(io_last_vp,  cam_vp,  16u * sizeof(float));
+        std::memcpy(io_last_pos, cam_pos, 3u * sizeof(float));
+        *io_last_sample_qpc = now_qpc;
+    }
+    return false;
+}
+
+bool s6_smooth_budget_should_defer(
+    int64_t   now_qpc,
+    int64_t   smooth_until_qpc,
+    int64_t   frame_period_qpc,
+    int64_t   sim_budget_qpc,
+    bool      is_single_player,
+    bool      window_active,
+    uint8_t   game_paused,
+    int32_t   game_speed,
+    uint8_t   in_midtick,
+    bool      upcoming_is_day_tick,
+    bool*     io_window_active,
+    int64_t*  io_window_start_qpc,
+    int64_t*  io_sim_used_qpc,
+    uint32_t* io_ticks_in_window,
+    uint32_t  rendered_since_tick,
+    int64_t   est_subtick_qpc,
+    int64_t   last_day_tick_qpc) noexcept
+{
+    if (!is_single_player || !window_active ||
+        game_paused != 0u || game_speed < 3 || in_midtick != 0u) {
+        if (io_window_active)   *io_window_active   = false;
+        if (io_sim_used_qpc)    *io_sim_used_qpc    = 0;
+        if (io_ticks_in_window) *io_ticks_in_window = 0u;
+        return false;
+    }
+    if (now_qpc >= smooth_until_qpc) {
+        if (io_window_active)    *io_window_active    = false;
+        if (io_window_start_qpc) *io_window_start_qpc = 0;
+        if (io_sim_used_qpc)     *io_sim_used_qpc     = 0;
+        if (io_ticks_in_window)  *io_ticks_in_window  = 0u;
+        return false;
+    }
+    if (sim_budget_qpc <= 0 || frame_period_qpc <= 0 ||
+        !io_window_active || !io_window_start_qpc || !io_sim_used_qpc || !io_ticks_in_window) {
+        return false;
+    }
+
+    if (!*io_window_active || now_qpc < *io_window_start_qpc ||
+        (now_qpc - *io_window_start_qpc) >= frame_period_qpc) {
+        *io_window_active    = true;
+        *io_window_start_qpc = now_qpc;
+        *io_sim_used_qpc     = 0;
+        *io_ticks_in_window  = 0u;
+        return false; // Always allow >= 1 tick per frame window!
+    }
+
+    if (*io_ticks_in_window == 0u) {
+        return false;
+    }
+    if (rendered_since_tick == 0u) {
+        return true;
+    }
+    if (*io_sim_used_qpc >= sim_budget_qpc) {
+        return true;
+    }
+    if (upcoming_is_day_tick) {
+        if (*io_sim_used_qpc > 0 && last_day_tick_qpc > 0 &&
+            (*io_sim_used_qpc + last_day_tick_qpc) > sim_budget_qpc) {
+            return true;
+        }
+    } else if (est_subtick_qpc > 0 && (*io_sim_used_qpc + est_subtick_qpc) > sim_budget_qpc) {
+        return true;
+    }
+    return false;
+}
+
+void s6_smooth_budget_record_tick(
+    int64_t   tick_start_qpc,
+    int64_t   tick_dur_qpc,
+    bool      was_day_tick,
+    bool*     io_window_active,
+    int64_t*  io_window_start_qpc,
+    int64_t*  io_sim_used_qpc,
+    uint32_t* io_ticks_in_window,
+    int64_t*  io_est_subtick_qpc,
+    int64_t*  io_last_day_tick_qpc) noexcept
+{
+    const int64_t dur = (tick_dur_qpc > 0) ? tick_dur_qpc : 0;
+    if (io_window_active && io_window_start_qpc && io_sim_used_qpc && io_ticks_in_window) {
+        if (!*io_window_active) {
+            *io_window_active    = true;
+            *io_window_start_qpc = tick_start_qpc;
+            *io_sim_used_qpc     = 0;
+            *io_ticks_in_window  = 0u;
+        }
+        *io_sim_used_qpc += dur;
+        ++(*io_ticks_in_window);
+    }
+    if (was_day_tick) {
+        if (io_last_day_tick_qpc) *io_last_day_tick_qpc = dur;
+    } else if (io_est_subtick_qpc) {
+        if (*io_est_subtick_qpc <= 0) {
+            *io_est_subtick_qpc = dur;
+        } else if (dur < *io_est_subtick_qpc) {
+            *io_est_subtick_qpc = (*io_est_subtick_qpc + dur * 3LL) / 4LL;
+        } else {
+            *io_est_subtick_qpc = (*io_est_subtick_qpc + dur) / 2LL;
+        }
+    }
+}
+
 bool s6_should_defer_tick_for_smooth_interact(const S6SmoothTickInput& in) noexcept {
     if (!in.is_single_player || !in.window_active) return false;
     if (in.game_paused != 0u || in.game_speed < 3 || in.in_midtick != 0u) return false;
@@ -2802,16 +3183,12 @@ OptModuleResult init_opt_s6_render(const MtContext& ctx) {
 
     g_s6.fast_hz        = (fast_hz > 240) ? 240 : fast_hz;
     g_s6.grace_ms       = mts_env_int(L"MTS_RENDER_INPUT_GRACE_MS", 500);
-    g_s6.smooth_ms      = mts_env_int(L"MTS_SMOOTH_INTERACT_MS", 400);
-    g_s6.smooth_tick_ms = mts_env_int(L"MTS_SMOOTH_INTERACT_TICK_MS", 16);
-    if (g_s6.grace_ms < 0)        g_s6.grace_ms = 0;
-    if (g_s6.grace_ms > 2000)     g_s6.grace_ms = 2000;
-    if (g_s6.smooth_ms < 0)       g_s6.smooth_ms = 0;
-    if (g_s6.smooth_ms > 2000)    g_s6.smooth_ms = 2000;
-    if (g_s6.smooth_tick_ms < 10) g_s6.smooth_tick_ms = 10;
-    if (g_s6.smooth_tick_ms > 250) g_s6.smooth_tick_ms = 250;
+    if (g_s6.grace_ms < 0)    g_s6.grace_ms = 0;
+    if (g_s6.grace_ms > 2000) g_s6.grace_ms = 2000;
+    s6_resolve_smooth_config(&g_s6.smooth_tick_ms, &g_s6.smooth_ms);
 
     uint32_t default_thr = (ctx.physical_cores >= 8u) ? 8u : ((ctx.physical_cores >= 4u) ? 4u : 2u);
+    default_thr = mts_cap_helper_pool_threads(default_thr);
     int32_t cfg_thr = mts_env_int(L"MTS_OPT_S6_RENDER_THREADS", static_cast<int>(default_thr));
     if (cfg_thr < 1)  cfg_thr = 1;
     if (cfg_thr > 12) cfg_thr = 12;
@@ -2829,10 +3206,14 @@ OptModuleResult init_opt_s6_render(const MtContext& ctx) {
     g_s6.qpc_freq               = (freq.QuadPart > 0) ? freq.QuadPart : 10000000LL;
     g_s6.min_drain_interval_qpc = g_s6.qpc_freq / 4LL; // 250 ms (4 Hz) minimized GPU/D3D11 drain floor
     g_s6.ff_drain_interval_qpc  = g_s6.qpc_freq / 2LL; // 500 ms (2 Hz) fast_hz==0 GPU/D3D11 drain floor
-    g_s6.pace_state.grace_qpc   = (g_s6.qpc_freq * g_s6.grace_ms) / 1000LL;
-    g_s6.smooth_window_qpc     = (g_s6.qpc_freq * g_s6.smooth_ms) / 1000LL;
-    g_s6.smooth_sys_window_qpc = (g_s6.qpc_freq * (g_s6.smooth_ms + 150)) / 1000LL;
-    g_s6.smooth_tick_interval  = (g_s6.qpc_freq * g_s6.smooth_tick_ms) / 1000LL;
+    g_s6.pace_state.grace_qpc         = (g_s6.qpc_freq * g_s6.grace_ms) / 1000LL;
+    g_s6.smooth_window_qpc            = (g_s6.qpc_freq * g_s6.smooth_ms) / 1000LL;
+    g_s6.smooth_sys_window_qpc        = (g_s6.qpc_freq * (g_s6.smooth_ms + 100)) / 1000LL;
+    g_s6.smooth_tick_interval         = (g_s6.qpc_freq * g_s6.smooth_tick_ms) / 1000LL;
+    g_s6.smooth_tick_budget_qpc       = g_s6.smooth_tick_interval;
+    g_s6.smooth_frame_period_qpc      = (g_s6.qpc_freq * 16000LL) / 1000000LL;
+    g_s6.smooth_cam_sample_period_qpc = (g_s6.qpc_freq * 14000LL) / 1000000LL;
+    g_s6.cam_input_grace_qpc          = (g_s6.qpc_freq * 250LL) / 1000LL;
     if (g_s6.fast_hz > 0) {
         g_s6.pace_interval_qpc = g_s6.qpc_freq / g_s6.fast_hz;
         g_s6.icon_interval_qpc = g_s6.pace_interval_qpc;
@@ -3077,7 +3458,7 @@ OptModuleResult init_opt_s6_render(const MtContext& ctx) {
     std::snprintf(
         res.summary,
         sizeof(res.summary),
-        "gui=%d(tree=%d) cull=%d icons=%d gal=%d input=%d dblclk=%d pace=%d smooth=%d thr=%u fast_hz=%d grace=%dms",
+        "gui=%d(tree=%d) cull=%d icons=%d gal=%d input=%d dblclk=%d pace=%d smooth=%d(%dms/%dms) thr=%u fast_hz=%d grace=%dms",
         g_s6.enable_gui_collect ? 1 : 0,
         g_s6.enable_gui_tree ? 1 : 0,
         g_s6.enable_cull_icons ? 1 : 0,
@@ -3087,6 +3468,8 @@ OptModuleResult init_opt_s6_render(const MtContext& ctx) {
         g_s6.enable_dblclick_cache ? 1 : 0,
         g_s6.enable_render_pace ? 1 : 0,
         g_s6.enable_smooth_interact ? 1 : 0,
+        g_s6.smooth_tick_ms,
+        g_s6.smooth_ms,
         g_s6.pool.total_threads(),
         g_s6.fast_hz,
         g_s6.grace_ms);
@@ -3118,6 +3501,8 @@ void append_opt_s6_render_json(char* buf, size_t buf_cap, size_t* pos) {
         "\"fast_hz\": %d, "
         "\"grace_ms\": %d, "
         "\"smooth_interact\": %s, "
+        "\"smooth_tick_ms\": %d, "
+        "\"smooth_ms\": %d, "
         "\"gui_collect_calls\": %llu, "
         "\"gui_mirror_hits\": %llu, "
         "\"gui_mirror_rebuilds\": %llu, "
@@ -3169,6 +3554,7 @@ void append_opt_s6_render_json(char* buf, size_t buf_cap, size_t* pos) {
         "\"native_fps_restores\": %llu, "
         "\"smooth_ticks_deferred\": %llu, "
         "\"smooth_bursts_triggered\": %llu, "
+        "\"smooth_lock_suppressed\": %llu, "
         "\"hwnd_found\": %d, "
         "\"cam_change_events\": %llu, "
         "\"input_active_events\": %llu, "
@@ -3182,6 +3568,8 @@ void append_opt_s6_render_json(char* buf, size_t buf_cap, size_t* pos) {
         g_s6.fast_hz,
         g_s6.grace_ms,
         g_s6.enable_smooth_interact ? "true" : "false",
+        g_s6.smooth_tick_ms,
+        g_s6.smooth_ms,
         static_cast<unsigned long long>(g_s6.gui_collect_calls),
         static_cast<unsigned long long>(g_s6.sibling_mirrors.hits),
         static_cast<unsigned long long>(g_s6.sibling_mirrors.rebuilds),
@@ -3233,6 +3621,7 @@ void append_opt_s6_render_json(char* buf, size_t buf_cap, size_t* pos) {
         static_cast<unsigned long long>(g_s6.native_fps_restores),
         static_cast<unsigned long long>(g_s6.smooth_ticks_deferred),
         static_cast<unsigned long long>(g_s6.smooth_bursts_triggered),
+        static_cast<unsigned long long>(g_s6.smooth_lock_suppressed),
         g_s6.main_hwnd ? 1 : 0,
         static_cast<unsigned long long>(g_s6.cam_change_events),
         static_cast<unsigned long long>(g_s6.input_active_events),

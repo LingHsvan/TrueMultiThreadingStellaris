@@ -1052,15 +1052,102 @@ void mts_json_appendf(char* buf, size_t buf_cap, size_t* pos, const char* fmt, .
     }
 }
 
-static MidTickPreGateFn g_midtick_pregate_fn = nullptr;
+static MidTickPreGateFn g_midtick_pregate_fn    = nullptr;
+static MidTickPreGateFn g_midtick_s9_pregate_fn = nullptr;
 
 void mts_set_midtick_pregate(MidTickPreGateFn fn) noexcept {
     g_midtick_pregate_fn = fn;
 }
 
+void mts_set_midtick_s9_pregate(MidTickPreGateFn fn) noexcept {
+    g_midtick_s9_pregate_fn = fn;
+}
+
 bool mts_check_midtick_pregate() noexcept {
-    MidTickPreGateFn fn = g_midtick_pregate_fn;
-    return fn ? fn() : true;
+    MidTickPreGateFn fn6 = g_midtick_pregate_fn;
+    if (fn6 && !fn6()) {
+        return false;
+    }
+    MidTickPreGateFn fn9 = g_midtick_s9_pregate_fn;
+    if (fn9 && !fn9()) {
+        return false;
+    }
+    return true;
+}
+
+void mts_get_hook_slab_stats(
+    size_t* out_slab_count,
+    size_t* out_committed_bytes,
+    size_t* out_used_bytes) noexcept
+{
+    AcquireSRWLockShared(&g_hook_lock);
+    const size_t cnt = g_slab_count;
+    size_t committed = 0;
+    size_t used      = 0;
+    for (size_t i = 0; i < cnt; ++i) {
+        committed += g_slabs[i].capacity;
+        used      += g_slabs[i].used;
+    }
+    ReleaseSRWLockShared(&g_hook_lock);
+
+    if (out_slab_count)      *out_slab_count      = cnt;
+    if (out_committed_bytes) *out_committed_bytes = committed;
+    if (out_used_bytes)      *out_used_bytes      = used;
+}
+
+static PeriodicMaintFn   g_periodic_maint_fn      = nullptr;
+static volatile LONG64   g_next_periodic_maint_ms = 0;
+
+void mts_set_periodic_maint_cb(PeriodicMaintFn fn) noexcept {
+    g_periodic_maint_fn = fn;
+    InterlockedExchange64(&g_next_periodic_maint_ms, 0);
+}
+
+void mts_poll_periodic_maint() noexcept {
+    PeriodicMaintFn fn = g_periodic_maint_fn;
+    if (!fn) return;
+    const int64_t now_ms  = static_cast<int64_t>(GetTickCount64());
+    const int64_t next_ms = g_next_periodic_maint_ms;
+    if (now_ms < next_ms) return;
+    if (InterlockedCompareExchange64(&g_next_periodic_maint_ms, now_ms + 1000LL, next_ms) == next_ms) {
+        fn();
+    }
+}
+
+bool mts_is_low_mem_mode_explicit() noexcept {
+    return mts_env_bool(L"MTS_LOW_MEM_MODE", false);
+}
+
+bool mts_is_low_memory_host(uint64_t* out_total_phys_mb) noexcept {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    uint64_t phys_mb = 0;
+    if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > 0) {
+        phys_mb = ms.ullTotalPhys / (1024ULL * 1024ULL);
+    }
+    if (out_total_phys_mb) {
+        *out_total_phys_mb = phys_mb;
+    }
+
+    wchar_t val[32] = {};
+    const DWORD n = GetEnvironmentVariableW(L"MTS_LOW_MEM_MODE", val, static_cast<DWORD>(_countof(val)));
+    if (n > 0 && n < _countof(val)) {
+        if (val[0] == L'1' || val[0] == L'y' || val[0] == L'Y' || val[0] == L't' || val[0] == L'T') {
+            return true;
+        }
+        if (val[0] == L'0' || val[0] == L'n' || val[0] == L'N' || val[0] == L'f' || val[0] == L'F') {
+            return false;
+        }
+    }
+    // Auto-detect <= 18 GiB physical RAM (covers 16 GB desktops & 15.5 GB iGPU/laptop configs).
+    return (phys_mb > 0 && phys_mb <= 18432ULL);
+}
+
+uint32_t mts_cap_helper_pool_threads(uint32_t default_thr) noexcept {
+    if (mts_is_low_mem_mode_explicit() && default_thr > 4u) {
+        return 4u;
+    }
+    return default_thr;
 }
 
 } // namespace mts

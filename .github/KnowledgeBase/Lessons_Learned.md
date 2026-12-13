@@ -17,6 +17,7 @@
 - Trigger `S6R7` smooth-interaction tick budgeting only on active camera zoom/pan or galaxy/system transitions [1]
 - Shield the Main Thread from stealing `sorted_arr[0]` under LPT during interactive `tpt==1` `MidTickRender` windows [1]
 - Offset detours `+5` past `test rcx, rcx; je short` prologues when `.pdata` encloses the post-check instruction [1]
+- Demand-commit `mimalloc` v2.2.7 `32 MiB` segments (`eager_commit=0`, `purge_decommits=1`, `abandoned_page_purge=1`) and keep static PE `.tls` `< 8 KB/thread` [1]
 
 # Refinements
 
@@ -79,3 +80,7 @@ Under pure Longest-Processing-Time-First (LPT) sorting (`sorted_arr[0]` = heavie
 ## Offset detours `+5` past `test rcx, rcx; je short` prologues when `.pdata` encloses the post-check instruction
 
 Static UCRT `_free_base` (`0x02220cdc` in v4.6.2; `0x01c83a20` in v3.14) starts with `48 85 C9 74 37` (`test rcx, rcx; je short +0x37`), which triggers `HookStatus::ShortBranchInPrologue` if hooked at `+0`. Verify the 5-byte null-check prefix at `+0` and install the detour at `+5` (`push rbx; sub rsp, 0x20`), keeping fast inline `free(nullptr)` untouched while maintaining `.pdata` unwind coverage and clean 5-byte stolen prologues.
+
+## Demand-commit `mimalloc` v2.2.7 `32 MiB` segments (`eager_commit=0`, `purge_decommits=1`, `abandoned_page_purge=1`) and keep static PE `.tls` `< 8 KB/thread`
+
+In `mt/src/opt_allocator.cpp` and `mt/src/v314/opt_v314_allocator.cpp` (Issue `#11`), `mimalloc` v2.2.7 uses `32 MiB` per-thread segments on 64-bit (`MI_SEGMENT_SIZE = 32 MiB`). Setting `eager_commit=1` (`eager_commit_delay=0`) across `135+` game, PhysFS mod-loader, and helper threads pre-committed `4.3–5.8+ GB` of untouched `MEM_COMMIT` pages while `WorkingSet` stayed `~4.4 GB`, and `purge_decommits=0` (`MEM_RESET`) + `abandoned_page_purge=0` + `arena_purge_mult=10` kept transient multi-GB Workshop mod-loading allocations permanently billed against the Windows Commit Limit until `gfx_dx11.cpp:678` raised `0xE0D11001` (Windows Event 2004) on 16 GB RAM machines. Always configure `mimalloc` with `eager_commit=0`, `arena_eager_commit=0`, `purge_decommits=1` (`MEM_DECOMMIT`), `abandoned_page_purge=1`, and `arena_purge_mult=1` (never enable `mimalloc` v2.2.7's experimental `target_segments_per_thread` or `abandoned_reclaim_on_free`, which trigger unsafe cross-segment `mi_segment_force_abandon` during heavy multi-threaded loading), and allocate large per-thread scratch tables lazily via `std::unique_ptr` instead of static `thread_local` structs (which `ntdll!LdrpAllocateTls` eagerly commits for every audio/driver/OS thread in the process).
