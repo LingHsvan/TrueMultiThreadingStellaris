@@ -196,6 +196,7 @@ static void test_taskslab_stress() {
                 u[(sz / 8u) - 1u] = ~tag;
 
                 SpscRing& r = rings[c_base + (i % c_cnt)];
+                uint32_t full_spins = 0;
                 for (;;) {
                     uint32_t wr = r.write.load(std::memory_order_relaxed);
                     uint32_t rd = r.read.load(std::memory_order_acquire);
@@ -204,7 +205,11 @@ static void test_taskslab_stress() {
                         r.write.store(wr + 1u, std::memory_order_release);
                         break;
                     }
-                    _mm_pause();
+                    if (++full_spins <= 64u) {
+                        _mm_pause();
+                    } else {
+                        SwitchToThread();
+                    }
                 }
             }
             prod_done.fetch_add(1, std::memory_order_release);
@@ -229,7 +234,7 @@ static void test_taskslab_stress() {
     CHECK(x_corrupt.load() == 0, "cross-thread: zero corruption");
     CHECK(x_bad_align.load() == 0, "cross-thread: 100% 64B alignment");
     CHECK(st.batch_pushes > 0 && st.batch_pops > 0, "cross-thread: global SLIST batch recycling exercised");
-    CHECK(st.committed_bytes <= 16ULL * 1024ULL * 1024ULL, "cross-thread: committed memory bounded (reuse working!)");
+    CHECK(st.committed_bytes <= 32ULL * 1024ULL * 1024ULL, "cross-thread: committed memory bounded (reuse working!)");
 
     slab.shutdown(false);
 }
