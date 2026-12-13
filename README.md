@@ -10,8 +10,8 @@ Plug-and-play universal single-binary C++20 runtime performance & multi-threadin
 
 > [!IMPORTANT]
 > **Platform & Game-Version Support Matrix (`v1.2.0`)**:
-> - **Windows x64 (`version.dll` + `stellaris_mt.ini`)**: Universal single binary supporting **both Stellaris v4.6.2 (`9281`)** (20 modules, 205 verified sites) **and Stellaris v3.14.1592653 (`b9c5`)** (9 modules, 102 verified sites).
-> - **macOS Apple Silicon `arm64` (`libstellaris_mt.dylib`, built from source)**: **Exclusively targets Stellaris v4.6.2 (`9281`)** (`LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`, 6 Apple Silicon modules, 75 ARM64 hooks). **Stellaris v3.14 and Intel x86_64 Macs are NOT supported on macOS** (unrecognized binaries pass through cleanly with `0` hooks).
+> - **Windows x64 (`stellaris_mt_universal_win64.zip` -> `version.dll` + `stellaris_mt.ini`)**: Universal single binary supporting **both Stellaris v4.6.2 (`9281`)** (20 modules, 205 verified sites) **and Stellaris v3.14.1592653 (`b9c5`)** (9 modules, 102 verified sites).
+> - **macOS Apple Silicon `arm64` (`stellaris_mt_v462_macos_arm64.zip` -> `libstellaris_mt.dylib`)**: **Exclusively targets Stellaris v4.6.2 (`9281`)** (`LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`, 6 Apple Silicon modules, 75 ARM64 hooks). **Stellaris v3.14 and Intel x86_64 Macs are NOT supported on macOS** (unrecognized binaries pass through cleanly with `0` hooks).
 
 > [!NOTE]
 > **Disclaimer**: This is an **unofficial, free, non-commercial, open-source** research & performance optimization project. It is **not affiliated with, endorsed by, or supported by Paradox Interactive**. It contains **zero** Paradox game assets, does not unlock DLCs, does not bypass DRM, and modifies no game files on disk. Every hook enforces strict x64 machine-code signature checks and safely refuses to patch on unsupported game versions.
@@ -178,16 +178,19 @@ powershell -ExecutionPolicy Bypass -File .github\Scripts\run_windows_test_matrix
 powershell -ExecutionPolicy Bypass -File .github\Scripts\verify_static.ps1
 ```
 
-### Build From Source (macOS Apple Silicon `arm64` — Stellaris v4.6.2 `9281` ONLY)
+### Install or Build From Source (macOS Apple Silicon `arm64` — Stellaris v4.6.2 `9281` ONLY)
 
-> **Scope Note**: The macOS Apple Silicon (`arm64`) port (`libstellaris_mt.dylib`, `mt/src/macos/`) **exclusively supports Stellaris v4.6.2 (`9281`, Mach-O `LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`)**. Stellaris v3.14 and Intel x86_64 Macs are not supported on macOS.
+> **Scope Note**: The macOS Apple Silicon (`arm64`) package (`stellaris_mt_v462_macos_arm64.zip` / `libstellaris_mt.dylib`) **exclusively supports Stellaris v4.6.2 (`9281`, Mach-O `LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`)**. Stellaris v3.14 and Intel x86_64 Macs are not supported on macOS.
 
-Requirements: Apple Silicon Mac (M1 / M2 / M3 / M4) with Xcode Command Line Tools (`clang++`).
-
-```bash
-bash mt/build_macos.sh --test     # Builds mt/build_macos/libstellaris_mt.dylib & runs all 6 arm64 test suites
-bash mt/dist/install_macos.sh     # Installs libstellaris_mt.dylib + stellaris_mt.ini & generates launcher helper
-```
+- **Prebuilt Release Zip (No Xcode Required)**: Download **`stellaris_mt_v462_macos_arm64.zip`** from [**GitHub Releases**](https://github.com/tom63001/TrueMultiThreadingStellaris/releases/latest), unzip it, open Terminal in the extracted folder, and run:
+  ```bash
+  xattr -cr . && bash ./install_macos.sh
+  ```
+- **Build From Source** (Apple Silicon Mac + Xcode Command Line Tools `clang++`):
+  ```bash
+  bash mt/build_macos.sh --test     # Builds mt/build_macos/libstellaris_mt.dylib & runs all 6 arm64 test suites
+  bash mt/dist/install_macos.sh     # Installs libstellaris_mt.dylib + stellaris_mt.ini & generates launcher helper
+  ```
 
 ---
 

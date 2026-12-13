@@ -175,8 +175,10 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 mkdir -p "$INSTALL_DIR"
-cp -f "$DYLIB_SRC" "$DEST_DYLIB"
-cp -f "$LAUNCHER_SRC" "$DEST_CMD"
+# Remove existing Mach-O vnode before copying to prevent APFS ubc_cs_blob code-signature cache invalidation on upgrade
+rm -f "$DEST_DYLIB" "$DEST_CMD"
+cp "$DYLIB_SRC" "$DEST_DYLIB"
+cp "$LAUNCHER_SRC" "$DEST_CMD"
 chmod 755 "$DEST_DYLIB" "$DEST_CMD"
 
 if [[ ! -f "$DEST_INI" || "$FORCE_INI" -eq 1 ]]; then
@@ -191,6 +193,7 @@ xattr -d com.apple.quarantine "$DEST_DYLIB" "$DEST_CMD" "$DEST_INI" 2>/dev/null 
 
 echo ""
 echo "=== TrueMultiThreadingStellaris Installed (Zero Game Files Modified) ==="
+echo "  Target Scope   : Stellaris v4.6.2 (9281) Apple Silicon arm64 ONLY"
 echo "  Install Dir    : ${INSTALL_DIR}"
 echo "  Dylib          : ${DEST_DYLIB}"
 echo "  Config         : ${DEST_INI}"
@@ -204,4 +207,4 @@ echo ""
 echo "Option B — Launch directly (auto-sets DYLD_INSERT_LIBRARIES, -threads=${P_CORES}, and -NSAppSleepDisabled YES):"
 echo "  open \"${DEST_CMD}\""
 echo ""
-echo "Uninstall anytime: ./mt/dist/install_macos.sh --uninstall"
+echo "Uninstall anytime: bash \"$0\" --uninstall"

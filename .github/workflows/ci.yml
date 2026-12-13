@@ -71,3 +71,24 @@ jobs:
         shell: bash
         run: |
           bash mt/build_macos.sh --test
+
+      - name: Package macOS arm64 release candidate bundle (Stellaris v4.6.2 / 9281 ONLY)
+        shell: bash
+        run: |
+          bash .github/Scripts/package_macos_release.sh \
+            --repo-root "$PWD" \
+            --dylib "$PWD/mt/build_macos/libstellaris_mt.dylib" \
+            --out-dir "${RUNNER_TEMP}/candidate_macos_arm64" \
+            --commit-sha "${GITHUB_SHA}"
+
+      - name: Upload macOS arm64 release candidate artifact (v4.6.2 / 9281 ONLY)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stellaris-mt-candidate-macos-arm64
+          path: |
+            ${{ runner.temp }}/candidate_macos_arm64/stellaris_mt_v462_macos_arm64.zip
+            ${{ runner.temp }}/candidate_macos_arm64/libstellaris_mt.dylib
+            ${{ runner.temp }}/candidate_macos_arm64/SHA256SUMS_MACOS.txt
+            ${{ runner.temp }}/candidate_macos_arm64/CANDIDATE_MANIFEST_MACOS.json
+          if-no-files-found: error
+          retention-days: 30

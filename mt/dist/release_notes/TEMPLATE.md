@@ -28,4 +28,6 @@ Plug-and-play universal single-binary C++20 runtime performance & multi-threadin
 ```text
 __DLL_SHA256__  version.dll
 __ZIP_SHA256__  stellaris_mt_universal_win64.zip
+__MACOS_DYLIB_SHA256__  libstellaris_mt.dylib
+__MACOS_ZIP_SHA256__  stellaris_mt_v462_macos_arm64.zip
 ```

@@ -10,8 +10,8 @@
 
 > [!IMPORTANT]
 > **平台与游戏版本适配范围（`v1.2.0`）**：
-> - **Windows x64（`version.dll` + `stellaris_mt.ini`）**：单文件通用支持 **Stellaris v4.6.2（`9281`）**（20 个模块、205 个已验证位点）与 **Stellaris v3.14.1592653（`b9c5`）**（9 个模块、102 个已验证位点）。
-> - **macOS Apple Silicon `arm64`（`libstellaris_mt.dylib`，源码编译）**：**仅针对并支持 Stellaris v4.6.2（`9281`）**（校验 Mach-O `LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`，6 个模块、75 个 ARM64 位点）。**macOS 端不支持 v3.14 及 Intel Mac**（遇到未适配二进制自动 0 Hook 安全直通）。
+> - **Windows x64（`stellaris_mt_universal_win64.zip` -> `version.dll` + `stellaris_mt.ini`）**：单文件通用支持 **Stellaris v4.6.2（`9281`）**（20 个模块、205 个已验证位点）与 **Stellaris v3.14.1592653（`b9c5`）**（9 个模块、102 个已验证位点）。
+> - **macOS Apple Silicon `arm64`（`stellaris_mt_v462_macos_arm64.zip` -> `libstellaris_mt.dylib`）**：**仅针对并支持 Stellaris v4.6.2（`9281`）**（校验 Mach-O `LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`，6 个模块、75 个 ARM64 位点）。**macOS 端不支持 v3.14 及 Intel Mac**（遇到未适配二进制自动 0 Hook 安全直通）。
 
 > [!NOTE]
 > **免责声明**：本项目为**非官方、免费、非商业、开源**的性能研究与底层优化项目，**与 Paradox Interactive 无任何隶属、背书或官方支持关系**。项目**不包含任何** Paradox 游戏资源，不解锁 DLC，不绕过 DRM，也不修改磁盘上的任何游戏原始文件。所有 Hook 与补丁在安装前均执行严格的 x64 机器码特征校验，在不支持的游戏版本上会自动安全跳过，不会强行写入内存。
@@ -178,16 +178,19 @@ powershell -ExecutionPolicy Bypass -File .github\Scripts\run_windows_test_matrix
 powershell -ExecutionPolicy Bypass -File .github\Scripts\verify_static.ps1
 ```
 
-### 从源码编译（macOS Apple Silicon `arm64` —— 仅针对 Stellaris v4.6.2 `9281`）
+### 安装或从源码编译（macOS Apple Silicon `arm64` —— 仅针对 Stellaris v4.6.2 `9281`）
 
-> **版本范围说明**：macOS Apple Silicon（`arm64`）移植版（`libstellaris_mt.dylib`，位于 `mt/src/macos/`）**仅针对并支持 Stellaris v4.6.2（校验和 `9281`，Mach-O `LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`）**，不支持 v3.14 及 Intel Mac。
+> **版本范围说明**：macOS Apple Silicon（`arm64`）预编译包（`stellaris_mt_v462_macos_arm64.zip` / `libstellaris_mt.dylib`）**仅针对并支持 Stellaris v4.6.2（校验和 `9281`，Mach-O `LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`）**，不支持 v3.14 及 Intel Mac。
 
-编译环境要求：Apple Silicon Mac（M1 / M2 / M3 / M4 系列）及 Xcode Command Line Tools（`clang++`）。
-
-```bash
-bash mt/build_macos.sh --test     # 编译 mt/build_macos/libstellaris_mt.dylib 并运行全部 6 套 arm64 测试
-bash mt/dist/install_macos.sh     # 一键部署 libstellaris_mt.dylib + stellaris_mt.ini 并生成免重签启动脚本
-```
+- **预编译包直接安装（无需安装 Xcode）**：从 [**GitHub Releases**](https://github.com/tom63001/TrueMultiThreadingStellaris/releases/latest) 下载 **`stellaris_mt_v462_macos_arm64.zip`** 并解压，在解压目录打开终端执行：
+  ```bash
+  xattr -cr . && bash ./install_macos.sh
+  ```
+- **从源码编译**（Apple Silicon Mac + Xcode Command Line Tools `clang++`）：
+  ```bash
+  bash mt/build_macos.sh --test     # 编译 mt/build_macos/libstellaris_mt.dylib 并运行全部 6 套 arm64 测试
+  bash mt/dist/install_macos.sh     # 一键部署 libstellaris_mt.dylib + stellaris_mt.ini 并生成免重签启动脚本
+  ```
 
 ---
 

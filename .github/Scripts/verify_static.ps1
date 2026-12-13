@@ -146,9 +146,13 @@ foreach ($relBat in @("build.bat", "mt\build.bat")) {
     }
 }
 
-foreach ($shFile in @(Get-ChildItem -LiteralPath $mtRoot -Filter "*.sh" -File -ErrorAction SilentlyContinue)) {
-    if (-not (Test-ShLfOnly $shFile.FullName)) {
-        $failures++
+foreach ($shDir in @($mtRoot, (Join-Path $mtRoot "dist"), (Join-Path $repoRoot ".github\Scripts"))) {
+    foreach ($pat in @("*.sh", "*.command")) {
+        foreach ($shFile in @(Get-ChildItem -LiteralPath $shDir -Filter $pat -File -ErrorAction SilentlyContinue)) {
+            if (-not (Test-ShLfOnly $shFile.FullName)) {
+                $failures++
+            }
+        }
     }
 }
 

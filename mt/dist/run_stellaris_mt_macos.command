@@ -189,5 +189,6 @@ if [[ ${#PASS_ARGS[@]} -gt 0 ]]; then
 fi
 
 cd "$GAME_DIR"
+xattr -d com.apple.quarantine "$DYLIB_PATH" 2>/dev/null || true
 export DYLD_INSERT_LIBRARIES="$DYLIB_PATH"
 exec "$STELLARIS_BIN" "${LAUNCH_ARGS[@]}"
