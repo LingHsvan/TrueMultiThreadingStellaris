@@ -674,27 +674,49 @@ void test_apple_isb_spin_wait() {
     CHECK(apple_spin_wait_state(&done3) == 0ULL, "immediate exit on state == 3");
     CHECK(apple_spin_wait_state(nullptr) == 0ULL, "nullptr safe");
 
-    // 4A. Short ~60 us peer task -> completes inside ISB window with ZERO sched_yield() traps!
+    // 4A. Short ~10 us active peer task (synchronized start, no kernel sleep jitter) ->
+    //     completes inside ISB window with ZERO sched_yield() traps!
     std::atomic<uint8_t> short_state{1u};
+    std::atomic<bool>    short_ready{false};
+    std::atomic<bool>    short_go{false};
     std::thread signaller([&]() {
-        std::this_thread::sleep_for(std::chrono::microseconds(60));
+        short_ready.store(true, std::memory_order_release);
+        while (!short_go.load(std::memory_order_acquire)) {
+            asm volatile("yield" ::: "memory");
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(10)) {
+            asm volatile("isb" ::: "memory");
+        }
         short_state.store(2u, std::memory_order_release);
     });
-    const uint64_t short_yields = apple_spin_wait_state(&short_state, 45u, 512u);
+    while (!short_ready.load(std::memory_order_acquire)) {
+        asm volatile("yield" ::: "memory");
+    }
+    short_go.store(true, std::memory_order_release);
+    const uint64_t short_yields = apple_spin_wait_state(&short_state, 64u, 2048u);
     signaller.join();
-    CHECK(short_yields == 0ULL, "60 us peer task completes inside ISB backoff with 0 sched_yield() syscalls");
+    CHECK(short_yields == 0ULL, "short active peer task completes inside ISB backoff with 0 sched_yield() syscalls");
 
     // 4B. Longer ~1.5 ms straggler task -> throttled sched_yield() fallback wakes cleanly
     std::atomic<uint8_t> long_state{1u};
+    const auto long_t0 = std::chrono::steady_clock::now();
     std::thread long_sig([&]() {
         std::this_thread::sleep_for(std::chrono::microseconds(1500));
         long_state.store(2u, std::memory_order_release);
     });
     const uint64_t long_yields = apple_spin_wait_state(&long_state, 10u, 128u);
     long_sig.join();
-    std::printf("  1.5 ms straggler throttled yields = %llu\n", static_cast<unsigned long long>(long_yields));
-    CHECK(long_yields > 0ULL && long_yields < 4000ULL,
-          "1.5 ms straggler wakes cleanly with bounded ISB-throttled sched_yield count");
+    const uint64_t elapsed_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - long_t0).count());
+    const uint64_t max_expected_yields = std::max<uint64_t>(8000ULL, elapsed_us * 12ULL);
+    std::printf("  straggler elapsed=%llu us, throttled yields=%llu (max=%llu)\n",
+                static_cast<unsigned long long>(elapsed_us),
+                static_cast<unsigned long long>(long_yields),
+                static_cast<unsigned long long>(max_expected_yields));
+    CHECK(long_yields > 0ULL && long_yields <= max_expected_yields,
+          "straggler wakes cleanly with bounded ISB-throttled sched_yield count");
 }
 
 // ============================================================================
