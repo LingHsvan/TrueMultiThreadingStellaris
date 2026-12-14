@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -18,6 +19,11 @@
 #include <thread>
 #include <tuple>
 #include <vector>
+
+#ifdef __APPLE__
+#include <mach-o/fat.h>
+#include <mach-o/loader.h>
+#endif
 
 namespace {
 
@@ -173,7 +179,86 @@ void test1_pe_signatures() {
         check_cond(ok_cmp, entries[i].name);
     }
 }
-#endif // _WIN32
+#elif defined(__APPLE__)
+void test1_macho_signatures() {
+    std::printf("[Test 1] Verifying 7 opt_ai_macos 16-byte prologues, 4B alignment, non-overlap & 128B cacheline...\n");
+    check_cond(alignof(mts::AiThreadCache) == 128u, "AiThreadCache aligned to 128B Apple Silicon cacheline");
+    check_cond(sizeof(mts::AiDistResult) == 16u, "AiDistResult is 16 bytes (AAPCS64 x0/x1 value return)");
+
+    const mts::AiHookVerifyEntry* entries = nullptr;
+    const size_t count = mts::get_ai_verify_table(&entries);
+    check_cond(count == 7u && entries != nullptr, "kAiVerifyTable has 7 entries");
+
+    bool aligned_ok = true;
+    bool overlap_ok = true;
+    for (size_t i = 0; i < count; ++i) {
+        if ((entries[i].rva & 3u) != 0u || entries[i].len != 16u) {
+            aligned_ok = false;
+        }
+        for (size_t j = i + 1u; j < count; ++j) {
+            const uint32_t a0 = entries[i].rva;
+            const uint32_t a1 = a0 + static_cast<uint32_t>(entries[i].len);
+            const uint32_t b0 = entries[j].rva;
+            const uint32_t b1 = b0 + static_cast<uint32_t>(entries[j].len);
+            if (a0 < b1 && b0 < a1) {
+                overlap_ok = false;
+            }
+        }
+    }
+    check_cond(aligned_ok, "all 7 AI RVAs 4B aligned with 16B signature");
+    check_cond(overlap_ok, "zero RVA overlap across all 7 AI hook sites");
+
+    std::string bin_path;
+    if (const char* env_bin = std::getenv("MTS_TEST_STELLARIS_BIN"); env_bin && env_bin[0] != '\0') {
+        bin_path = env_bin;
+    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        bin_path = std::string(home) +
+            "/Library/Application Support/Steam/steamapps/common/Stellaris/stellaris.app/Contents/MacOS/stellaris.orig";
+    }
+
+    std::ifstream f;
+    if (!bin_path.empty()) {
+        f.open(bin_path, std::ios::binary);
+    }
+    if (!f) {
+        std::printf("  [SKIP] stellaris.orig not found on disk\n");
+        return;
+    }
+
+    uint64_t slice_off = 0;
+    uint32_t magic = 0;
+    f.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    f.seekg(0, std::ios::beg);
+    auto bswap32 = [](uint32_t v) -> uint32_t {
+        return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
+    };
+    if (bswap32(magic) == FAT_MAGIC) {
+        struct fat_header fh{};
+        f.read(reinterpret_cast<char*>(&fh), sizeof(fh));
+        const uint32_t nfat = bswap32(fh.nfat_arch);
+        for (uint32_t i = 0; i < nfat; ++i) {
+            struct fat_arch fa{};
+            f.read(reinterpret_cast<char*>(&fa), sizeof(fa));
+            if (static_cast<cpu_type_t>(bswap32(static_cast<uint32_t>(fa.cputype))) == CPU_TYPE_ARM64) {
+                slice_off = bswap32(fa.offset);
+                break;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t actual[16] = {};
+        f.clear();
+        f.seekg(static_cast<std::streamoff>(slice_off + entries[i].rva), std::ios::beg);
+        f.read(reinterpret_cast<char*>(actual), 16);
+        const bool ok_cmp = static_cast<bool>(f) && (std::memcmp(actual, entries[i].expected_bytes, 16) == 0);
+        if (!ok_cmp) {
+            std::printf("  [FAIL] Mach-O sig mismatch for %s @ 0x%08x\n", entries[i].name, entries[i].rva);
+        }
+        check_cond(ok_cmp, entries[i].name);
+    }
+}
+#endif // _WIN32 / __APPLE__
 
 void test2_fixed_point_costs() {
     std::printf("[Test 2] Verifying exact 0x00854040 hyperlane & bypass cost arithmetic...\n");
@@ -839,7 +924,7 @@ void test7_lpt_tpt1_verify_and_json() {
     check_cond(mts::parse_ai_verify_limit(L"all") == UINT64_MAX, "verify all");
     check_cond(mts::parse_ai_verify_limit(L"500") == 500u, "verify 500");
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     const mts::AiStatsSnapshot st = mts::get_opt_ai_stats();
     check_cond(!st.enabled && !st.installed, "default uninitialized get_opt_ai_stats()");
 
@@ -856,6 +941,8 @@ int main() {
     std::printf("=== MultiThreadStellaris Stage 3B opt_ai (Sparse CSR + Hybrid Bidir/Resumable) Unit & Perf Tests ===\n");
 #ifdef _WIN32
     test1_pe_signatures();
+#elif defined(__APPLE__)
+    test1_macho_signatures();
 #endif
     test2_fixed_point_costs();
     test3_adversarial_tiebreak_and_exhaustive_120();

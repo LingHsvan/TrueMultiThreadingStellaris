@@ -321,7 +321,7 @@ struct AiResumableSlotMeta {
 #pragma warning(push)
 #pragma warning(disable: 4324)
 #endif
-struct alignas(64) AiThreadCache {
+struct alignas(MTS_CACHELINE_SIZE) AiThreadCache {
     static constexpr size_t kResumableSlots = 8u;
     static constexpr size_t kTagSets        = 8u;
     static constexpr size_t kTagWays        = 4u; // 8 x 4 = 32-entry recent-anchor tag filter per direction
