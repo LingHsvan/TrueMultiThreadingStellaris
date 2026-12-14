@@ -60,7 +60,7 @@ Follow these documents strictly when working in their domain:
 ### Architecture & Post-Mortem Knowledge Base (`REPO-ROOT/.github/KnowledgeBase/`)
 - **Knowledge Base Entry & Internal API Selection**:
   - `REPO-ROOT/.github/KnowledgeBase/Index.md`
-- **Universal Dual-Target Architecture (`V462_9281` 11 Modules + `V314_B9C5` 9 Modules)**:
+- **Universal Dual-Target Architecture (`V462_9281` 16 Top-Level Modules / 25 Optimization Submodules, 205 Verified Sites + `V314_B9C5` 9 Modules, 102 Verified Sites; macOS `arm64` `V462_9281` 6 Modules, 75 Verified Sites)**:
   - `REPO-ROOT/.github/KnowledgeBase/KB_Architecture_UniversalDualTarget.md`
 - **Clausewitz Tick Model (`1 day = 10 ticks`), Sparse `CEntityPool` Handles, `/GA` vs Dynamic PE TLS & `MidTickRender`**:
   - `REPO-ROOT/.github/KnowledgeBase/KB_Clausewitz_TickAndTlsModel.md`

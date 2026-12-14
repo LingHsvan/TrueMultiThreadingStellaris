@@ -6,12 +6,12 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Plug-and-play universal single-binary C++20 runtime performance & multi-threading optimizer for **Stellaris v4.6.2 "Corona Borealis" (checksum `9281`)** and **Stellaris v3.14.1592653 "Circinus" (checksum `b9c5`)** on **Windows x64** (`version.dll` + `stellaris_mt.ini`), plus a native **macOS Apple Silicon (`arm64`)** Mach-O source port (`libstellaris_mt.dylib`, **exclusively for Stellaris v4.6.2 `9281`**) — zero gameplay rule cuts, unchanged vanilla checksums (`9281` / `b9c5`), and **100% bit-exact operator equivalence verified by 150M+ live shadow checks & 30-day SHA-256 gamestate parity**.
+Plug-and-play universal single-binary C++20 runtime performance & multi-threading optimizer for **Stellaris v4.6.2 "Corona Borealis" (checksum `9281`)** and **Stellaris v3.14.1592653 "Circinus" (checksum `b9c5`)** on **Windows x64** (`version.dll` + `stellaris_mt.ini`), plus a native **macOS Apple Silicon (`arm64`)** Mach-O port (`libstellaris_mt.dylib`, **exclusively for Stellaris v4.6.2 `9281`**) — zero gameplay rule cuts, unchanged vanilla checksums (`9281` / `b9c5`), and **100% bit-exact operator equivalence verified by 150M+ live shadow checks, 30-day SHA-256 gamestate parity & cross-OS/cross-ISA `-deepsyncscan` multiplayer**.
 
 > [!IMPORTANT]
 > **Platform & Game-Version Support Matrix (`v1.2.0`)**:
-> - **Windows x64 (`stellaris_mt_universal_win64.zip` -> `version.dll` + `stellaris_mt.ini`)**: Universal single binary supporting **both Stellaris v4.6.2 (`9281`)** (20 modules, 205 verified sites) **and Stellaris v3.14.1592653 (`b9c5`)** (9 modules, 102 verified sites).
-> - **macOS Apple Silicon `arm64` (`stellaris_mt_v462_macos_arm64.zip` -> `libstellaris_mt.dylib`)**: **Exclusively targets Stellaris v4.6.2 (`9281`)** (`LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`, 6 Apple Silicon modules, 75 ARM64 hooks). **Stellaris v3.14 and Intel x86_64 Macs are NOT supported on macOS** (unrecognized binaries pass through cleanly with `0` hooks).
+> - **Windows x64 (`stellaris_mt_universal_win64.zip` -> `version.dll` + `stellaris_mt.ini`)**: Universal single binary supporting **both Stellaris v4.6.2 (`9281`)** (**16 top-level modules** [25 optimization submodules, 205 verified sites]) **and Stellaris v3.14.1592653 (`b9c5`)** (**9 modules**, 102 verified sites).
+> - **macOS Apple Silicon `arm64` (`stellaris_mt_v462_macos_arm64.zip` -> `libstellaris_mt.dylib`)**: **Exclusively targets Stellaris v4.6.2 (`9281`)** (`LC_UUID = 7187791D-5227-3B7C-A4D1-E39760ED1DA2`, **6 modules**, 75 verified sites). **Stellaris v3.14 and Intel x86_64 Macs are NOT supported on macOS** (unrecognized binaries pass through cleanly with `0` hooks).
 
 > [!NOTE]
 > **Disclaimer**: This is an **unofficial, free, non-commercial, open-source** research & performance optimization project. It is **not affiliated with, endorsed by, or supported by Paradox Interactive**. It contains **zero** Paradox game assets, does not unlock DLCs, does not bypass DRM, and modifies no game files on disk. Every hook enforces strict x64 machine-code signature checks and safely refuses to patch on unsupported game versions.
@@ -63,7 +63,7 @@ Stellaris **v4.6.2 (`9281`)**, 5,000-star mega-galaxy (`4,969` star systems, `52
 | **3D Battle View (`sys=125`) — 10-Day Sim Time** | `142.67 s` (`14.27 s/d`) | `276.02 s` (`27.60 s/d`) | **`71.00 s` (`7.10 s/d`)** | **`2.01×` vs Vanilla / `3.89×` vs `v1.0.0`** |
 | **3D Battle View (`sys=125`) — Peak RAM / Commit** | `5,699` / `8,549 MB` | `7,689` / `13,465 MB` | **`5,783` / `9,548 MB`** | **`-1.91 GB` RAM / `-3.92 GB` Commit vs `v1.0.0`** |
 
-### 4. Real-World 100-Year Modded Playthrough — Stellaris v4.6.1 (`25d2`, 10 Heavy Mods)
+### 4. Historical 100-Year Modded Endurance Benchmark — Stellaris v4.6.1 (`25d2` Historical Baseline, 10 Heavy Mods)
 
 Stellaris **v4.6.1 (`25d2`)**, `-rng_seed=42`, `2200 -> 2300`, 1080p visible window, `tpt=1`, with 10 heavy v4.6+ Steam Workshop mods active simultaneously (**Gigastructural Engineering 4.6**, **NSC3**, **UI Overhaul Dynamic**, **Dark Blue UI Remake + Patch**, **Core Framework of Kasako**, **Better Performance & Utilities**, **31 Tradition + 32 AP Slots**, **Universal Game Rules Patch**, **Beautiful Universe v2.0**; `medium` 600-star galaxy, 12 empires):
 
@@ -126,7 +126,7 @@ The included `stellaris_mt.ini` works **out of the box**, or you can open it in 
 
 > **Troubleshooting**: If **`stellaris_mt.log` does not appear** after launching Stellaris, verify that `version.dll` and `stellaris_mt.ini` sit directly next to `stellaris.exe` (not inside a subfolder).
 >
-> **16 GB RAM + Heavy Modpacks (40+ Workshop Mods) & Commit Diagnostics**: Large cosmetic/content modpacks can push vanilla Stellaris's Windows Commit Charge (`PrivateUsage`) past `11–13 GB` even while physical `WorkingSet` is only `~4–5 GB`. `opt_allocator` now uses demand-committed 64 KiB slices + `MEM_DECOMMIT` + abandoned-segment reclamation by default (saving `4–6 GB` of Commit Charge vs eager 32 MiB segments), and automatically triggers an emergency purge + diagnostic dump if system commit exceeds `85%`. On **16 GB RAM** laptops/PCs running **40+ mods**, we also recommend: (1) setting Windows Pagefile max size to **`>= 24–32 GB`** (and running `wsl --shutdown` if `vmmemWSL` is holding background commit), (2) uncommenting **`[preset_low_memory_16gb]` (`MTS_LOW_MEM_MODE = 1`)** in `stellaris_mt.ini`, and (3) setting **`MTS_MEM_DIAG = 1`** to log full `VirtualQuery` `MEM_COMMIT` breakdowns directly to `stellaris_mt.log`.
+> **16 GB RAM + Heavy Modpacks (`40+ Mods / 4+ GB Texture Packs + 600+ Stars`) & Commit Diagnostics**: `opt_allocator` uses demand-committed 64 KiB slices + `MEM_DECOMMIT` + abandoned-segment reclamation by default — saving `4–6 GB` of Commit Charge **relative to `v1.1.x`'s eager 32 MiB pre-commit policy and early/mid-game save commit baselines** — and automatically triggers an emergency purge (logging exact pre/post purge deltas) if system commit exceeds `85%`. **Important physical boundary**: under ultra-heavy modpacks (such as **`40+ mods / 4+ GB texture packs + 600+ stars`**), **even pure vanilla Stellaris without any plugin** reaches **`20–22 GB` of system-wide Commit Charge within 10 minutes**. Therefore, **16 GB physical RAM** machines **must**: (1) configure a **`>= 24–32 GB` Windows system Pagefile**, (2) close background commit consumers (**`WSL2` via `wsl --shutdown` and browser processes**) before launching the game, and (3) enable **`[preset_low_memory_16gb]` (`MTS_LOW_MEM_MODE = 1`)** in `stellaris_mt.ini`. Setting **`MTS_MEM_DIAG = 1`** logs exact `mi_arenas` (`mi_is_in_heap_region`), `gpu_wc` driver write-combine buffers, Top-4 `large>=16M` blocks, and `large16m_by_dll` caller-DLL `VirtualAlloc >= 16 MiB` attribution directly to `stellaris_mt.log`.
 >
 > Prefer compiling `version.dll` yourself? See [Build From Source](#build-from-source-windows-x64) below.
 
@@ -139,11 +139,11 @@ Close Stellaris and delete `version.dll`, `stellaris_mt.ini`, and `stellaris_mt.
 
 ## Architecture Overview
 
-### Stellaris v4.6.2 "Corona Borealis" (`9281`) — 20 Modules · 205 Verified Sites (Windows x64)
+### Stellaris v4.6.2 "Corona Borealis" (`9281`) — 16 Top-Level Modules (25 Optimization Submodules, 205 Verified Sites, Windows x64)
 
 | Stage | Modules | Key Optimizations |
 |---|---|---|
-| **Stage 3A — Core Runtime** | `opt_distmatrix`, `opt_allocator`, `opt_scheduler` | 16T parallel CSR Dijkstra galactic distance matrix (`11.6×` save load); Microsoft `mimalloc` v2.2.7 demand-commit + `MEM_DECOMMIT` allocator (`-4 to -6 GB` Commit Charge, `-2.2 GB` RAM); Clausewitz `WakeFix` + lock-free `TaskSlab` + 5 TTAS spinlock patches + Zen PAUSE tuning + auto X3D / Dual-CCD / Intel Hybrid P+E `CpuSets` placement. |
+| **Stage 3A — Core Runtime** | `opt_distmatrix`, `opt_allocator`, `opt_scheduler` | 16T parallel CSR Dijkstra galactic distance matrix (`11.6×` save load); Microsoft `mimalloc` v2.2.7 demand-commit + `MEM_DECOMMIT` allocator (`-4 to -6 GB` Commit Charge vs `v1.1.x` eager pre-commit, `-2.2 GB` RAM); Clausewitz `WakeFix` + lock-free `TaskSlab` + 5 TTAS spinlock patches + Zen PAUSE tuning + auto X3D / Dual-CCD / Intel Hybrid P+E `CpuSets` placement. |
 | **Stage 3B — Simulation Overhaul** | `opt_ai`, `opt_daily`, `opt_micro` | `<220 KB` L2-resident Forward/Reverse Sparse CSR + Bidirectional 4-ary Heap Dijkstra / Level-BFS + 8-slot Resumable Source/Sink Cache (zero `512`-portal cap), LPT country dispatch + `tpt=1` main-thread freeze shield, diplo TLS fix; sector BFS & parallel ship recalc + AVX2 modifier scan + system access cache + parallel `CountryFocus`; parallel `ShipMicroSerial` + exact 157,081-entry `Sin` LUT + zero-copy ship batches. |
 | **Stage 4 — Deep Parallelism** | `opt_s4_daily`, `opt_s4_micro`, `opt_s4_ai` | Parallel `any_relation`, empty-bucket modifier skip, sensor/visibility & sector caches, AVX2 ship regen; 8T `FleetMove` (zero-write stationary skip), parallel `Aura` + Murmur3 diff, O(1) counter-PRNG, Combat/Hangar fast paths; worker sentinel spin-storm fix, resumable pathing, fleet sort dedup, `NPlanetJobs` hash cache, iterative `CTrigger` AST evaluator + `.rdata` `CCompositeTrigger::CheckSynchronized` UAF-child sanitizer. |
 | **Stage 5 — Daily Fusion & Zero-RFO** | `opt_s5_daily` | Empty `DelayedEvents` O(1) skip & dead-code removal; `S5A7` `double`-ABI RDTSC `MidTickRender` pre-gate & `S5A8` 64-fleet `DailyUpdateSerial` mid-tick render checkpoints; fused 3-in-1 `CalcRegenAll` & `CalcPower` + HSA carry-over cache (`16384`-slot TLS LUT for heavy modpacks); `FleetPar` LPT + `ShipRecalc` epoch dedup; zero-RFO `CModifier` merge/clone + leaf `MarkDirty` skip; sparse incremental `CloakDetect` + Pass2/Pass4 overhaul. |
@@ -168,7 +168,7 @@ Close Stellaris and delete `version.dll`, `stellaris_mt.ini`, and `stellaris_mt.
 
 - **Zero-Touch Loader & Binary Fingerprinting**: On Windows x64, `version.dll` loads automatically via standard Win32 DLL search order and forwards all `17/17` ordinal exports straight to `C:\Windows\System32\version.dll` (on macOS Apple Silicon `arm64`, `libstellaris_mt.dylib` loads via `DYLD_INSERT_LIBRARIES` specifically for `v4.6.2`). Before allocating near-2 GiB executable slabs or touching `.text`, `mts::detect_stellaris_target` verifies the exact binary fingerprint (PE `TimeDateStamp` + `SizeOfImage` on Windows; Mach-O `LC_UUID` on macOS). Any unrecognized game patch or tool exits `DllMain` as a pure **`0`-hook pass-through**.
 - **`.pdata`-Verified 12-Byte Signature Detours & ABI Thunks**: Every hook (`mts::mts_install_detour`) and in-place patch (`mts::mts_apply_code_patch`) validates at least **12 bytes** of expected machine code at top-level `.pdata` function boundaries, rejects short relative branches (`70..7F`, `EB`, `E0..E3`) or `ret` instructions in stolen prologues, and routes non-standard register conventions or `XMM` vector state through dedicated MASM64 / ARM64 naked thunks.
-- **Demand-Committed Memory & Dynamic TLS**: Early UCRT base hooks redirect heap traffic through Microsoft `mimalloc` v2.2.7 configured for demand-committed 64 KiB slices + real `MEM_DECOMMIT` + FLS thread-exit segment reclamation (cutting virtual Commit Charge by `3.8–6.0 GB` vs eager segments). Worker scratch buffers use dynamic TLS (`TlsAlloc` / `pthread_key_t`) so static PE `.tls` stays under `5 KB` (avoiding Windows' 64-slot static TLS limit under Steam / GPU overlays), while explicitly propagating Clausewitz's `/GA` slot-0 TLS pointer onto custom worker threads.
+- **Demand-Committed Memory & Dynamic TLS**: Early UCRT base hooks redirect heap traffic through Microsoft `mimalloc` v2.2.7 configured for demand-committed 64 KiB slices + real `MEM_DECOMMIT` + FLS thread-exit segment reclamation (cutting virtual Commit Charge by `3.8–6.0 GB` relative to `v1.1.x` eager 32 MiB pre-commit across early/mid-game and late-game saves). Worker scratch buffers use dynamic TLS (`TlsAlloc` / `pthread_key_t`) so static PE `.tls` stays under `5 KB` (avoiding Windows' 64-slot static TLS limit under Steam / GPU overlays), while explicitly propagating Clausewitz's `/GA` slot-0 TLS pointer onto custom worker threads.
 
 ### 2. Why It Works (Breaking Clausewitz's Real Late-Game Bottlenecks)
 
@@ -186,9 +186,10 @@ Close Stellaris and delete `version.dll`, `stellaris_mt.ini`, and `stellaris_mt.
 
 - **100% Mathematical Equivalence**: `stellaris_mt` **never** culls pops, **never** disables or throttles AI decisions, **never** skips combat ticks, and **never** alters game rules, save formats, or multiplayer/Ironman checksums (`9281` / `b9c5`). Fixed-point arithmetic uses exact 128-bit `_mul128` (`CPdxFixedPoint` 64.64) and single-pass AVX2 modifier scans that preserve exact vanilla rounding and accumulation order.
 - **Deterministic Parallel Reduction**: Parallel worker passes read immutable snapshot state, accumulate into thread-local or per-entity slots, and commit stateful mutations (PRNG draws, damage application, fleet sorting, colony modifiers) in canonical deterministic entity-ID order.
+- **Cross-OS & Cross-ISA Live Multiplayer Verified**: Passed multi-month live dual-client multiplayer verification across **Windows `x64` (AVX2) <-> macOS Apple Silicon `arm64` (NEON)** (cross-OS, cross-ISA) with **`-deepsyncscan`** enabled and **`0` OOS (Out-of-Sync)**.
 - **4-Layer Verification Gate**:
-  1. **Static Disassembly & Binary Contract Audit**: `mt/verify_all.py` and `mt/verify_macos.py` audit all **205** v4.6.2 x64 sites (20 modules), **102** v3.14 x64 sites (9 modules), and **75** macOS ARM64 hooks (6 modules) via Capstone disassembly — enforcing **`0` RVA/byte overlaps**, `<5 KB` static PE `.tls`, strict OS import allowlists (`KERNEL32 / USER32 / ADVAPI32` on Windows), and `17/17` `version.dll` proxy exports.
-  2. **34 Windows + 6 macOS Automated C++20 Test Suites**: Every module is covered by dedicated CTest / isolated matrix suites validating Win64/ARM64 register preservation, `.rdata` vtable UAF trigger sanitizers, boundary overflows, and randomized differential fuzzing.
+  1. **Static Disassembly & Binary Contract Audit**: `mt/verify_all.py` and `mt/verify_macos.py` audit all **205** v4.6.2 x64 verified sites (16 top-level modules / 25 optimization submodules), **102** v3.14 x64 verified sites (9 modules), and **75** macOS ARM64 verified sites (6 modules) via Capstone disassembly — enforcing **`0` RVA/byte overlaps**, `<5 KB` static PE `.tls`, strict OS import allowlists (`KERNEL32 / USER32 / ADVAPI32` on Windows), and `17/17` `version.dll` proxy exports.
+  2. **35 Windows + 6 macOS Automated C++20 Test Suites**: Every module is covered by dedicated CTest / isolated matrix suites validating Win64/ARM64 register preservation, `.rdata` vtable UAF trigger sanitizers, memory attribution diagnostics, boundary overflows, and randomized differential fuzzing.
   3. **150M+ Live Runtime Shadow Checks (`MTS_*_VERIFY=1`)**: Runs the optimized path and the original vanilla function side-by-side inside live `stellaris.exe` sessions and asserts bit-identical outputs — **`149,704,259` checks** across a 100-year 10-mod v4.6 playthrough, **`3,846,550` checks** on v4.6.2 + **`15,011+` combat shadow checks** on 6,302-ship battles, and **`4,812,611` checks** across all 9 v3.14 modules, all with **`0` mismatches**.
   4. **Byte-for-Byte `debug_dumpgamestate` SHA-256 Parity**: 30-day fixed-seed (`-rng_seed=42`) live runs match Vanilla's uncompressed gamestate **byte-for-byte** across **both** supported engines (**v4.6.2**: `9,529,518 bytes`, `0` diffs; **v4.6.1**: `9,660,596 bytes`, `674,562 / 674,562` lines, `0` diffs; **v3.14.1592653**: `11,859,109 bytes`, `random_count` delta `0`, identical SHA-256). *(Over multi-year runs or different frame-rate cadences, Stellaris's stock wall-clock AI budget timer naturally diverges even between two consecutive Vanilla runs.)*
 
@@ -209,7 +210,7 @@ ctest --preset windows-release --output-on-failure --no-tests=error
 cmake --install build/cmake/windows-release --prefix build/cmake/windows-release/stage
 ```
 
-Staged install outputs in `build\cmake\windows-release\stage\`: `version.dll` + `stellaris_mt.ini` (ready to copy next to `stellaris.exe`), plus `build\cmake\windows-release\tools\rip_profiler.exe` and `build\cmake\windows-release\tests\test_*.exe` (34 suites).
+Staged install outputs in `build\cmake\windows-release\stage\`: `version.dll` + `stellaris_mt.ini` (ready to copy next to `stellaris.exe`), plus `build\cmake\windows-release\tools\rip_profiler.exe` and `build\cmake\windows-release\tests\test_*.exe` (35 suites).
 
 ### Option B: Classic One-Click `build.bat`
 
@@ -217,9 +218,9 @@ Staged install outputs in `build\cmake\windows-release\stage\`: `version.dll` + 
 build.bat
 ```
 
-Outputs `build\version.dll` & `build\stellaris_mt.ini`, `mt\build\stellaris_mt.dll`, `mt\build\rip_profiler.exe`, and `mt\build\test_*.exe` (34 C++20 unit test suites).
+Outputs `build\version.dll` & `build\stellaris_mt.ini`, `mt\build\stellaris_mt.dll`, `mt\build\rip_profiler.exe`, and `mt\build\test_*.exe` (35 C++20 unit test suites).
 
-To run the full 34-suite timeout-enforced matrix & dual-target static binary verification:
+To run the full 35-suite timeout-enforced matrix & dual-target static binary verification:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .github\Scripts\run_windows_test_matrix.ps1 -VerifyRootBuildOutput
