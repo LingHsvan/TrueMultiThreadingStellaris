@@ -801,6 +801,11 @@ def main() -> int:
         help="Optional path to built libstellaris_mt.dylib for Mach-O arm64 MH_DYLIB verification",
     )
     ap.add_argument(
+        "--dylib-only",
+        action="store_true",
+        help="Run shell LF audit, Apple Silicon anti-regression audit, and built dylib Mach-O verification without Stellaris.app",
+    )
+    ap.add_argument(
         "--mt-root",
         default=os.path.dirname(os.path.abspath(__file__)),
         help="Path to mt/ directory (default: directory containing verify_macos.py)",
@@ -812,191 +817,195 @@ def main() -> int:
     )
     args = ap.parse_args()
 
+    if args.dylib_only and not args.dylib:
+        print("[FAIL] --dylib-only requires --dylib <path>")
+        return 2
+
     mt_root = os.path.abspath(args.mt_root)
     mac_src_dir = os.path.join(mt_root, "src", "macos")
-    errors = 0
-
-    stellaris_bin = args.stellaris_bin or discover_stellaris_bin()
-    if not stellaris_bin or not os.path.isfile(stellaris_bin):
-        print(f"[FAIL] Target Stellaris arm64 binary not found: {stellaris_bin or '<auto-discovery failed>'}")
-        return 1
-
-    print(f"=== [1] Mach-O arm64 Target Binary Verification: {stellaris_bin} ===")
-    try:
-        macho = MachOArm64(stellaris_bin)
-    except Exception as exc:
-        print(f"  [FAIL] Mach-O parse failed: {exc}")
-        return 1
-
-    slice_desc = (
-        f"Universal Fat sliced -> arm64 @ offset {macho.slice_offset:,} ({macho.slice_size:,} B)"
-        if macho.is_fat
-        else f"Thin arm64 ({macho.slice_size:,} B)"
-    )
-    print(f"  Binary    : {slice_desc}")
-    print(f"  Header    : magic=0x{macho.magic:08x}, cputype=0x{macho.cputype:08x}, filetype={macho.filetype}")
-    print(f"  LC_UUID   : {macho.uuid_str()}")
-
-    if macho.filetype != MH_EXECUTE:
-        print(f"  [FAIL] Expected MH_EXECUTE (2), got filetype={macho.filetype}")
-        errors += 1
-
-    if macho.uuid != EXPECTED_UUID_BYTES:
-        print(f"  [FAIL] LC_UUID mismatch: expected {EXPECTED_UUID_STR}, got {macho.uuid_str()}")
-        errors += 1
-    else:
-        print(f"  [PASS] LC_UUID matches Stellaris v4.6.2 (9281) arm64: {EXPECTED_UUID_STR}")
-
-    if (
-        macho.text_sec_rva_start == EXPECTED_TEXT_RVA_START
-        and macho.text_sec_rva_end == EXPECTED_TEXT_RVA_END
-    ):
-        print(
-            f"  [PASS] __TEXT,__text bounds verified: "
-            f"0x{macho.text_sec_rva_start:08x}..0x{macho.text_sec_rva_end:08x} "
-            f"(size=0x{macho.text_sec_rva_end - macho.text_sec_rva_start:x})"
-        )
-    else:
-        print(
-            f"  [FAIL] __TEXT,__text bounds mismatch: got "
-            f"0x{(macho.text_sec_rva_start or 0):08x}..0x{(macho.text_sec_rva_end or 0):08x}, "
-            f"expected 0x{EXPECTED_TEXT_RVA_START:08x}..0x{EXPECTED_TEXT_RVA_END:08x}"
-        )
-        errors += 1
-
-    # [2] Scan mt/src/macos/*.{h,cpp} for 12-byte hook signatures, RVAs, disassembly & overlaps
-    print(f"\n=== [2] macOS arm64 Hook Signature, Disassembly & Collision Audit ({mac_src_dir}) ===")
     src_files = sorted(
         glob.glob(os.path.join(mac_src_dir, "*.h"))
         + glob.glob(os.path.join(mac_src_dir, "*.hpp"))
         + glob.glob(os.path.join(mac_src_dir, "*.cpp"))
     )
+    errors = 0
 
-    md = Cs(CS_ARCH_ARM64, CS_MODE_ARM) if HAS_CAPSTONE else None
-    print(f"  Disasm    : {'Capstone CS_ARCH_ARM64' if md else 'Built-in ARM64 opcode safety decoder (capstone not installed)'}")
+    if not args.dylib_only:
+        stellaris_bin = args.stellaris_bin or discover_stellaris_bin()
+        if not stellaris_bin or not os.path.isfile(stellaris_bin):
+            print(f"[FAIL] Target Stellaris arm64 binary not found: {stellaris_bin or '<auto-discovery failed>'}")
+            return 1
 
-    if not src_files:
-        msg = "No files found under mt/src/macos/*.{h,cpp}"
-        if args.require_sources:
-            print(f"  [FAIL] {msg} (--require-sources)")
+        print(f"=== [1] Mach-O arm64 Target Binary Verification: {stellaris_bin} ===")
+        try:
+            macho = MachOArm64(stellaris_bin)
+        except Exception as exc:
+            print(f"  [FAIL] Mach-O parse failed: {exc}")
+            return 1
+
+        slice_desc = (
+            f"Universal Fat sliced -> arm64 @ offset {macho.slice_offset:,} ({macho.slice_size:,} B)"
+            if macho.is_fat
+            else f"Thin arm64 ({macho.slice_size:,} B)"
+        )
+        print(f"  Binary    : {slice_desc}")
+        print(f"  Header    : magic=0x{macho.magic:08x}, cputype=0x{macho.cputype:08x}, filetype={macho.filetype}")
+        print(f"  LC_UUID   : {macho.uuid_str()}")
+
+        if macho.filetype != MH_EXECUTE:
+            print(f"  [FAIL] Expected MH_EXECUTE (2), got filetype={macho.filetype}")
+            errors += 1
+
+        if macho.uuid != EXPECTED_UUID_BYTES:
+            print(f"  [FAIL] LC_UUID mismatch: expected {EXPECTED_UUID_STR}, got {macho.uuid_str()}")
             errors += 1
         else:
-            print(f"  [INFO] {msg} (0 hook sites audited)")
-    else:
-        # Collect global constants first so cross-header symbolic references resolve cleanly
-        global_rvas: Dict[str, int] = {}
-        global_sigs: Dict[str, bytes] = {}
-        modules: Dict[str, List[str]] = {}
-        for p in src_files:
-            stem = os.path.splitext(os.path.basename(p))[0]
-            modules.setdefault(stem, []).append(p)
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                c = strip_cpp_comments(f.read())
-            for m in re.finditer(
-                r'\b(?:inline\s+)?(?:constexpr\s+|static\s+|const\s+)*'
-                r'(?:uintptr_t|uint64_t|uint32_t|size_t|ptrdiff_t)\s+(\w+)\s*=\s*'
-                r'(0x[0-9a-fA-F]+)[uUlL]*(?:\s*-\s*0x100000000[uUlL]*)?\s*;',
-                c,
-            ):
-                val = int(m.group(2), 16)
-                if EXPECTED_TEXT_VMADDR <= val < EXPECTED_TEXT_VMADDR + 0x04000000:
-                    val -= EXPECTED_TEXT_VMADDR
-                if 0x1000 <= val < 0x04000000:
-                    global_rvas[m.group(1)] = val
-            for m in re.finditer(
-                r'\b(?:inline\s+|static\s+|constexpr\s+|const\s+)*uint8_t\s+(\w+)\s*\[\s*\d*\s*\]\s*=\s*\{([^}]+)\}\s*;',
-                c,
-            ):
-                b = _parse_bytes_braced(m.group(2))
-                if b is not None:
-                    global_sigs[m.group(1)] = b
-            for m in re.finditer(
-                r'std::array\s*<\s*uint8_t\s*,\s*\d+\s*>\s+(\w+)\s*=\s*\{\s*(?:\{([^}]+)\}|([^;{}]+))\s*\}\s*;',
-                c,
-            ):
-                inner = m.group(2) if m.group(2) is not None else m.group(3)
-                b = _parse_bytes_braced(inner)
-                if b is not None:
-                    global_sigs[m.group(1)] = b
+            print(f"  [PASS] LC_UUID matches Stellaris v4.6.2 (9281) arm64: {EXPECTED_UUID_STR}")
 
-        rva_owners: Dict[int, Tuple[str, str]] = {}
-        hook_ranges: List[Tuple[int, int, str, str]] = []
-        total_sites = 0
-
-        for mod_name in sorted(modules.keys()):
-            sites, parse_errs = extract_macos_module_hooks(
-                mod_name, modules[mod_name], global_rvas, global_sigs
+        if (
+            macho.text_sec_rva_start == EXPECTED_TEXT_RVA_START
+            and macho.text_sec_rva_end == EXPECTED_TEXT_RVA_END
+        ):
+            print(
+                f"  [PASS] __TEXT,__text bounds verified: "
+                f"0x{macho.text_sec_rva_start:08x}..0x{macho.text_sec_rva_end:08x} "
+                f"(size=0x{macho.text_sec_rva_end - macho.text_sec_rva_start:x})"
             )
-            errors += parse_errs
-            print(f"  Module {mod_name}: discovered {len(sites)} hook/patch site(s)")
-            for name, rva, sig, kind in sorted(sites, key=lambda x: x[1]):
-                total_sites += 1
-                aligned_ok = (rva & 3) == 0
-                in_text = (
-                    macho.text_sec_rva_start is not None
-                    and macho.text_sec_rva_end is not None
-                    and macho.text_sec_rva_start <= rva < macho.text_sec_rva_end
-                )
-                sig_len_ok = sig is not None and (
-                    (len(sig) == 12) if kind in ("detour", "const_pair") else (len(sig) >= 4 and len(sig) % 4 == 0)
-                )
-                span = len(sig) if (kind == "patch" and sig is not None) else 4
-                end_in_text = (
-                    macho.text_sec_rva_end is not None and (rva + span) <= macho.text_sec_rva_end
-                )
+        else:
+            print(
+                f"  [FAIL] __TEXT,__text bounds mismatch: got "
+                f"0x{(macho.text_sec_rva_start or 0):08x}..0x{(macho.text_sec_rva_end or 0):08x}, "
+                f"expected 0x{EXPECTED_TEXT_RVA_START:08x}..0x{EXPECTED_TEXT_RVA_END:08x}"
+            )
+            errors += 1
 
-                if rva in rva_owners:
-                    p_mod, p_name = rva_owners[rva]
-                    print(
-                        f"  [FAIL] RVA COLLISION 0x{rva:08x}: {mod_name}:{name} "
-                        f"collides with {p_mod}:{p_name}"
+        # [2] Scan mt/src/macos/*.{h,cpp} for 12-byte hook signatures, RVAs, disassembly & overlaps
+        print(f"\n=== [2] macOS arm64 Hook Signature, Disassembly & Collision Audit ({mac_src_dir}) ===")
+        md = Cs(CS_ARCH_ARM64, CS_MODE_ARM) if HAS_CAPSTONE else None
+        print(f"  Disasm    : {'Capstone CS_ARCH_ARM64' if md else 'Built-in ARM64 opcode safety decoder (capstone not installed)'}")
+
+        if not src_files:
+            msg = "No files found under mt/src/macos/*.{h,cpp}"
+            if args.require_sources:
+                print(f"  [FAIL] {msg} (--require-sources)")
+                errors += 1
+            else:
+                print(f"  [INFO] {msg} (0 hook sites audited)")
+        else:
+            # Collect global constants first so cross-header symbolic references resolve cleanly
+            global_rvas: Dict[str, int] = {}
+            global_sigs: Dict[str, bytes] = {}
+            modules: Dict[str, List[str]] = {}
+            for p in src_files:
+                stem = os.path.splitext(os.path.basename(p))[0]
+                modules.setdefault(stem, []).append(p)
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    c = strip_cpp_comments(f.read())
+                for m in re.finditer(
+                    r'\b(?:inline\s+)?(?:constexpr\s+|static\s+|const\s+)*'
+                    r'(?:uintptr_t|uint64_t|uint32_t|size_t|ptrdiff_t)\s+(\w+)\s*=\s*'
+                    r'(0x[0-9a-fA-F]+)[uUlL]*(?:\s*-\s*0x100000000[uUlL]*)?\s*;',
+                    c,
+                ):
+                    val = int(m.group(2), 16)
+                    if EXPECTED_TEXT_VMADDR <= val < EXPECTED_TEXT_VMADDR + 0x04000000:
+                        val -= EXPECTED_TEXT_VMADDR
+                    if 0x1000 <= val < 0x04000000:
+                        global_rvas[m.group(1)] = val
+                for m in re.finditer(
+                    r'\b(?:inline\s+|static\s+|constexpr\s+|const\s+)*uint8_t\s+(\w+)\s*\[\s*\d*\s*\]\s*=\s*\{([^}]+)\}\s*;',
+                    c,
+                ):
+                    b = _parse_bytes_braced(m.group(2))
+                    if b is not None:
+                        global_sigs[m.group(1)] = b
+                for m in re.finditer(
+                    r'std::array\s*<\s*uint8_t\s*,\s*\d+\s*>\s+(\w+)\s*=\s*\{\s*(?:\{([^}]+)\}|([^;{}]+))\s*\}\s*;',
+                    c,
+                ):
+                    inner = m.group(2) if m.group(2) is not None else m.group(3)
+                    b = _parse_bytes_braced(inner)
+                    if b is not None:
+                        global_sigs[m.group(1)] = b
+
+            rva_owners: Dict[int, Tuple[str, str]] = {}
+            hook_ranges: List[Tuple[int, int, str, str]] = []
+            total_sites = 0
+
+            for mod_name in sorted(modules.keys()):
+                sites, parse_errs = extract_macos_module_hooks(
+                    mod_name, modules[mod_name], global_rvas, global_sigs
+                )
+                errors += parse_errs
+                print(f"  Module {mod_name}: discovered {len(sites)} hook/patch site(s)")
+                for name, rva, sig, kind in sorted(sites, key=lambda x: x[1]):
+                    total_sites += 1
+                    aligned_ok = (rva & 3) == 0
+                    in_text = (
+                        macho.text_sec_rva_start is not None
+                        and macho.text_sec_rva_end is not None
+                        and macho.text_sec_rva_start <= rva < macho.text_sec_rva_end
                     )
-                    errors += 1
-                else:
-                    rva_owners[rva] = (mod_name, name)
+                    sig_len_ok = sig is not None and (
+                        (len(sig) == 12) if kind in ("detour", "const_pair") else (len(sig) >= 4 and len(sig) % 4 == 0)
+                    )
+                    span = len(sig) if (kind == "patch" and sig is not None) else 4
+                    end_in_text = (
+                        macho.text_sec_rva_end is not None and (rva + span) <= macho.text_sec_rva_end
+                    )
 
-                r_end = rva + span
-                for p_start, p_end, p_mod, p_name in hook_ranges:
-                    if rva < p_end and p_start < r_end and rva != p_start:
+                    if rva in rva_owners:
+                        p_mod, p_name = rva_owners[rva]
                         print(
-                            f"  [FAIL] 4-BYTE RANGE OVERLAP: {mod_name}:{name} "
-                            f"[0x{rva:08x}, 0x{r_end:08x}) overlaps "
-                            f"{p_mod}:{p_name} [0x{p_start:08x}, 0x{p_end:08x})"
+                            f"  [FAIL] RVA COLLISION 0x{rva:08x}: {mod_name}:{name} "
+                            f"collides with {p_mod}:{p_name}"
                         )
                         errors += 1
-                hook_ranges.append((rva, r_end, mod_name, name))
+                    else:
+                        rva_owners[rva] = (mod_name, name)
 
-                if not (aligned_ok and in_text and end_in_text):
+                    r_end = rva + span
+                    for p_start, p_end, p_mod, p_name in hook_ranges:
+                        if rva < p_end and p_start < r_end and rva != p_start:
+                            print(
+                                f"  [FAIL] 4-BYTE RANGE OVERLAP: {mod_name}:{name} "
+                                f"[0x{rva:08x}, 0x{r_end:08x}) overlaps "
+                                f"{p_mod}:{p_name} [0x{p_start:08x}, 0x{p_end:08x})"
+                            )
+                            errors += 1
+                    hook_ranges.append((rva, r_end, mod_name, name))
+
+                    if not (aligned_ok and in_text and end_in_text):
+                        print(
+                            f"    [FAIL] {kind:<10} {name:<32} 0x{rva:08x} "
+                            f"aligned={aligned_ok} in_text={in_text and end_in_text}"
+                        )
+                        errors += 1
+                        continue
+
+                    actual = macho.get_rva_data(rva, max(16, len(sig) if sig else 12))
+                    sig_match = (sig is not None) and (actual[: len(sig)] == sig)
+                    insn_ok, insn_desc = check_arm64_first_instruction(rva, actual, md)
+
+                    ok = sig_len_ok and sig_match and insn_ok
+                    tag = "OK" if ok else "FAIL"
                     print(
-                        f"    [FAIL] {kind:<10} {name:<32} 0x{rva:08x} "
-                        f"aligned={aligned_ok} in_text={in_text and end_in_text}"
+                        f"    [{tag}] {kind:<10} {name:<32} 0x{rva:08x} "
+                        f"sig={'OK' if (sig_len_ok and sig_match) else 'FAIL'} "
+                        f"insn0='{insn_desc}'"
                     )
-                    errors += 1
-                    continue
+                    if not ok:
+                        if sig is None:
+                            print("           missing expected signature byte array")
+                        elif not sig_len_ok:
+                            print(f"           bad signature length {len(sig)}B (expected 12B for detour, 4N B for patch)")
+                        elif not sig_match:
+                            print(f"           expected={sig.hex()} actual={actual[:len(sig)].hex()}")
+                        if not insn_ok:
+                            print(f"           unsafe first stolen instruction: {insn_desc}")
+                        errors += 1
 
-                actual = macho.get_rva_data(rva, max(16, len(sig) if sig else 12))
-                sig_match = (sig is not None) and (actual[: len(sig)] == sig)
-                insn_ok, insn_desc = check_arm64_first_instruction(rva, actual, md)
-
-                ok = sig_len_ok and sig_match and insn_ok
-                tag = "OK" if ok else "FAIL"
-                print(
-                    f"    [{tag}] {kind:<10} {name:<32} 0x{rva:08x} "
-                    f"sig={'OK' if (sig_len_ok and sig_match) else 'FAIL'} "
-                    f"insn0='{insn_desc}'"
-                )
-                if not ok:
-                    if sig is None:
-                        print("           missing expected signature byte array")
-                    elif not sig_len_ok:
-                        print(f"           bad signature length {len(sig)}B (expected 12B for detour, 4N B for patch)")
-                    elif not sig_match:
-                        print(f"           expected={sig.hex()} actual={actual[:len(sig)].hex()}")
-                    if not insn_ok:
-                        print(f"           unsafe first stolen instruction: {insn_desc}")
-                    errors += 1
-
-        print(f"  Total macOS arm64 hook/patch sites audited: {total_sites}")
+            print(f"  Total macOS arm64 hook/patch sites audited: {total_sites}")
 
     # [3] Shell script strict LF + syntax checks
     print(f"\n=== [3] Shell Script Strict LF & Syntax Audit ({mt_root}) ===")
@@ -1027,9 +1036,23 @@ def main() -> int:
                     errors += 1
                 else:
                     print(f"  [PASS] Valid 64-bit arm64 MH_DYLIB (id={dy.id_dylib or '<none>'})")
+                if dy.id_dylib != "@rpath/libstellaris_mt.dylib":
+                    print(
+                        f"  [FAIL] Expected LC_ID_DYLIB '@rpath/libstellaris_mt.dylib', "
+                        f"got '{dy.id_dylib or '<none>'}'"
+                    )
+                    errors += 1
                 bad_deps = [d for d in dy.load_dylibs if "mimalloc" in d.lower()]
                 if bad_deps:
                     print(f"  [FAIL] Unexpected mimalloc dynamic linkage: {bad_deps}")
+                    errors += 1
+                non_sys_deps = [
+                    d
+                    for d in dy.load_dylibs
+                    if not (d.startswith("/usr/lib/") or d.startswith("/System/Library/Frameworks/"))
+                ]
+                if non_sys_deps:
+                    print(f"  [FAIL] Disallowed non-system Mach-O dependency: {non_sys_deps}")
                     errors += 1
             except Exception as exc:
                 print(f"  [FAIL] Dylib Mach-O parse failed: {exc}")

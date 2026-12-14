@@ -21,7 +21,16 @@ param(
 
     [switch]$VerifyManifestOnly,
 
+    [Alias("VerifyStageOutput")]
     [switch]$VerifyRootBuildOutput,
+
+    [string]$BuildDir = "",
+
+    [string]$TestBinDir = "",
+
+    [string]$StageDir = "",
+
+    [string]$TestWorkingDirRoot = "",
 
     [string]$SummaryJsonPath = ""
 )
@@ -37,9 +46,13 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 
 $mtRoot       = Join-Path $RepoRoot "mt"
 $testSrcDir   = Join-Path $mtRoot "test"
-$mtBuildDir   = Join-Path $mtRoot "build"
+$mtBuildDir   = if ([string]::IsNullOrWhiteSpace($BuildDir)) { Join-Path $mtRoot "build" } else { [System.IO.Path]::GetFullPath($BuildDir) }
+$testExeDir   = if ([string]::IsNullOrWhiteSpace($TestBinDir)) { $mtBuildDir } else { [System.IO.Path]::GetFullPath($TestBinDir) }
+$stageOutDir  = if ([string]::IsNullOrWhiteSpace($StageDir)) { Join-Path $RepoRoot "build" } else { [System.IO.Path]::GetFullPath($StageDir) }
+$testWdRoot   = if ([string]::IsNullOrWhiteSpace($TestWorkingDirRoot)) { "" } else { [System.IO.Path]::GetFullPath($TestWorkingDirRoot) }
 $manifestPath = Join-Path $testSrcDir "windows_test_suites.txt"
 $isoScript    = Join-Path $RepoRoot ".github\Scripts\build_isolated_test.ps1"
+$cmakeTestCfg = Join-Path $testSrcDir "CMakeLists.txt"
 
 if (-not (Test-Path -LiteralPath $manifestPath)) {
     throw "Canonical Windows test manifest not found: $manifestPath"
@@ -82,7 +95,7 @@ if ($missingCpp.Count -gt 0) {
     $failures++
 }
 
-# 2. Verify parity with .github/Scripts/build_isolated_test.ps1 $suiteTable
+# 2. Verify parity with .github/Scripts/build_isolated_test.ps1 $suiteTable and mt/test/CMakeLists.txt
 if (Test-Path -LiteralPath $isoScript) {
     $isoText = Get-Content -LiteralPath $isoScript -Raw
     $isoKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -96,16 +109,33 @@ if (Test-Path -LiteralPath $isoScript) {
     }
 }
 
+if (Test-Path -LiteralPath $cmakeTestCfg) {
+    $cmakeText = Get-Content -LiteralPath $cmakeTestCfg -Raw
+    $cmakeKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($m in [regex]::Matches($cmakeText, 'mts_map_win_suite\(\s*(test_[A-Za-z0-9_]+)\b')) {
+        [void]$cmakeKeys.Add($m.Groups[1].Value)
+    }
+    $missingInCmake = @($manifestSuites | Where-Object { -not $cmakeKeys.Contains($_) })
+    $extraInCmake   = @($cmakeKeys | Where-Object { -not $seenManifest.Contains($_) })
+    if ($missingInCmake.Count -gt 0) {
+        Write-Host "  [FAIL] Suite(s) missing from mt/test/CMakeLists.txt mts_map_win_suite: $($missingInCmake -join ', ')"
+        $failures++
+    }
+    if ($extraInCmake.Count -gt 0) {
+        Write-Host "  [FAIL] Unregistered suite(s) mapped in mt/test/CMakeLists.txt: $($extraInCmake -join ', ')"
+        $failures++
+    }
+}
+
 if ($failures -eq 0) {
-    Write-Host "  [PASS] Windows test manifest parity: $($manifestSuites.Count) registered == $($diskCppSuites.Count) mt/test/test_*.cpp == build_isolated_test.ps1"
+    Write-Host "  [PASS] Windows test manifest parity: $($manifestSuites.Count) registered == $($diskCppSuites.Count) mt/test/test_*.cpp == build_isolated_test.ps1 == mt/test/CMakeLists.txt"
 }
 
 if ($VerifyRootBuildOutput) {
-    $rootBuildDir = Join-Path $RepoRoot "build"
-    $rootDll      = Join-Path $rootBuildDir "version.dll"
-    $rootIni      = Join-Path $rootBuildDir "stellaris_mt.ini"
-    $mtDll        = Join-Path $mtBuildDir "stellaris_mt.dll"
-    $exampleIni   = Join-Path $mtRoot "dist\stellaris_mt.ini.example"
+    $rootDll    = Join-Path $stageOutDir "version.dll"
+    $rootIni    = Join-Path $stageOutDir "stellaris_mt.ini"
+    $mtDll      = Join-Path $mtBuildDir "stellaris_mt.dll"
+    $exampleIni = Join-Path $mtRoot "dist\stellaris_mt.ini.example"
 
     foreach ($reqFile in @($rootDll, $rootIni, $mtDll, $exampleIni)) {
         if (-not (Test-Path -LiteralPath $reqFile)) {
@@ -119,15 +149,15 @@ if ($VerifyRootBuildOutput) {
         $hRootIni = (Get-FileHash -Algorithm SHA256 -LiteralPath $rootIni).Hash.ToLowerInvariant()
         $hExIni   = (Get-FileHash -Algorithm SHA256 -LiteralPath $exampleIni).Hash.ToLowerInvariant()
         if ($hRootDll -ne $hMtDll) {
-            Write-Host "  [FAIL] build\version.dll SHA-256 ($hRootDll) != mt\build\stellaris_mt.dll ($hMtDll)"
+            Write-Host "  [FAIL] $rootDll SHA-256 ($hRootDll) != $mtDll ($hMtDll)"
             $failures++
         }
         if ($hRootIni -ne $hExIni) {
-            Write-Host "  [FAIL] build\stellaris_mt.ini SHA-256 ($hRootIni) != mt\dist\stellaris_mt.ini.example ($hExIni)"
+            Write-Host "  [FAIL] $rootIni SHA-256 ($hRootIni) != $exampleIni ($hExIni)"
             $failures++
         }
         if ($failures -eq 0) {
-            Write-Host "  [PASS] Root build.bat outputs verified: build\version.dll ($hRootDll) & build\stellaris_mt.ini"
+            Write-Host "  [PASS] Stage outputs verified: $rootDll ($hRootDll) & $rootIni"
         }
     }
 }
@@ -137,14 +167,20 @@ if ($VerifyManifestOnly) {
     exit 0
 }
 
-# 3. Verify 1:1 parity with compiled mt/build/test_*.exe binaries
-if (-not (Test-Path -LiteralPath $mtBuildDir)) {
-    Write-Host "  [FAIL] Build directory does not exist: $mtBuildDir"
+# 3. Verify 1:1 parity with compiled test_*.exe binaries and enforce zero stray stellaris_mt.ini
+if (-not (Test-Path -LiteralPath $testExeDir)) {
+    Write-Host "  [FAIL] Test executable directory does not exist: $testExeDir"
     exit 1
 }
 
+$strayTestIni = Join-Path $testExeDir "stellaris_mt.ini"
+if (Test-Path -LiteralPath $strayTestIni) {
+    Write-Host "  [FAIL] Stray stellaris_mt.ini found in test executable directory ($strayTestIni)!"
+    $failures++
+}
+
 $builtExes = @(
-    Get-ChildItem -LiteralPath $mtBuildDir -File -Filter "test_*.exe" |
+    Get-ChildItem -LiteralPath $testExeDir -File -Filter "test_*.exe" |
     ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_.Name) } |
     Sort-Object
 )
@@ -153,29 +189,37 @@ $missingExes = @($manifestSuites | Where-Object { $builtExes -notcontains $_ })
 $extraExes   = @($builtExes | Where-Object { -not $seenManifest.Contains($_) })
 
 if ($missingExes.Count -gt 0) {
-    Write-Host "  [FAIL] Missing compiled test executable(s) in mt\build: $($missingExes -join ', ')"
+    Write-Host "  [FAIL] Missing compiled test executable(s) in ${testExeDir}: $($missingExes -join ', ')"
     $failures++
 }
 if ($extraExes.Count -gt 0) {
-    Write-Host "  [FAIL] Unregistered test executable(s) in mt\build: $($extraExes -join ', ')"
+    Write-Host "  [FAIL] Unregistered test executable(s) in ${testExeDir}: $($extraExes -join ', ')"
     $failures++
 }
 if ($failures -gt 0) {
     exit 1
 }
 
-# 4. Run all suites with strict per-suite timeout from working directory mt\
+# 4. Run all suites with strict per-suite timeout
 $results = New-Object System.Collections.Generic.List[object]
 $swTotal = [System.Diagnostics.Stopwatch]::StartNew()
 
 foreach ($suite in $manifestSuites) {
-    $exePath = Join-Path $mtBuildDir "$suite.exe"
+    $exePath = Join-Path $testExeDir "$suite.exe"
+    $suiteWd = $mtRoot
+    if (-not [string]::IsNullOrWhiteSpace($testWdRoot)) {
+        $suiteWd = Join-Path $testWdRoot $suite
+        New-Item -ItemType Directory -Force -Path (Join-Path $suiteWd "build\w_scaffold") | Out-Null
+        Remove-Item -Force -ErrorAction SilentlyContinue `
+            (Join-Path $suiteWd "stellaris_mt.ini"), `
+            (Join-Path $suiteWd "build\stellaris_mt.ini")
+    }
     Write-Host "=== Running $suite.exe (timeout=${PerSuiteTimeoutSec}s) ==="
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName               = $exePath
-    $psi.WorkingDirectory       = $mtRoot
+    $psi.WorkingDirectory       = $suiteWd
     $psi.UseShellExecute        = $false
     $psi.CreateNoWindow         = $true
     $psi.RedirectStandardOutput = $true

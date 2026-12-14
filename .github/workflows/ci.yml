@@ -41,6 +41,130 @@ jobs:
           Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "windows_test_summary.json") `
             -Destination (Join-Path $candDir "WINDOWS_TEST_SUMMARY.json") -Force
 
+      - name: Stage 4 parallel CMake + Ninja + CTest + PE64 & archive parity verification (isolated build/cmake/windows-release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cmakeDir = Join-Path $PWD "build\cmake\windows-release"
+          $stageDir = Join-Path $cmakeDir "stage"
+
+          $swCfg = [System.Diagnostics.Stopwatch]::StartNew()
+          cmake --preset windows-release
+          if ($LASTEXITCODE -ne 0) { throw "cmake --preset windows-release configure failed" }
+          $swCfg.Stop()
+
+          # Audit compile_commands.json flags against mt/build.bat invariants
+          $ccJsonPath = Join-Path $cmakeDir "compile_commands.json"
+          if (-not (Test-Path -LiteralPath $ccJsonPath)) {
+            throw "Missing $ccJsonPath"
+          }
+          $ccEntries = Get-Content -LiteralPath $ccJsonPath -Raw | ConvertFrom-Json
+          if ($ccEntries.Count -lt 45) {
+            throw "Unexpectedly few compile_commands.json entries: $($ccEntries.Count)"
+          }
+          foreach ($entry in $ccEntries) {
+            $cmd = "$($entry.command)"
+            if ($cmd -match '(^|\s)[-/](fp:fast|arch:AVX|GL|LTCG|MDd?)(\s|$|:)') {
+              throw "Forbidden global flag in compile_commands.json for $($entry.file): $cmd"
+            }
+            if ($entry.file -match 'static\.c$') {
+              foreach ($req in @('MI_STATIC_LIB', 'MI_BUILD_RELEASE', 'MI_WIN_USE_FLS', 'MI_SKIP_COLLECT_ON_EXIT', 'MI_USE_RTLGENRANDOM')) {
+                if ($cmd -notmatch [regex]::Escape($req)) {
+                  throw "Missing required mimalloc flag '$req' on static.c: $cmd"
+                }
+              }
+            } elseif ($entry.file -match '\.cpp$') {
+              foreach ($req in @('/O2', '/Oi', '/EHsc', '/W4', 'c\+\+20', '[-/]MT(\s|$)', 'DNDEBUG')) {
+                if ($cmd -notmatch $req) {
+                  throw "Missing required C++20 MSVC flag pattern '$req' on $($entry.file): $cmd"
+                }
+              }
+            }
+          }
+
+          $swBuild = [System.Diagnostics.Stopwatch]::StartNew()
+          cmake --build --preset windows-release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "cmake --build --preset windows-release failed" }
+          $swBuild.Stop()
+
+          & (Join-Path $cmakeDir "tools\rip_profiler.exe") --selftest
+          if ($LASTEXITCODE -ne 0) { throw "CMake rip_profiler.exe --selftest failed" }
+
+          $swCtest = [System.Diagnostics.Stopwatch]::StartNew()
+          ctest --preset windows-release --output-on-failure --no-tests=error
+          if ($LASTEXITCODE -ne 0) { throw "ctest --preset windows-release failed" }
+          $swCtest.Stop()
+
+          cmake --install $cmakeDir --prefix $stageDir
+          if ($LASTEXITCODE -ne 0) { throw "cmake --install failed" }
+
+          # Cross-check manifest parity, stage SHA-256 parity & zero stray INI via canonical matrix script
+          $cmakeSummaryJson = Join-Path $env:RUNNER_TEMP "cmake_windows_test_summary.json"
+          & "$PWD\.github\Scripts\run_windows_test_matrix.ps1" `
+            -RepoRoot $PWD `
+            -BuildDir (Join-Path $cmakeDir "bin") `
+            -TestBinDir (Join-Path $cmakeDir "tests") `
+            -StageDir $stageDir `
+            -TestWorkingDirRoot (Join-Path $cmakeDir "test_wd") `
+            -VerifyStageOutput `
+            -SummaryJsonPath $cmakeSummaryJson
+
+          # Verify PE64 headers, static .tls, import allowlist & 17/17 version.dll forwarders on CMake stage output
+          python mt\verify_all.py --dll-only --dll (Join-Path $stageDir "version.dll") --selftest-negative
+          if ($LASTEXITCODE -ne 0) { throw "verify_all.py failed on CMake stage version.dll" }
+
+          # Compare flat archive entry set against official build.bat candidate (without altering candidate_win64)
+          $cmakePkgDir = Join-Path $env:RUNNER_TEMP "cmake_verify_pkg_win64"
+          & "$PWD\.github\Scripts\package_release.ps1" `
+            -RepoRoot $PWD `
+            -DllPath (Join-Path $stageDir "version.dll") `
+            -OutDir $cmakePkgDir `
+            -CommitSha $env:GITHUB_SHA
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zBase  = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $env:RUNNER_TEMP "candidate_win64\stellaris_mt_universal_win64.zip"))
+          $zCmake = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $cmakePkgDir "stellaris_mt_universal_win64.zip"))
+          try {
+            $eBase  = @(($zBase.Entries  | ForEach-Object { $_.FullName }) | Sort-Object)
+            $eCmake = @(($zCmake.Entries | ForEach-Object { $_.FullName }) | Sort-Object)
+          } finally {
+            $zBase.Dispose()
+            $zCmake.Dispose()
+          }
+          if (($eBase -join '|') -ne ($eCmake -join '|')) {
+            throw "Archive entry mismatch between build.bat ($($eBase -join ', ')) and CMake ($($eCmake -join ', '))!"
+          }
+
+          # Measure incremental no-op and .def-touch relink timing
+          $swNoop = [System.Diagnostics.Stopwatch]::StartNew()
+          $noopOut = (cmake --build --preset windows-release | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "CMake incremental no-op build failed" }
+          $swNoop.Stop()
+
+          $proxyDef = Get-Item -LiteralPath (Join-Path $PWD "mt\src\version_proxy.def")
+          $origDefTime = $proxyDef.LastWriteTimeUtc
+          try {
+            $proxyDef.LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(2)
+            $swDef = [System.Diagnostics.Stopwatch]::StartNew()
+            cmake --build --preset windows-release
+            if ($LASTEXITCODE -ne 0) { throw "CMake incremental .def relink failed" }
+            $swDef.Stop()
+          } finally {
+            $proxyDef.LastWriteTimeUtc = $origDefTime
+          }
+
+          $legacySha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $PWD "mt\build\stellaris_mt.dll")).Hash.ToLowerInvariant()
+          $cmakeSha  = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $stageDir "version.dll")).Hash.ToLowerInvariant()
+          $summaryMd = @(
+            "### Stage 4 Parallel Build Verification — Windows x64 (CMake + Ninja + CTest)",
+            "- Configure: **$([Math]::Round($swCfg.Elapsed.TotalSeconds, 2))s** | Full Build: **$([Math]::Round($swBuild.Elapsed.TotalSeconds, 2))s** | CTest: **$([Math]::Round($swCtest.Elapsed.TotalSeconds, 2))s**",
+            "- Incremental No-Op: **$([Math]::Round($swNoop.Elapsed.TotalSeconds, 2))s** | `.def` Touch Relink: **$([Math]::Round($swDef.Elapsed.TotalSeconds, 2))s**",
+            "- Official `build.bat` DLL SHA-256: ``$legacySha`` | CMake `stage/version.dll` SHA-256: ``$cmakeSha`` (PE timestamps/PDB GUIDs differ as expected; PE64 17/17 forwarder & archive contracts identical)"
+          ) -join "`n"
+          Write-Host $summaryMd
+          if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summaryMd + "`n") -Encoding UTF8
+          }
+
       - name: Upload release candidate artifact (reused verbatim for local live verification & release)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -80,6 +204,111 @@ jobs:
             --dylib "$PWD/mt/build_macos/libstellaris_mt.dylib" \
             --out-dir "${RUNNER_TEMP}/candidate_macos_arm64" \
             --commit-sha "${GITHUB_SHA}"
+
+      - name: Stage 4 parallel CMake + Ninja + CTest + Mach-O & archive parity verification (isolated build/cmake/macos-arm64-release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ninja >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ninja
+          fi
+
+          CMAKE_DIR="$PWD/build/cmake/macos-arm64-release"
+          STAGE_DIR="${CMAKE_DIR}/stage"
+
+          T0=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          cmake --preset macos-arm64-release
+          T1=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+
+          # Audit compile_commands.json flags against mt/build_macos.sh invariants
+          python3 - "${CMAKE_DIR}/compile_commands.json" <<'PY'
+          import json, sys
+          entries = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          assert len(entries) >= 15, f"Expected >=15 compile entries, got {len(entries)}"
+          saw_hidden_dylib = False
+          saw_default_test_obj = False
+          for e in entries:
+              cmd = e["command"]
+              f = e["file"]
+              for req in ("-O3", "-std=c++20", "-march=armv8.5-a+lse", "-arch arm64", "-Wall", "-Wextra", "-Wno-unused-parameter"):
+                  assert req in cmd, f"Missing '{req}' on {f}: {cmd}"
+              assert "-DNDEBUG" not in cmd, f"Unexpected -DNDEBUG on {f}: {cmd}"
+              if "stellaris_mt.dir" in cmd:
+                  assert "-fvisibility=hidden" in cmd, f"Dylib source missing -fvisibility=hidden: {cmd}"
+                  saw_hidden_dylib = True
+              elif "mts_mac_test_objs.dir" in cmd:
+                  assert "-fvisibility=hidden" not in cmd, f"Test object unexpectedly compiled with -fvisibility=hidden: {cmd}"
+                  assert not f.endswith("mac_entry.cpp"), f"mac_entry.cpp must not be in mts_mac_test_objs: {cmd}"
+                  saw_default_test_obj = True
+          assert saw_hidden_dylib and saw_default_test_obj
+          print(f"[PASS] Audited {len(entries)} macOS compile_commands.json entries")
+          PY
+
+          cmake --build --preset macos-arm64-release --parallel
+          T2=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+
+          # Verify 1:1 CTest suite parity against mt/test/macos/test_mac_*.cpp
+          python3 - "$PWD" "$CMAKE_DIR" <<'PY'
+          import glob, os, re, subprocess, sys
+          repo, bdir = sys.argv[1], sys.argv[2]
+          disk = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(repo, "mt/test/macos/test_mac_*.cpp")))
+          out = subprocess.check_output(["ctest", "--test-dir", bdir, "-N"], text=True)
+          reg = sorted(re.findall(r"Test\s+#\d+:\s+(\S+)", out))
+          assert disk == reg and len(reg) >= 6, f"CTest suite mismatch: disk={disk} vs ctest={reg}"
+          print(f"[PASS] CTest suite set matches disk ({len(reg)} suites): {', '.join(reg)}")
+          PY
+
+          ctest --preset macos-arm64-release --output-on-failure --no-tests=error
+          T3=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+
+          cmake --install "${CMAKE_DIR}" --prefix "${STAGE_DIR}"
+
+          # Verify stage SHA-256 parity and zero stray INI in test directories
+          BIN_SHA="$(shasum -a 256 "${CMAKE_DIR}/bin/libstellaris_mt.dylib" | awk '{print tolower($1)}')"
+          STG_SHA="$(shasum -a 256 "${STAGE_DIR}/libstellaris_mt.dylib" | awk '{print tolower($1)}')"
+          TPL_INI_SHA="$(shasum -a 256 "$PWD/mt/dist/stellaris_mt_macos.ini.example" | awk '{print tolower($1)}')"
+          STG_INI_SHA="$(shasum -a 256 "${STAGE_DIR}/stellaris_mt.ini" | awk '{print tolower($1)}')"
+          [[ "${BIN_SHA}" == "${STG_SHA}" ]] || { echo "[FAIL] stage dylib SHA-256 mismatch"; exit 1; }
+          [[ "${TPL_INI_SHA}" == "${STG_INI_SHA}" ]] || { echo "[FAIL] stage INI SHA-256 mismatch"; exit 1; }
+          if find "${CMAKE_DIR}/tests" "${CMAKE_DIR}/test_wd" -name "stellaris_mt.ini" | grep -q .; then
+            echo "[FAIL] Stray stellaris_mt.ini found in CMake test directories!"
+            exit 1
+          fi
+
+          # Run Mach-O arm64, @rpath install_name, system dependency allowlist & anti-regression verifier
+          python3 mt/verify_macos.py --dylib-only --dylib "${STAGE_DIR}/libstellaris_mt.dylib"
+
+          # Package scratch CMake bundle and compare flat 9-entry archive contract against legacy candidate
+          bash .github/Scripts/package_macos_release.sh \
+            --repo-root "$PWD" \
+            --dylib "${STAGE_DIR}/libstellaris_mt.dylib" \
+            --out-dir "${RUNNER_TEMP}/cmake_verify_macos_arm64" \
+            --commit-sha "${GITHUB_SHA}"
+          diff -u \
+            <(unzip -Z1 "${RUNNER_TEMP}/candidate_macos_arm64/stellaris_mt_v462_macos_arm64.zip" | sort) \
+            <(unzip -Z1 "${RUNNER_TEMP}/cmake_verify_macos_arm64/stellaris_mt_v462_macos_arm64.zip" | sort)
+
+          # Measure incremental no-op build timing
+          T4=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+          cmake --build --preset macos-arm64-release
+          T5=$(python3 -c 'import time; print(f"{time.time():.3f}")')
+
+          LEGACY_SHA="$(shasum -a 256 "$PWD/mt/build_macos/libstellaris_mt.dylib" | awk '{print tolower($1)}')"
+          python3 - "$T0" "$T1" "$T2" "$T3" "$T4" "$T5" "$LEGACY_SHA" "$STG_SHA" <<'PY'
+          import os, sys
+          t0, t1, t2, t3, t4, t5 = (float(x) for x in sys.argv[1:7])
+          leg, cmk = sys.argv[7], sys.argv[8]
+          md = (
+              "### Stage 4 Parallel Build Verification — macOS arm64 (CMake + Ninja + CTest)\n"
+              f"- Configure: **{t1-t0:.2f}s** | Full Build: **{t2-t1:.2f}s** | CTest (6 suites): **{t3-t2:.2f}s** | Incremental No-Op: **{t5-t4:.2f}s**\n"
+              f"- Official `build_macos.sh` dylib SHA-256: `{leg}` | CMake `stage/libstellaris_mt.dylib` SHA-256: `{cmk}`\n"
+          )
+          print(md)
+          s = os.environ.get("GITHUB_STEP_SUMMARY")
+          if s:
+              with open(s, "a", encoding="utf-8") as f:
+                  f.write(md + "\n")
+          PY
 
       - name: Upload macOS arm64 release candidate artifact (v4.6.2 / 9281 ONLY)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
