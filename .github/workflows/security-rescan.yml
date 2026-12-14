@@ -1,0 +1,207 @@
+name: Weekly Supply-Chain Security Rescan (Published Release SBOMs & Python Deps)
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional published GitHub Release tag to rescan (defaults to latest release)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  rescan-published-release:
+    name: Rescan Published Release SBOMs with Latest Vulnerability DB (Read-Only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository (read-only)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify repository third-party source lockfile & install SHA-256-verified Grype + pip-audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/Scripts/verify_dependencies_lock.py
+
+          TOOLS="${RUNNER_TEMP}/pinned_sec_tools"
+          mkdir -p "${TOOLS}"
+          curl -fsSL --retry 3 -o "${TOOLS}/grype.tar.gz" \
+            "https://github.com/anchore/grype/releases/download/v0.87.0/grype_0.87.0_linux_amd64.tar.gz"
+          echo "be710d15f5477e5c77ce03d14e480263415d7ab135e04b8483663f688823087d  ${TOOLS}/grype.tar.gz" | sha256sum -c -
+          tar -xzf "${TOOLS}/grype.tar.gz" -C "${TOOLS}" grype
+          chmod 755 "${TOOLS}/grype"
+
+          "${TOOLS}/grype" db update
+          "${TOOLS}/grype" db status
+
+          python3 -m venv "${RUNNER_TEMP}/sec_venv"
+          "${RUNNER_TEMP}/sec_venv/bin/python" -m pip install --quiet --require-hashes --no-deps \
+            -r .github/requirements-security.txt
+
+      - name: Download published Release SBOMs & run fresh vulnerability rescan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TOOLS="${RUNNER_TEMP}/pinned_sec_tools"
+          WORK="${RUNNER_TEMP}/rescan_work"
+          OUT="${RUNNER_TEMP}/rescan_out"
+          mkdir -p "${WORK}" "${OUT}"
+
+          # Always audit current repository Python requirement lockfiles against fresh PyPI/OSV advisories
+          set +e
+          "${RUNNER_TEMP}/sec_venv/bin/pip-audit" -r .github/requirements-ci.txt --require-hashes --no-deps \
+            -f json -o "${WORK}/pip-audit-ci.json"
+          PIP_CI_RC=$?
+
+          "${RUNNER_TEMP}/sec_venv/bin/pip-audit" -r .github/requirements-security.txt --require-hashes --no-deps \
+            -f json -o "${WORK}/pip-audit-security.json"
+          PIP_SEC_RC=$?
+          set -e
+
+          PIP_AUDIT_VER="$("${RUNNER_TEMP}/sec_venv/bin/pip-audit" --version | awk '{print $2}')"
+
+          if [[ -n "${REQUESTED_TAG}" ]]; then
+            REL_JSON="$(gh release view "${REQUESTED_TAG}" --repo "${GH_REPO}" --json tagName,assets)"
+          else
+            REL_JSON="$(gh release view --repo "${GH_REPO}" --json tagName,assets)"
+          fi
+
+          TAG_NAME="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["tagName"])' <<<"${REL_JSON}")"
+          HAS_SBOMS="$(python3 -c '
+          import json, sys
+          d = json.loads(sys.stdin.read())
+          names = {a["name"] for a in d.get("assets", [])}
+          req = {"sbom-win64.cdx.json", "sbom-macos-arm64.cdx.json", "security-report-win64.json", "security-report-macos-arm64.json"}
+          if req.issubset(names):
+              print("all")
+          elif names & req:
+              print("partial")
+          else:
+              print("none")
+          ' <<<"${REL_JSON}")"
+
+          if [[ "${HAS_SBOMS}" == "partial" ]]; then
+            echo "[FAIL] Release ${TAG_NAME} has partial SBOM/security-report attachments — integrity violation!" >&2
+            exit 1
+          fi
+
+          if [[ "${HAS_SBOMS}" == "none" ]]; then
+            if [[ -n "${REQUESTED_TAG}" ]]; then
+              echo "[FAIL] Explicitly requested release '${TAG_NAME}' has no attached CycloneDX SBOMs." >&2
+              exit 1
+            fi
+            # Legacy release published prior to SBOM rollout: still enforce pip-audit + synthetic lockfile SBOM check
+            echo "[INFO] Latest published release '${TAG_NAME}' predates CycloneDX SBOM attachments; verifying current mimalloc@2.2.7 lockfile & Python dependencies."
+            python3 - "${WORK}/lockfile-sbom.cdx.json" <<'PY'
+          import json, sys
+          lock = json.load(open("security/dependencies.lock.json", "r", encoding="utf-8"))
+          dep = lock["dependencies"][0]
+          cdx = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "version": 1,
+              "components": [{
+                  "type": "library",
+                  "bom-ref": dep["purl"],
+                  "name": dep["name"],
+                  "version": dep["version"],
+                  "purl": dep["purl"],
+                  "cpe": dep["cpe"],
+              }],
+          }
+          json.dump(cdx, open(sys.argv[1], "w", encoding="utf-8"), indent=2)
+          PY
+            set +e
+            "${TOOLS}/grype" "sbom:${WORK}/lockfile-sbom.cdx.json" --fail-on high -o json > "${OUT}/grype-lockfile.json"
+            GRYPE_LOCK_RC=$?
+            set -e
+            cp "${WORK}/pip-audit-ci.json" "${OUT}/pip-audit-ci.json"
+            cp "${WORK}/pip-audit-security.json" "${OUT}/pip-audit-security.json"
+            if [[ "${GRYPE_LOCK_RC}" -ne 0 || "${PIP_CI_RC}" -ne 0 || "${PIP_SEC_RC}" -ne 0 ]]; then
+              echo "[FAIL] Weekly rescan detected vulnerabilities (grype=${GRYPE_LOCK_RC}, pip_ci=${PIP_CI_RC}, pip_sec=${PIP_SEC_RC})!" >&2
+              exit 1
+            fi
+            exit 0
+          fi
+
+          REL_DL="${WORK}/release_assets"
+          mkdir -p "${REL_DL}"
+          gh release download "${TAG_NAME}" \
+            --repo "${GH_REPO}" \
+            --dir "${REL_DL}" \
+            --pattern "sbom-win64.cdx.json" \
+            --pattern "sbom-macos-arm64.cdx.json" \
+            --pattern "security-report-win64.json" \
+            --pattern "security-report-macos-arm64.json"
+
+          REL_COMMIT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["provenance"]["commit_sha"])' "${REL_DL}/security-report-win64.json")"
+
+          set +e
+          "${TOOLS}/grype" "sbom:${REL_DL}/sbom-win64.cdx.json" --fail-on high -o json > "${WORK}/grype-win64.json"
+          GRYPE_WIN_RC=$?
+
+          "${TOOLS}/grype" "sbom:${REL_DL}/sbom-macos-arm64.cdx.json" --fail-on high -o json > "${WORK}/grype-macos.json"
+          GRYPE_MAC_RC=$?
+          set -e
+
+          python3 .github/Scripts/evaluate_vuln_reports.py \
+            --rescan-mode \
+            --exceptions-file security/vuln-exceptions.json \
+            --previous-report-win64 "${REL_DL}/security-report-win64.json" \
+            --previous-report-macos "${REL_DL}/security-report-macos-arm64.json" \
+            --grype-win64-json "${WORK}/grype-win64.json" \
+            --grype-win64-exit-code "${GRYPE_WIN_RC}" \
+            --grype-macos-json "${WORK}/grype-macos.json" \
+            --grype-macos-exit-code "${GRYPE_MAC_RC}" \
+            --pip-audit-run "requirements-ci:${WORK}/pip-audit-ci.json:${PIP_CI_RC}" \
+            --pip-audit-run "requirements-security:${WORK}/pip-audit-security.json:${PIP_SEC_RC}" \
+            --pip-audit-version "${PIP_AUDIT_VER}" \
+            --sbom-win64 "${REL_DL}/sbom-win64.cdx.json" \
+            --sbom-macos "${REL_DL}/sbom-macos-arm64.cdx.json" \
+            --repository "${GH_REPO}" \
+            --commit-sha "${REL_COMMIT}" \
+            --workflow "${GITHUB_WORKFLOW_REF}" \
+            --event-name "${GITHUB_EVENT_NAME}" \
+            --ref "${GITHUB_REF}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --report-win64-out "${OUT}/rescan-security-report-win64-${TAG_NAME}.json" \
+            --report-macos-out "${OUT}/rescan-security-report-macos-arm64-${TAG_NAME}.json"
+
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "### Weekly Supply-Chain Security Rescan — \`${TAG_NAME}\`"
+              echo "- Source commit: \`${REL_COMMIT}\`"
+              echo "- Grype exit codes: win64=\`${GRYPE_WIN_RC}\`, macOS=\`${GRYPE_MAC_RC}\`"
+              echo "- pip-audit exit codes: ci=\`${PIP_CI_RC}\`, security=\`${PIP_SEC_RC}\`"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload historical weekly vulnerability rescan reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stellaris-mt-weekly-rescan-report
+          path: ${{ runner.temp }}/rescan_out/*
+          if-no-files-found: warn
+          retention-days: 90

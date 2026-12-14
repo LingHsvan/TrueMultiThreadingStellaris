@@ -1,0 +1,474 @@
+{
+  "schema_version": 1,
+  "description": "Immutable third-party source lockfile for TrueMultiThreadingStellaris. Ordinary builds run read-only verification only; automatic lockfile rewrites during builds are strictly forbidden.",
+  "dependencies": [
+    {
+      "id": "mimalloc",
+      "name": "mimalloc",
+      "path": "mt/third_party/mimalloc",
+      "upstream_repo": "microsoft/mimalloc",
+      "upstream_url": "https://github.com/microsoft/mimalloc",
+      "version": "2.2.7",
+      "upstream_commit": "6a53d72d46a1a641d8e5793db37cb2da60e04192",
+      "purl": "pkg:github/microsoft/mimalloc@2.2.7",
+      "cpe": "cpe:2.3:a:microsoft:mimalloc:2.2.7:*:*:*:*:*:*:*",
+      "license": "MIT",
+      "license_file": "mt/third_party/mimalloc/LICENSE",
+      "license_notice_path": "THIRD_PARTY_NOTICES.md",
+      "linkage": "static",
+      "entry_point": "mt/third_party/mimalloc/src/static.c",
+      "linked_into": [
+        {
+          "platform": "win64",
+          "binary": "version.dll",
+          "in_game_process": true
+        }
+      ],
+      "allowed_local_patches": [],
+      "file_count": 63,
+      "files": [
+        {
+          "path": ".gitattributes",
+          "normalization": "lf",
+          "sha256": "0e7396312e358020fe7b8ff6199b0a5cd4414b4574fbb0278e6227c811c10a45",
+          "normalized_size": 209,
+          "git_blob_oid": "fece22f72d6a51fab843d5e88726d01caddb25b61309b85f9365e9f2a1702ed3"
+        },
+        {
+          "path": ".gitignore",
+          "normalization": "lf",
+          "sha256": "a0fd9cfec8bf195e969583e460f82d51af173292f44e80ed4a541be7b12fc2b6",
+          "normalized_size": 139,
+          "git_blob_oid": "b67b4404ee2e66c185601a0feb80d52fd7cb110d3bcc4aa174ce987b415412f1"
+        },
+        {
+          "path": "CMakeLists.txt",
+          "normalization": "lf",
+          "sha256": "11575cb3ab548ed6453269c5f9291e7eca11555d703e770d0b55f2912e55c9e9",
+          "normalized_size": 31984,
+          "git_blob_oid": "eb470bcd69ba047ff53ae8960734a4a9edd8f6793a11159d6f50bae055b62bf1"
+        },
+        {
+          "path": "LICENSE",
+          "normalization": "lf",
+          "sha256": "82ade5d7d9b029044b5fbbc326207fc47c2d44ee4dd71e8a559c36d728217de9",
+          "normalized_size": 1096,
+          "git_blob_oid": "e4f09788e4047723ed16eb2eb8a83bbac78e3b77e428a6868bdd1bd2bfd22979"
+        },
+        {
+          "path": "SECURITY.md",
+          "normalization": "lf",
+          "sha256": "7b6976eec43edfa68b79a459dd089c56b7a395916dbf1a01bd11e6d86e12128f",
+          "normalized_size": 2656,
+          "git_blob_oid": "c91d7807562edd3aa4c27c9aaa26ec4105b08592c1c209f5520d56d1053cc78b"
+        },
+        {
+          "path": "azure-pipelines.yml",
+          "normalization": "lf",
+          "sha256": "246b57085ee24b1ddb34898f7a2c9ba79ae7e7a6da62fd4960372a27fb1b12b7",
+          "normalized_size": 7221,
+          "git_blob_oid": "3261bee9341eb2870f562c8084ec450caa26f2e73fac69c370ce711bbebac384"
+        },
+        {
+          "path": "cmake/JoinPaths.cmake",
+          "normalization": "lf",
+          "sha256": "794b0d8fa62a3b798c7df12d50114580d1a47a234bfb6b4d83092eb646a6ecc4",
+          "normalized_size": 817,
+          "git_blob_oid": "f3194fd16e074bb748eda4c13073d3701f2180bb7799be34ebd9480c29decd09"
+        },
+        {
+          "path": "cmake/mimalloc-config-version.cmake",
+          "normalization": "lf",
+          "sha256": "91ac0e53f7af4ec298cf842f8c7be76e9b66c561168b503408c7402134316fb9",
+          "normalized_size": 660,
+          "git_blob_oid": "bfe56fe30d288ba3d50506f6d1e8afd89d24b63e11a5e9913db2154f6a8225ce"
+        },
+        {
+          "path": "cmake/mimalloc-config.cmake",
+          "normalization": "lf",
+          "sha256": "68c82ea18f0c0408b4ecded6c6519945bad5b9bde580fb01644edff9f0130505",
+          "normalized_size": 833,
+          "git_blob_oid": "576206098f54966dda35726357750c9e70e515034a49113d2860f7542f489116"
+        },
+        {
+          "path": "contrib/docker/alpine-arm32v7/Dockerfile",
+          "normalization": "lf",
+          "sha256": "2f789ecf490c10093754fffb737ebb2f790a71b672de92100910e963f24a04cd",
+          "normalized_size": 681,
+          "git_blob_oid": "0322e8e9838b292372775e156428964a642e2f25a4d942c453d43d8a5756104c"
+        },
+        {
+          "path": "contrib/docker/alpine-x86/Dockerfile",
+          "normalization": "lf",
+          "sha256": "051865bd7f532b60cd0824d67807e8074723f3d66eb63dcdc740ae72534090d4",
+          "normalized_size": 681,
+          "git_blob_oid": "00f15b65151ffcb6b1f4e8e8bd243a6cbc200e512d8434859ba7dbb49e030e91"
+        },
+        {
+          "path": "contrib/docker/alpine/Dockerfile",
+          "normalization": "lf",
+          "sha256": "f8ebe55bfea6a584aa48644191610023dc2e67be3b208efe5c8a1c0b42ae225c",
+          "normalized_size": 435,
+          "git_blob_oid": "9a99b29cc684c5ce20cdf3f5ea459117b2856482c3cf34d010e9ac48e07b270c"
+        },
+        {
+          "path": "contrib/docker/manylinux-x64/Dockerfile",
+          "normalization": "lf",
+          "sha256": "d469f07189c00c8047e398088654350ffe23767b78697a987493a4abb84ca5e3",
+          "normalized_size": 513,
+          "git_blob_oid": "ff25cadd3bcbe9d9fc7798a6cc332d8f406279825686ad754b7c32eee09e1afe"
+        },
+        {
+          "path": "contrib/docker/readme.md",
+          "normalization": "lf",
+          "sha256": "acfaf0235908dba722fa742c19dc9936c51345793808fb4864de5987db8074fb",
+          "normalized_size": 158,
+          "git_blob_oid": "aaa22718e2dcda626e08bf2d7ade6ece2108609ff8ec3947b2eae347dffafd92"
+        },
+        {
+          "path": "contrib/vcpkg/portfile.cmake",
+          "normalization": "lf",
+          "sha256": "dc8c5c758b2eb8a7ad958c9c7a17a028e7c7e270417290cbcdcfc607dd6afc07",
+          "normalized_size": 2002,
+          "git_blob_oid": "d0b34983689dea2a42989ca7f598315ccf758f8c0e36f7ef0cff68700e84a85d"
+        },
+        {
+          "path": "contrib/vcpkg/readme.md",
+          "normalization": "lf",
+          "sha256": "ce2d363cc8849e45d21bcca8e0971b3e1eb7e0ae7d798ea83d12ef3e5dafb632",
+          "normalized_size": 1571,
+          "git_blob_oid": "9b06e5ec18069f110f482231bf74cd4c882928576432f6ee9fbfc8481e8e5233"
+        },
+        {
+          "path": "contrib/vcpkg/usage",
+          "normalization": "lf",
+          "sha256": "6988a39550201c71cb4f6ec8067660ecec2af1f7e01f781f876fbc6040ea0d71",
+          "normalized_size": 672,
+          "git_blob_oid": "d14ddf62e1e6543b967d797dcd3a3e38371466afad53551ff98d2b98f83c6eb8"
+        },
+        {
+          "path": "contrib/vcpkg/vcpkg-cmake-wrapper.cmake",
+          "normalization": "lf",
+          "sha256": "a424068f853e3319a8ce053367532ae538f7e7c2e0f78530c80d95c230d1325b",
+          "normalized_size": 966,
+          "git_blob_oid": "ba9adc42ae7eb6adc7bca20d1e73952da8d57c1d2a96dda56edce18abc1737f7"
+        },
+        {
+          "path": "contrib/vcpkg/vcpkg.json",
+          "normalization": "lf",
+          "sha256": "784abe520f1eba6527d56b84a4e4b832f6aede668232da1701ebb3f2e02f1b12",
+          "normalized_size": 1474,
+          "git_blob_oid": "006b770ba08a14d51b91b49ed2695f99b4b42382b30cad0c319529e14ca0b82c"
+        },
+        {
+          "path": "include/mimalloc-new-delete.h",
+          "normalization": "lf",
+          "sha256": "dd4f25cae53209d45d73f8e6a2b9c219e8fc7434d97f20eba9af1a8b850030fd",
+          "normalized_size": 4044,
+          "git_blob_oid": "e6e495a62b20a871c6dcad68fc882861d36a21325d5f8f2c5af66319cb70004b"
+        },
+        {
+          "path": "include/mimalloc-override.h",
+          "normalization": "lf",
+          "sha256": "243db1b073ce985873545b746288546efb8ccadeb9860e674a7f0f701af8bac9",
+          "normalized_size": 3165,
+          "git_blob_oid": "558ba2faf9805f1ad5e6e35991851355718ab3326d1f6732c2c41dbb99dac47b"
+        },
+        {
+          "path": "include/mimalloc-stats.h",
+          "normalization": "lf",
+          "sha256": "24f4e5ddaee098a5d85f2265afa3d2d7ec58f2889ceaf089018e095b48a17c55",
+          "normalized_size": 4143,
+          "git_blob_oid": "8fdcc13cbfbcacfc44af07d5b9509d2642b17c4e34f38f2309bc2f5f70d849b0"
+        },
+        {
+          "path": "include/mimalloc.h",
+          "normalization": "lf",
+          "sha256": "6a07f11d6b06762d485d1eabe5b26e59e05d1d85da8c5f39c2f70ff764eb8fff",
+          "normalized_size": 41720,
+          "git_blob_oid": "390ebd76cd2c4662de4fa4754a498a034d750eca734275d57d6817da49d099d9"
+        },
+        {
+          "path": "include/mimalloc/atomic.h",
+          "normalization": "lf",
+          "sha256": "6862e37b7a4b9582ce61d2b7edaacd9809c83a4f84298a690cebcb5a11f350f1",
+          "normalized_size": 22034,
+          "git_blob_oid": "2137d97f11559ca3b084f0fb6e5c0aac4e37030e425264e58a9af1e267c01ba4"
+        },
+        {
+          "path": "include/mimalloc/internal.h",
+          "normalization": "lf",
+          "sha256": "0972293ca243a37920f2159b180f288310b1184f907a8e740019f7f74465ad1e",
+          "normalized_size": 44402,
+          "git_blob_oid": "fd306b863a2548a74e010ffd807b4a965f957164be1caedffdefb7c71211d4e2"
+        },
+        {
+          "path": "include/mimalloc/prim.h",
+          "normalization": "lf",
+          "sha256": "9259b3c5cb24b51c106f70faa81002e810c87506c72f9cee75bebca7d8f7325d",
+          "normalized_size": 19388,
+          "git_blob_oid": "bd495000498157ea557816565b6fbeb6cc0594ed248b41030ee0bd9f90a61b01"
+        },
+        {
+          "path": "include/mimalloc/track.h",
+          "normalization": "lf",
+          "sha256": "083c3feca95d618eabbee83e72f9158fbfcf20c37d67e8625a19089b5a350be5",
+          "normalized_size": 5404,
+          "git_blob_oid": "a163d36d89b3b96c2006bc2473c4185cb07e3ebbe4179f2345d4d3b231721e1f"
+        },
+        {
+          "path": "include/mimalloc/types.h",
+          "normalization": "lf",
+          "sha256": "97a52b16377c88b590462b6ae5091251415dde2e95e1e31d086343590936f786",
+          "normalized_size": 31695,
+          "git_blob_oid": "bb8d6f21fe5860c9a04832fee5a5f25b0f5fb3067ddeb532fd2b28020518ca07"
+        },
+        {
+          "path": "mimalloc.pc.in",
+          "normalization": "lf",
+          "sha256": "27fd6b048ba058ee1ceca1f8c881ba50deaede7464e6f8dcaab6b34515365014",
+          "normalized_size": 340,
+          "git_blob_oid": "c81519f52d7e651c75cf20b44e161971e5fb9e819cde3916aedbd9a32095a537"
+        },
+        {
+          "path": "readme.md",
+          "normalization": "lf",
+          "sha256": "f15d6d149b5487012edcc384817570d064454f165dab0a1bacecde76212eb9b7",
+          "normalized_size": 53999,
+          "git_blob_oid": "878844a18a957da3080bb6355b6378ccf0f712e82398c4e48fbbc87842374eea"
+        },
+        {
+          "path": "src/alloc-aligned.c",
+          "normalization": "lf",
+          "sha256": "271de066db66960b1587c91982778589be0852d5fcd2815c9534258ab78d8848",
+          "normalized_size": 18123,
+          "git_blob_oid": "360db16903d2ce954572526867267197f5d6023a65ad0382f4775a69d717a382"
+        },
+        {
+          "path": "src/alloc-override.c",
+          "normalization": "lf",
+          "sha256": "5981d56a03d16720c2b1f99c162a24e40e3ee345d807a5a5bf9cf38d1804531d",
+          "normalized_size": 17196,
+          "git_blob_oid": "60616e9267715dbe8b5f4f03c6d73a5b881214b21a5d62274209977c9aa8f1b6"
+        },
+        {
+          "path": "src/alloc-posix.c",
+          "normalization": "lf",
+          "sha256": "4110c34bbd3f212055354cca73303acc773f383a84e37e8db9d4df95338e374d",
+          "normalized_size": 6618,
+          "git_blob_oid": "7b0e3e565236c359d5b1f421109efceb6cf08ef041373dc79bfd674842205d1e"
+        },
+        {
+          "path": "src/alloc.c",
+          "normalization": "lf",
+          "sha256": "87e6959b7d52c783d6c62c840b5f1cf7099fc2b030b6e1815d12b6a6ed397257",
+          "normalized_size": 26720,
+          "git_blob_oid": "ed00f5888f1ea258374905fbedfc8be3f515c37bb52bb5609b07cc496a207935"
+        },
+        {
+          "path": "src/arena-abandon.c",
+          "normalization": "lf",
+          "sha256": "9a663611e9c73e42f73bbd42ea4c7869099b8e34c7a5968e27b373af8db1e951",
+          "normalized_size": 16712,
+          "git_blob_oid": "7e0c1471741dfc3dd8d2e1ab5c45a106088f9f1ddeebd11de7a28100485d6113"
+        },
+        {
+          "path": "src/arena.c",
+          "normalization": "lf",
+          "sha256": "d27b5e88d21aed191412f8ab796c6a99ac6cabbd090152648fb3dd0b98ef6069",
+          "normalized_size": 44483,
+          "git_blob_oid": "e07deb78cfe200f283b2e72d85bb068ef1d907a0b6f90881ca36fbb8ed306c32"
+        },
+        {
+          "path": "src/bitmap.c",
+          "normalization": "lf",
+          "sha256": "91d1249dc93cfb9906d19d74539be07259f9699236145dfbb256f0aa56a5367d",
+          "normalized_size": 19367,
+          "git_blob_oid": "bcb49b973fa90a81a18411e43d59d381ff0f98a83a078b6340004d8380a4d7f7"
+        },
+        {
+          "path": "src/bitmap.h",
+          "normalization": "lf",
+          "sha256": "a1c4d3d6eadfd36e0cd06abddccf54387abd6f43d8b2638cb36bd0f162d560c4",
+          "normalized_size": 6218,
+          "git_blob_oid": "d9ccf5daf78a2fde5c54eaf07beded73b3299e3feae36768dd1a95ecee70b582"
+        },
+        {
+          "path": "src/free.c",
+          "normalization": "lf",
+          "sha256": "e7541ef9e6566cdb97d95fcd5363270ac2a71896a2972a6ae8016746054367a8",
+          "normalized_size": 24096,
+          "git_blob_oid": "baa2de22b0d0f68cfacf4153651656ea2a251878291b902d653baaba1e7324ba"
+        },
+        {
+          "path": "src/heap.c",
+          "normalization": "lf",
+          "sha256": "efc20e4793f4ba367fc857c36f09cb4ce5da525bdf02dd13db33622548037002",
+          "normalized_size": 25667,
+          "git_blob_oid": "804c05802c04c9cf2a80f08122105ad99025eb4ef8a08d4ec7509d30623f2876"
+        },
+        {
+          "path": "src/init.c",
+          "normalization": "lf",
+          "sha256": "3e9268197df7e9af552ce79064cff70550846cf9b10aa2a1d05c7d8ee1b64832",
+          "normalized_size": 26729,
+          "git_blob_oid": "4396b920ceb69268ef6e60a01a9a71097a7223017062510c16d4c6305ec873e9"
+        },
+        {
+          "path": "src/libc.c",
+          "normalization": "lf",
+          "sha256": "cc95a633f509e9b1629afc6947d0956faa29086dd2fd4a179d1493b4a9def0dd",
+          "normalized_size": 10203,
+          "git_blob_oid": "3238becece1c3514f6c48041db3a7e6b913a8c53cedd95499d929d0a74508b18"
+        },
+        {
+          "path": "src/options.c",
+          "normalization": "lf",
+          "sha256": "1e5949386d25586ce6fbc2c4fcce50822baced5f938ffc7eec409e5e08a1ecaa",
+          "normalized_size": 25826,
+          "git_blob_oid": "3d2d76bbbb799da2ce8f53109422c6cd363cac204ef3af31070ac8013b8311aa"
+        },
+        {
+          "path": "src/os.c",
+          "normalization": "lf",
+          "sha256": "f35f9ab306dc8e7a6f8084749923daadd8d2be267a9aec537cf6bc52b0f45910",
+          "normalized_size": 30417,
+          "git_blob_oid": "4d01861f03bac943678a0ccd5d4ba4977a0f16363df2e2d2bd6cde33a5dbfb42"
+        },
+        {
+          "path": "src/page-queue.c",
+          "normalization": "lf",
+          "sha256": "1959ccba33590f2ed2d25398dc99bd6b9fa8ce477f8f2651a3805a7241e4fdd4",
+          "normalized_size": 13919,
+          "git_blob_oid": "3506b03710fb18af3dbce6247a1bc08b868f1b3fd20cb624e7b15670ecf8bf18"
+        },
+        {
+          "path": "src/page.c",
+          "normalization": "lf",
+          "sha256": "a38844de3e577cb0807a799e336a1e016b27ec7632801bad7da6f8864ad72cd0",
+          "normalized_size": 40189,
+          "git_blob_oid": "749f98213654e3e5948b06dfd0efdfa405b065dd164feb610c36834929948c64"
+        },
+        {
+          "path": "src/prim/emscripten/prim.c",
+          "normalization": "lf",
+          "sha256": "748cb8e62a1382d8480581e0cb79c367b2626b419259b5fedcfd1fafb4b5c34f",
+          "normalized_size": 7607,
+          "git_blob_oid": "d33f2cc2394f92605297bee9c8fa5cc89318db0b2803aafb07a66f3be3c44ade"
+        },
+        {
+          "path": "src/prim/osx/alloc-override-zone.c",
+          "normalization": "lf",
+          "sha256": "25cb30bab517d245fd50aeea28d66d42f767e822b4c0c674bd245a5ffc42ab12",
+          "normalized_size": 13689,
+          "git_blob_oid": "e224698d253c0a9959e303cfed2f7f025d0ebc43478d3cf7b02c35075d766dad"
+        },
+        {
+          "path": "src/prim/osx/prim.c",
+          "normalization": "lf",
+          "sha256": "247a9952465eb105be03a9962e922b085ce5d52034775551a61cd8594275be73",
+          "normalized_size": 489,
+          "git_blob_oid": "9f6b95ddd0c4c754700b64f1bab32407140bdaa7519971fc0d38f7e7ff90775a"
+        },
+        {
+          "path": "src/prim/prim.c",
+          "normalization": "lf",
+          "sha256": "cc771788e5ba591efb681829a8724f8662a1f50f3db39cf5ebe7738b8ed57e44",
+          "normalized_size": 2443,
+          "git_blob_oid": "9cd740df32861c7754b70134a02221eb7e9065cf6a476f6df3ffb24091966b3c"
+        },
+        {
+          "path": "src/prim/readme.md",
+          "normalization": "lf",
+          "sha256": "792531421c247fca0766ff7630057ec491173578ca4d1919ae34f05eb289ccf4",
+          "normalized_size": 456,
+          "git_blob_oid": "dc166ab16aad7937235001dc12ca3596f15df69ede96d94625b717bc660151c2"
+        },
+        {
+          "path": "src/prim/unix/prim.c",
+          "normalization": "lf",
+          "sha256": "9429e0fc57190b1f85c9f295427f4b5c5a1d9d30f589735c01c5b8c7b0c05656",
+          "normalized_size": 33070,
+          "git_blob_oid": "803681eb4e1e722d9e46273196051ac7fd62618f75d3ca9e622cb43b2c3729a2"
+        },
+        {
+          "path": "src/prim/wasi/prim.c",
+          "normalization": "lf",
+          "sha256": "d65cc32745d4a21db353f407e207c6515849c57fc1c3d35def264b6f231e3f4e",
+          "normalized_size": 8391,
+          "git_blob_oid": "10b1412bb0599ab02869c085b85105dbc86b6fd25764a8563915db040462e6d6"
+        },
+        {
+          "path": "src/prim/windows/etw-mimalloc.wprp",
+          "normalization": "lf",
+          "sha256": "f70e61a1f2fe63da2f51c581895cf4a0918a9bffb0cf8600171f297141446962",
+          "normalized_size": 2525,
+          "git_blob_oid": "9d759768f1e816317c6449ca074bb235065ad34fd06c62909732d2ec0a29bc8d"
+        },
+        {
+          "path": "src/prim/windows/etw.h",
+          "normalization": "lf",
+          "sha256": "4f3110ef2054c95cb275be96cb279224d3d46a728c5117bd1435425f382de778",
+          "normalized_size": 36194,
+          "git_blob_oid": "9217a78bb8060e8559aa997e52a14f9cead50eed8f3da825a53fd1431dc475f4"
+        },
+        {
+          "path": "src/prim/windows/etw.man",
+          "normalization": "raw",
+          "sha256": "445e6a70f9728fcc76a5ba52079336064d5e2257c2969023f1c64bf943776f54",
+          "normalized_size": 3926,
+          "git_blob_oid": "90560081b845e941af6e5fff4ea0ffc9a052dd23e0c66bad6456b54381748458"
+        },
+        {
+          "path": "src/prim/windows/prim.c",
+          "normalization": "lf",
+          "sha256": "08c222c8a5bbdcecf5c19cb43027a0484e730f6cf8ef8466a0b34062c8a14e6e",
+          "normalized_size": 34549,
+          "git_blob_oid": "d142a83b2864e3332427810213fda0a5b5cac892646128c844e6e5433d8373de"
+        },
+        {
+          "path": "src/prim/windows/readme.md",
+          "normalization": "lf",
+          "sha256": "1bcb43eef7fcddf6d8f18c6d5ee9bd350090ed183a1009d4f1c9b4d81a205bb9",
+          "normalized_size": 548,
+          "git_blob_oid": "328264645c2f46fbcd736c4927f1aadcb6dd78a16122cedb448ea13671068592"
+        },
+        {
+          "path": "src/random.c",
+          "normalization": "lf",
+          "sha256": "b00e56783fade90cc75ff66a493d6fc13114fe10fc323f3638f229cd4575daa2",
+          "normalized_size": 9043,
+          "git_blob_oid": "92a832d2683a873af7d8c0306f3172836d8d74fa2ce2cd464a7e741a3a962c88"
+        },
+        {
+          "path": "src/segment-map.c",
+          "normalization": "lf",
+          "sha256": "ed2543a64f19dffbbb6cef5e165f2da1b7655b4eaf05dd08278af77bba1d0f0f",
+          "normalized_size": 6330,
+          "git_blob_oid": "c1018a77cb4772c1b52c29dbf88e3b2aeddeeb4ac782eb93c66be93af5c5737a"
+        },
+        {
+          "path": "src/segment.c",
+          "normalization": "lf",
+          "sha256": "b550dab083d52f1c0abe0c4b9c2b4c7fbbc13208d73f7bb65b99ef050f9f7d2f",
+          "normalized_size": 72758,
+          "git_blob_oid": "41525805526e99cb374a0cd85e2d8b938a5391d30fbdea2378aa288d5093ae1d"
+        },
+        {
+          "path": "src/static.c",
+          "normalization": "lf",
+          "sha256": "81e27487e494d2b32cb16a2605d61ee64fe3a71c409d5be3a673950ff769bd73",
+          "normalized_size": 1296,
+          "git_blob_oid": "97644d051d2a72a40f801f34bab4d583118c805ff0fbe2f7eb19830ed3d46350"
+        },
+        {
+          "path": "src/stats.c",
+          "normalization": "lf",
+          "sha256": "d0561970661a9d25142bfe4b64079381a2b99b606a8f682ea5d8da279243adf7",
+          "normalized_size": 23800,
+          "git_blob_oid": "bc6a9689e3fbc20688d1bc603c44bc53a900b8e1bf31a74f2836bf87a4607a5b"
+        }
+      ]
+    }
+  ]
+}

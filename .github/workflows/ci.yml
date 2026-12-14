@@ -24,6 +24,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify third-party dependency lockfile before build (read-only)
+        shell: pwsh
+        run: |
+          python .github/Scripts/verify_dependencies_lock.py
+
       - name: Build, run 34-suite test matrix & verify PE64 forwarder contract
         uses: ./.github/actions/windows-build-and-verify
         with:
@@ -191,6 +196,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify third-party dependency lockfile before build (read-only)
+        shell: bash
+        run: |
+          python3 .github/Scripts/verify_dependencies_lock.py
+
       - name: Build libstellaris_mt.dylib & run all 6 macOS arm64 test suites
         shell: bash
         run: |
@@ -319,5 +329,282 @@ jobs:
             ${{ runner.temp }}/candidate_macos_arm64/libstellaris_mt.dylib
             ${{ runner.temp }}/candidate_macos_arm64/SHA256SUMS_MACOS.txt
             ${{ runner.temp }}/candidate_macos_arm64/CANDIDATE_MANIFEST_MACOS.json
+          if-no-files-found: error
+          retention-days: 30
+
+  defender-scan-win64:
+    name: Windows Defender Candidate Malware Scan (Read-Only)
+    needs: [ windows-x64 ]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository (read-only)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download official Windows x64 candidate artifact from current workflow run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stellaris-mt-candidate-win64
+          path: ${{ runner.temp }}/scan_in_win64
+
+      - name: Safely extract Windows candidate ZIP & run fail-closed Microsoft Defender scan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candDir = Join-Path $env:RUNNER_TEMP "scan_in_win64"
+          $extDir  = Join-Path $env:RUNNER_TEMP "quarantine_win64"
+          $outDir  = Join-Path $env:RUNNER_TEMP "defender_out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          python .github/Scripts/extract_and_verify_candidate.py `
+            --platform win64 `
+            --candidate-dir $candDir `
+            --extract-dir $extDir `
+            --expected-commit-sha $env:GITHUB_SHA
+
+          & "$PWD\.github\Scripts\scan_defender.ps1" `
+            -CandidateDir $candDir `
+            -ExtractedDir $extDir `
+            -ReportOut (Join-Path $outDir "defender-report-win64.json")
+
+      - name: Upload sanitized Microsoft Defender report artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stellaris-mt-defender-report-win64
+          path: ${{ runner.temp }}/defender_out/defender-report-win64.json
+          if-no-files-found: error
+          retention-days: 30
+
+  supply-chain-security:
+    name: Supply-Chain Security (ClamAV + CycloneDX SBOM + Grype + pip-audit)
+    needs: [ windows-x64, macos-arm64, defender-scan-win64 ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Checkout repository (read-only)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Run third-party lockfile verifier & supply-chain security acceptance suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/Scripts/verify_dependencies_lock.py
+          python3 .github/Scripts/test_supply_chain.py
+
+      - name: Download official Windows & macOS candidate artifacts + Defender report from current run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/ci_artifacts
+          pattern: stellaris-mt-*
+
+      - name: Resolve current workflow run candidate artifact IDs via GitHub API
+        id: art_meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          API_JSON="${RUNNER_TEMP}/run_artifacts.json"
+          gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/artifacts" > "${API_JSON}"
+          python3 - "${API_JSON}" "${GITHUB_OUTPUT}" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          by_name = {a["name"]: a for a in data.get("artifacts", []) if not a.get("expired")}
+          win = by_name["stellaris-mt-candidate-win64"]
+          mac = by_name["stellaris-mt-candidate-macos-arm64"]
+          with open(sys.argv[2], "a", encoding="utf-8") as out:
+              out.write(f"win64_id={win['id']}\n")
+              out.write(f"win64_digest={win.get('digest') or ''}\n")
+              out.write(f"macos_id={mac['id']}\n")
+              out.write(f"macos_digest={mac.get('digest') or ''}\n")
+          PY
+
+      - name: Safely extract both candidate ZIPs into isolated quarantine directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP}/sec_work"
+          mkdir -p "${WORK}"
+
+          python3 .github/Scripts/extract_and_verify_candidate.py \
+            --platform win64 \
+            --candidate-dir "${RUNNER_TEMP}/ci_artifacts/stellaris-mt-candidate-win64" \
+            --extract-dir "${WORK}/extracted_win64" \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --summary-out "${WORK}/win64_extraction_summary.json"
+
+          python3 .github/Scripts/extract_and_verify_candidate.py \
+            --platform macos-arm64 \
+            --candidate-dir "${RUNNER_TEMP}/ci_artifacts/stellaris-mt-candidate-macos-arm64" \
+            --extract-dir "${WORK}/extracted_macos_arm64" \
+            --expected-commit-sha "${GITHUB_SHA}" \
+            --summary-out "${WORK}/macos_extraction_summary.json"
+
+      - name: Refresh ClamAV virus signatures, scan raw ZIPs + extracted files & verify Defender + ClamAV reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP}/sec_work"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam --stdout
+
+          CLAM_VER="$(clamscan --version | head -n 1)"
+          echo "ClamAV engine & signature DB: ${CLAM_VER}"
+
+          set +e
+          clamscan --recursive --infected --log="${WORK}/clamav-report.txt" \
+            "${RUNNER_TEMP}/ci_artifacts/stellaris-mt-candidate-win64" \
+            "${WORK}/extracted_win64" \
+            "${RUNNER_TEMP}/ci_artifacts/stellaris-mt-candidate-macos-arm64" \
+            "${WORK}/extracted_macos_arm64"
+          CLAM_RC=$?
+          set -e
+
+          python3 .github/Scripts/verify_security_scans.py \
+            --defender-report "${RUNNER_TEMP}/ci_artifacts/stellaris-mt-defender-report-win64/defender-report-win64.json" \
+            --clamav-log "${WORK}/clamav-report.txt" \
+            --clamav-exit-code "${CLAM_RC}" \
+            --clamav-version-output "${CLAM_VER}" \
+            --win64-extraction-summary "${WORK}/win64_extraction_summary.json" \
+            --macos-extraction-summary "${WORK}/macos_extraction_summary.json" \
+            --summary-out "${WORK}/scan-verification-summary.json"
+
+      - name: Install SHA-256-verified Syft v1.19.0 & Grype v0.87.0 and isolated hash-locked pip-audit v2.9.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS="${RUNNER_TEMP}/pinned_sec_tools"
+          mkdir -p "${TOOLS}"
+
+          curl -fsSL --retry 3 -o "${TOOLS}/syft.tar.gz" \
+            "https://github.com/anchore/syft/releases/download/v1.19.0/syft_1.19.0_linux_amd64.tar.gz"
+          echo "1dec148ea36aef68a866e35528974b5dbc106ba0b545f1a262ad977d48294637  ${TOOLS}/syft.tar.gz" | sha256sum -c -
+          tar -xzf "${TOOLS}/syft.tar.gz" -C "${TOOLS}" syft
+          chmod 755 "${TOOLS}/syft"
+
+          curl -fsSL --retry 3 -o "${TOOLS}/grype.tar.gz" \
+            "https://github.com/anchore/grype/releases/download/v0.87.0/grype_0.87.0_linux_amd64.tar.gz"
+          echo "be710d15f5477e5c77ce03d14e480263415d7ab135e04b8483663f688823087d  ${TOOLS}/grype.tar.gz" | sha256sum -c -
+          tar -xzf "${TOOLS}/grype.tar.gz" -C "${TOOLS}" grype
+          chmod 755 "${TOOLS}/grype"
+
+          "${TOOLS}/grype" db update
+          "${TOOLS}/grype" db status
+
+          python3 -m venv "${RUNNER_TEMP}/sec_venv"
+          "${RUNNER_TEMP}/sec_venv/bin/python" -m pip install --quiet --require-hashes --no-deps \
+            -r .github/requirements-security.txt
+
+      - name: Generate CycloneDX 1.5 SBOMs, run Grype & pip-audit, and evaluate vulnerability gate
+        shell: bash
+        env:
+          WIN64_ART_ID: ${{ steps.art_meta.outputs.win64_id }}
+          WIN64_ART_DIGEST: ${{ steps.art_meta.outputs.win64_digest }}
+          MACOS_ART_ID: ${{ steps.art_meta.outputs.macos_id }}
+          MACOS_ART_DIGEST: ${{ steps.art_meta.outputs.macos_digest }}
+        run: |
+          set -euo pipefail
+          TOOLS="${RUNNER_TEMP}/pinned_sec_tools"
+          WORK="${RUNNER_TEMP}/sec_work"
+          OUT="${RUNNER_TEMP}/security_reports_out"
+          mkdir -p "${OUT}"
+
+          "${TOOLS}/syft" "dir:${WORK}/extracted_win64" -o "cyclonedx-json=${WORK}/win64.raw.cdx.json"
+          "${TOOLS}/syft" "dir:${WORK}/extracted_macos_arm64" -o "cyclonedx-json=${WORK}/macos.raw.cdx.json"
+
+          python3 .github/Scripts/generate_sbom.py \
+            --platform win64 \
+            --candidate-dir "${RUNNER_TEMP}/ci_artifacts/stellaris-mt-candidate-win64" \
+            --extract-dir "${WORK}/sbom_extract_win64" \
+            --syft-raw "${WORK}/win64.raw.cdx.json" \
+            --sbom-out "${OUT}/sbom-win64.cdx.json" \
+            --build-record-out "${OUT}/build-record-win64.json"
+
+          python3 .github/Scripts/generate_sbom.py \
+            --platform macos-arm64 \
+            --candidate-dir "${RUNNER_TEMP}/ci_artifacts/stellaris-mt-candidate-macos-arm64" \
+            --extract-dir "${WORK}/sbom_extract_macos_arm64" \
+            --syft-raw "${WORK}/macos.raw.cdx.json" \
+            --sbom-out "${OUT}/sbom-macos-arm64.cdx.json" \
+            --build-record-out "${OUT}/build-record-macos-arm64.json"
+
+          # Save EVERY vulnerability scanner exit code independently so later commands never mask failures
+          set +e
+          "${TOOLS}/grype" "sbom:${OUT}/sbom-win64.cdx.json" --fail-on high -o json > "${WORK}/grype-win64.json"
+          GRYPE_WIN_RC=$?
+
+          "${TOOLS}/grype" "sbom:${OUT}/sbom-macos-arm64.cdx.json" --fail-on high -o json > "${WORK}/grype-macos.json"
+          GRYPE_MAC_RC=$?
+
+          "${RUNNER_TEMP}/sec_venv/bin/pip-audit" -r .github/requirements-ci.txt --require-hashes --no-deps \
+            -f json -o "${WORK}/pip-audit-ci.json"
+          PIP_CI_RC=$?
+
+          "${RUNNER_TEMP}/sec_venv/bin/pip-audit" -r .github/requirements-security.txt --require-hashes --no-deps \
+            -f json -o "${WORK}/pip-audit-security.json"
+          PIP_SEC_RC=$?
+          set -e
+
+          PIP_AUDIT_VER="$("${RUNNER_TEMP}/sec_venv/bin/pip-audit" --version | awk '{print $2}')"
+
+          python3 .github/Scripts/evaluate_vuln_reports.py \
+            --exceptions-file security/vuln-exceptions.json \
+            --grype-win64-json "${WORK}/grype-win64.json" \
+            --grype-win64-exit-code "${GRYPE_WIN_RC}" \
+            --grype-macos-json "${WORK}/grype-macos.json" \
+            --grype-macos-exit-code "${GRYPE_MAC_RC}" \
+            --pip-audit-run "requirements-ci:${WORK}/pip-audit-ci.json:${PIP_CI_RC}" \
+            --pip-audit-run "requirements-security:${WORK}/pip-audit-security.json:${PIP_SEC_RC}" \
+            --pip-audit-version "${PIP_AUDIT_VER}" \
+            --sbom-win64 "${OUT}/sbom-win64.cdx.json" \
+            --sbom-macos "${OUT}/sbom-macos-arm64.cdx.json" \
+            --scan-summary-json "${WORK}/scan-verification-summary.json" \
+            --win64-extraction-summary "${WORK}/win64_extraction_summary.json" \
+            --macos-extraction-summary "${WORK}/macos_extraction_summary.json" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --commit-sha "${GITHUB_SHA}" \
+            --workflow "${GITHUB_WORKFLOW_REF}" \
+            --event-name "${GITHUB_EVENT_NAME}" \
+            --ref "${GITHUB_REF}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --win64-artifact-id "${WIN64_ART_ID}" \
+            --win64-artifact-digest "${WIN64_ART_DIGEST}" \
+            --macos-artifact-id "${MACOS_ART_ID}" \
+            --macos-artifact-digest "${MACOS_ART_DIGEST}" \
+            --report-win64-out "${OUT}/security-report-win64.json" \
+            --report-macos-out "${OUT}/security-report-macos-arm64.json"
+
+      - name: Upload sanitized CycloneDX SBOMs, build records & security reports
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stellaris-mt-security-reports
+          path: |
+            ${{ runner.temp }}/security_reports_out/sbom-win64.cdx.json
+            ${{ runner.temp }}/security_reports_out/sbom-macos-arm64.cdx.json
+            ${{ runner.temp }}/security_reports_out/security-report-win64.json
+            ${{ runner.temp }}/security_reports_out/security-report-macos-arm64.json
+            ${{ runner.temp }}/security_reports_out/build-record-win64.json
+            ${{ runner.temp }}/security_reports_out/build-record-macos-arm64.json
           if-no-files-found: error
           retention-days: 30

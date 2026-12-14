@@ -1,0 +1,13 @@
+# Supply-chain, CI/Release pipeline, security policy, and vendored third-party code ownership.
+# Changes to any of these paths require explicit maintainer review on protected branches.
+
+/.github/workflows/                 @tom63001
+/.github/actions/                   @tom63001
+/.github/Scripts/                   @tom63001
+/.github/CODEOWNERS                 @tom63001
+/.github/dependabot.yml             @tom63001
+/.github/requirements-ci.txt        @tom63001
+/.github/requirements-security.txt  @tom63001
+/security/                          @tom63001
+/mt/third_party/                    @tom63001
+/THIRD_PARTY_NOTICES.md             @tom63001

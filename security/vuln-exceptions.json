@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "description": "Time-bounded vulnerability exceptions for Critical/High or missing-severity findings verified not to affect TrueMultiThreadingStellaris. Expired entries block CI and Release immediately.",
+  "required_entry_fields": [
+    "id",
+    "purl",
+    "component",
+    "affected_version",
+    "evidence",
+    "approved_by",
+    "expires_at"
+  ],
+  "exceptions": []
+}
