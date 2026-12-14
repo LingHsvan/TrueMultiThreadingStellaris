@@ -43,6 +43,27 @@ OptModuleResult init_opt_s7_monthly(const MtContext& ctx) {
     g_s7m_state.res_colony  = s7m::init_s7m_colony(ctx);
     g_s7m_state.res_border  = s7m::init_s7m_border(ctx);
 
+    if (ctx.log_fn) {
+        const OptModuleResult* subs[4] = {
+            &g_s7m_state.res_species,
+            &g_s7m_state.res_army,
+            &g_s7m_state.res_colony,
+            &g_s7m_state.res_border,
+        };
+        for (const OptModuleResult* r : subs) {
+            if (r->hooks_failed > 0u) {
+                ctx.log_fn(
+                    "OPT SUBMODULE %-18s enabled=%d installed=%d hooks_ok=%u hooks_failed=%u | %s",
+                    r->name ? r->name : "unnamed",
+                    r->enabled ? 1 : 0,
+                    r->installed ? 1 : 0,
+                    r->hooks_ok,
+                    r->hooks_failed,
+                    r->summary[0] ? r->summary : "(none)");
+            }
+        }
+    }
+
     out.hooks_ok =
         g_s7m_state.res_species.hooks_ok +
         g_s7m_state.res_army.hooks_ok +
@@ -55,7 +76,7 @@ OptModuleResult init_opt_s7_monthly(const MtContext& ctx) {
         g_s7m_state.res_colony.hooks_failed +
         g_s7m_state.res_border.hooks_failed;
 
-    out.installed         = (out.hooks_ok > 0u);
+    out.installed         = (out.hooks_ok > 0u && out.hooks_failed == 0u);
     g_s7m_state.installed = out.installed;
 
     std::snprintf(

@@ -1944,6 +1944,10 @@ OptModuleResult init_opt_daily(const MtContext& ctx) {
     g_daily.fn_scope_map_clear    = reinterpret_cast<ScopeMapClearFn>(base + daily_rva::kScopeMapClear);
     g_daily.fn_crt_free           = reinterpret_cast<CrtFreeFn>(base + daily_rva::kCrtFree);
 
+    g_daily.hooks_ok     = 0u;
+    g_daily.hooks_failed = 0u;
+    const HookTxMark tx = mts_hook_tx_begin();
+
     auto install_idx = [&](size_t idx, void* detour_fn, void** out_orig) -> bool {
         const auto& sp = kDailyHookSpecs[idx];
         if (mts_install_detour(sp.name, base + sp.rva, detour_fn, out_orig, sp.expected_sig, sp.sig_len)) {
@@ -1962,8 +1966,10 @@ OptModuleResult init_opt_daily(const MtContext& ctx) {
                     reinterpret_cast<void**>(&g_daily.orig_sector_strict));
     }
 
-    // D2: Parallel CShip::RecalculateStats Batch (requires all 3 hooks; disable defer if any fails)
+    // D2: Parallel CShip::RecalculateStats Batch (requires all 3 hooks; rollback & disable if any fails)
     if (g_daily.enable_ship) {
+        const HookTxMark d2_tx = mts_hook_tx_begin();
+        const uint32_t ok_before = g_daily.hooks_ok;
         const bool ok_pre   = install_idx(2, reinterpret_cast<void*>(&detour_ship_pfor_pre),
                                           reinterpret_cast<void**>(&g_daily.orig_ship_pfor_pre));
         const bool ok_rec   = install_idx(3, reinterpret_cast<void*>(&detour_ship_recalc),
@@ -1971,8 +1977,13 @@ OptModuleResult init_opt_daily(const MtContext& ctx) {
         const bool ok_flush = install_idx(4, reinterpret_cast<void*>(&detour_ship_post_flush),
                                           reinterpret_cast<void**>(&g_daily.orig_ship_post_flush));
         if (!(ok_pre && ok_rec && ok_flush)) {
-            g_daily.enable_ship = false;
-            daily_logf("OPT_DAILY: D2 ship batch disabled because one of 3 bracket hooks failed");
+            mts_hook_tx_rollback(d2_tx);
+            g_daily.hooks_ok             = ok_before;
+            g_daily.orig_ship_pfor_pre   = nullptr;
+            g_daily.orig_ship_recalc     = nullptr;
+            g_daily.orig_ship_post_flush = nullptr;
+            g_daily.enable_ship          = false;
+            daily_logf("OPT_DAILY: D2 ship batch disabled & rolled back because one of 3 bracket hooks failed");
         }
     }
 
@@ -1998,7 +2009,27 @@ OptModuleResult init_opt_daily(const MtContext& ctx) {
                     reinterpret_cast<void**>(&g_daily.orig_focus_daily));
     }
 
-    g_daily.installed = (g_daily.hooks_ok > 0u);
+    if (g_daily.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_daily.orig_sector_allow    = nullptr;
+        g_daily.orig_sector_strict   = nullptr;
+        g_daily.orig_ship_pfor_pre   = nullptr;
+        g_daily.orig_ship_recalc     = nullptr;
+        g_daily.orig_ship_post_flush = nullptr;
+        g_daily.orig_mod_dual        = nullptr;
+        g_daily.orig_mod_single      = nullptr;
+        g_daily.orig_ship_can_regen  = nullptr;
+        g_daily.orig_country_access  = nullptr;
+        g_daily.orig_focus_daily     = nullptr;
+        g_daily.enable_sector        = false;
+        g_daily.enable_ship          = false;
+        g_daily.enable_modavx2       = false;
+        g_daily.enable_access        = false;
+        g_daily.enable_focus         = false;
+        g_daily.hooks_ok             = 0u;
+    }
+
+    g_daily.installed = (g_daily.hooks_ok > 0u && g_daily.hooks_failed == 0u);
     res.enabled       = true;
     res.installed     = g_daily.installed;
     res.hooks_ok      = g_daily.hooks_ok;

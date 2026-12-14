@@ -1337,6 +1337,10 @@ OptModuleResult init_s8a_popmod_lazy(const MtContext& ctx) {
     g_s8a.fn_mod_add_mod    = reinterpret_cast<ModAddModifierFn>(base + s8a_rva::kS8aModAddModifier);
     g_s8a.fn_mod_mark_dirty = reinterpret_cast<ModNodeMarkDirtyFn>(base + s8a_rva::kS8aModNodeMarkDirty);
 
+    g_s8a.hooks_ok     = 0u;
+    g_s8a.hooks_failed = 0u;
+    const HookTxMark tx = mts_hook_tx_begin();
+
     auto install_detour_idx = [&](size_t idx, void* detour_fn, void** out_orig) -> bool {
         const S8aPopModLazyVerifyEntry& e = kS8aPopModLazyVerifyTable[idx];
         if (mts_install_detour(e.name, base + e.rva, detour_fn, out_orig, e.expected_bytes, e.expected_len)) {
@@ -1403,7 +1407,25 @@ OptModuleResult init_s8a_popmod_lazy(const MtContext& ctx) {
         g_s8a.addnode_active = (ok9 || ok10);
     }
 
-    g_s8a.installed  = (g_s8a.hooks_ok > 0u);
+    if (g_s8a.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s8a.orig_rebuild_popgroup_mod  = nullptr;
+        g_s8a.orig_mod_get_tooltip       = nullptr;
+        g_s8a.orig_mod_single_breakdown  = nullptr;
+        g_s8a.orig_mod_entry_breakdown   = nullptr;
+        g_s8a.orig_mod_filtered_breakdown= nullptr;
+        g_s8a.orig_econ_tooltip_mult     = nullptr;
+        g_s8a.orig_econ_tooltip_add2     = nullptr;
+        g_s8a.orig_econ_tooltip_add1     = nullptr;
+        g_s8a.orig_add_static_mod_node   = nullptr;
+        g_s8a.orig_add_scaled_child_entry= nullptr;
+        g_s8a.lazy_active                = false;
+        g_s8a.addnode_active             = false;
+        free_lazy_tables();
+        g_s8a.hooks_ok                   = 0u;
+    }
+
+    g_s8a.installed  = (g_s8a.hooks_ok > 0u && g_s8a.hooks_failed == 0u);
     res.enabled      = g_s8a.enabled;
     res.installed    = g_s8a.installed;
     res.hooks_ok     = g_s8a.hooks_ok;

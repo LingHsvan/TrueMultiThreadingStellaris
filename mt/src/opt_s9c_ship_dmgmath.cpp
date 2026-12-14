@@ -1722,6 +1722,8 @@ OptModuleResult init_s9c_ship_dmgmath(const MtContext& ctx) {
         return res;
     }
 
+    const HookTxMark tx = mts_hook_tx_begin();
+
     auto install_hook = [&](const char*    name,
                             uint32_t       rva,
                             void*          detour_fn,
@@ -1812,6 +1814,27 @@ OptModuleResult init_s9c_ship_dmgmath(const MtContext& ctx) {
             reinterpret_cast<void**>(&g_s9c.orig_s9c8_target_alive),
             kSigS9cShipIsTargetAlive,
             sizeof(kSigS9cShipIsTargetAlive));
+    }
+
+    if (res.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s9c.orig_s9c1_weapon_mods = nullptr;
+        g_s9c.orig_s9c2_calc_dmg    = nullptr;
+        g_s9c.orig_s9c3_range_arc   = nullptr;
+        g_s9c.orig_s9c4_comp_tag    = nullptr;
+        g_s9c.orig_s9c5_avg_dmg     = nullptr;
+        g_s9c.orig_s9c6_ship_def    = nullptr;
+        g_s9c.orig_s9c7_target_prof = nullptr;
+        g_s9c.orig_s9c8_target_alive= nullptr;
+        g_s9c.orig_s9c9_sec_mod_mult= nullptr;
+        g_s9c.opt_weapon_mods       = false;
+        g_s9c.opt_combat_rules      = false;
+        g_s9c.opt_range_check       = false;
+        g_s9c.opt_comp_tag          = false;
+        g_s9c.opt_avg_dmg           = false;
+        g_s9c.opt_ship_defense      = false;
+        g_s9c.opt_target_alive      = false;
+        res.hooks_ok                = 0u;
     }
 
     res.installed      = (res.hooks_ok > 0u && res.hooks_failed == 0u);

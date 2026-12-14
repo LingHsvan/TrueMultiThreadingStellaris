@@ -767,6 +767,7 @@ OptModuleResult init_opt_fastmath(const MtContext& ctx) {
 
     uint32_t ok   = 0;
     uint32_t fail = 0;
+    const HookTxMark tx = mts_hook_tx_begin();
 
     // 1. Quarter-turn Sin LUT + Sin/Cos detours
     if (g_fm.feat_trig) {
@@ -856,9 +857,20 @@ OptModuleResult init_opt_fastmath(const MtContext& ctx) {
         }
     }
 
+    if (fail > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_fm.orig_sin_quarter    = nullptr;
+        g_fm.orig_sin            = nullptr;
+        g_fm.orig_cos            = nullptr;
+        g_fm.orig_update_shippar = nullptr;
+        g_fm.feat_trig           = false;
+        g_fm.feat_shippar        = false;
+        ok                       = 0u;
+    }
+
     g_fm.hooks_ok     = ok;
     g_fm.hooks_failed = fail;
-    g_fm.installed    = (ok > 0);
+    g_fm.installed    = (ok > 0u && fail == 0u);
 
     res.enabled      = true;
     res.installed    = g_fm.installed;

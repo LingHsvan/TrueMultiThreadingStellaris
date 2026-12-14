@@ -1066,6 +1066,8 @@ OptModuleResult init_opt_s7_interior(const MtContext& ctx) {
     g_s7i.fn_count_queued_in_zone    = reinterpret_cast<FnPlanetCountQueuedInZone>(base + s7_interior_rva::kPlanetCountQueuedInZone);
     g_s7i.fn_get_max_zone_slots      = reinterpret_cast<FnPlanetGetMaxZoneSlots>(base + s7_interior_rva::kPlanetGetMaxZoneSlots);
 
+    const HookTxMark tx = mts_hook_tx_begin();
+
     if (want_bfs) {
         void* orig_bfs = nullptr;
         if (mts_install_detour(
@@ -1117,9 +1119,19 @@ OptModuleResult init_opt_s7_interior(const MtContext& ctx) {
         }
     }
 
+    if (res.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s7i.orig_get_reachable_systems = nullptr;
+        g_s7i.orig_can_build_on_planet   = nullptr;
+        g_s7i.orig_ai_eval_planet_bldgs  = nullptr;
+        g_s7i.bfs_on                     = false;
+        g_s7i.building_on                = false;
+        res.hooks_ok                     = 0u;
+    }
+
     g_s7i.hooks_ok     = res.hooks_ok;
     g_s7i.hooks_failed = res.hooks_failed;
-    res.installed      = (res.hooks_ok > 0u);
+    res.installed      = (res.hooks_ok > 0u && res.hooks_failed == 0u);
     g_s7i.installed    = res.installed;
 
     std::snprintf(

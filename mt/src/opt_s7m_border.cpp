@@ -2144,6 +2144,7 @@ OptModuleResult init_s7m_border(const MtContext& ctx) {
     }
 
     g_s7b.fn_shares_border = reinterpret_cast<SharesBorderFn>(ctx.exe_base + border_rva::kSharesBorder);
+    const HookTxMark tx = mts_hook_tx_begin();
 
     if (mts_install_detour(
             "S7M6a_GetBorderDistance",
@@ -2169,6 +2170,13 @@ OptModuleResult init_s7m_border(const MtContext& ctx) {
         ++g_s7b.hooks_ok;
     } else {
         ++g_s7b.hooks_failed;
+    }
+
+    if (g_s7b.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s7b.orig_border_dist        = nullptr;
+        g_s7b.orig_border_dist_to_sys = nullptr;
+        g_s7b.hooks_ok                = 0u;
     }
 
     g_s7b.installed  = (g_s7b.hooks_ok > 0u && g_s7b.hooks_failed == 0u);

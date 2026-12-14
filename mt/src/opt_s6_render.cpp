@@ -2244,6 +2244,9 @@ static bool s6_install_dblclick_iat_hook(uintptr_t exe_base) {
     if (!expected_fn) return false;
 
     const uintptr_t slot_addr = exe_base + s6_render_rva::kIatGetDoubleClickTime;
+    if (!mts_is_readable_range(slot_addr, sizeof(void*))) {
+        return false;
+    }
     auto* const slot = reinterpret_cast<GetDoubleClickTimeFn*>(slot_addr);
     if (*slot != expected_fn) {
         return false;
@@ -3247,6 +3250,7 @@ OptModuleResult init_opt_s6_render(const MtContext& ctx) {
 
     uint32_t ok   = 0;
     uint32_t fail = 0;
+    const HookTxMark tx = mts_hook_tx_begin();
 
     // S6R1: CGuiGraphics::CollectRenderObjects
     if (g_s6.enable_gui_collect) {
@@ -3448,11 +3452,28 @@ OptModuleResult init_opt_s6_render(const MtContext& ctx) {
         }
     }
 
+    if (fail > 0u) {
+        mts_set_midtick_pregate(nullptr);
+        s6_restore_dblclick_iat_hook();
+        mts_hook_tx_rollback(tx);
+        g_s6.gui_loop_patched       = false;
+        g_s6.enable_gui_collect     = false;
+        g_s6.enable_gui_tree        = false;
+        g_s6.enable_cull_icons      = false;
+        g_s6.enable_map_icon_mgr    = false;
+        g_s6.enable_gal_icons       = false;
+        g_s6.enable_input_fast      = false;
+        g_s6.enable_dblclick_cache  = false;
+        g_s6.enable_render_pace     = false;
+        g_s6.enable_smooth_interact = false;
+        ok = 0u;
+    }
+
     g_s6.hooks_ok     = ok;
     g_s6.hooks_failed = fail;
 
     res.enabled      = true;
-    res.installed    = (ok > 0u);
+    res.installed    = (ok > 0u && fail == 0u);
     res.hooks_ok     = ok;
     res.hooks_failed = fail;
     std::snprintf(

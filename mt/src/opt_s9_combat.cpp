@@ -163,7 +163,7 @@ OptModuleResult init_opt_s9_combat(const MtContext& ctx) {
         g_s9_state.res_s9c.hooks_failed +
         g_s9_state.res_s9d.hooks_failed;
 
-    out.installed        = (out.hooks_ok > 0u);
+    out.installed        = (out.hooks_ok > 0u && out.hooks_failed == 0u);
     g_s9_state.installed = out.installed;
 
     const bool gate_on = g_s9_state.enabled && g_s9_state.res_s9d.enabled;

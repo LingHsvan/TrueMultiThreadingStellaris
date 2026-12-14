@@ -2793,96 +2793,114 @@ OptModuleResult init_s9a_phase4_fleet(const MtContext& ctx) {
 
     uint32_t ok   = 0;
     uint32_t fail = 0;
+    const HookTxMark tx = mts_hook_tx_begin();
 
     if (g_s9a.opt_target_cache) {
-        if (mts_install_detour(
-                "S9A1_BuildCombatTargetCache",
-                ctx.exe_base + s9a_rva::kS9aBuildCombatTargetCache,
-                reinterpret_cast<void*>(&hk_build_combat_target_cache),
-                reinterpret_cast<void**>(&g_s9a.orig_build_target_cache),
-                kSigS9aBuildCombatTargetCache,
-                sizeof(kSigS9aBuildCombatTargetCache)))
-        {
-            ++ok;
+        const HookTxMark tc_tx = mts_hook_tx_begin();
+        const bool ok1 = mts_install_detour(
+            "S9A1_BuildCombatTargetCache",
+            ctx.exe_base + s9a_rva::kS9aBuildCombatTargetCache,
+            reinterpret_cast<void*>(&hk_build_combat_target_cache),
+            reinterpret_cast<void**>(&g_s9a.orig_build_target_cache),
+            kSigS9aBuildCombatTargetCache,
+            sizeof(kSigS9aBuildCombatTargetCache));
+        const bool ok2 = ok1 && mts_install_detour(
+            "S9A2_TargetCacheParallelFor",
+            ctx.exe_base + s9a_rva::kS9aTargetCacheParallelFor,
+            reinterpret_cast<void*>(&hk_target_cache_parallel_for),
+            reinterpret_cast<void**>(&g_s9a.orig_target_cache_par_for),
+            kSigS9aTargetCacheParallelFor,
+            sizeof(kSigS9aTargetCacheParallelFor));
+        if (ok1 && ok2) {
+            ok += 2u;
         } else {
-            ++fail;
-        }
-
-        if (mts_install_detour(
-                "S9A2_TargetCacheParallelFor",
-                ctx.exe_base + s9a_rva::kS9aTargetCacheParallelFor,
-                reinterpret_cast<void*>(&hk_target_cache_parallel_for),
-                reinterpret_cast<void**>(&g_s9a.orig_target_cache_par_for),
-                kSigS9aTargetCacheParallelFor,
-                sizeof(kSigS9aTargetCacheParallelFor)))
-        {
-            ++ok;
-        } else {
+            mts_hook_tx_rollback(tc_tx);
+            g_s9a.orig_build_target_cache   = nullptr;
+            g_s9a.orig_target_cache_par_for = nullptr;
+            g_s9a.opt_target_cache          = false;
             ++fail;
         }
     }
 
     if (g_s9a.opt_avg_range || g_s9a.opt_target_score) {
-        if (mts_install_detour(
-                "S9A3_FleetCombatMicroUpdate",
-                ctx.exe_base + s9a_rva::kS9aFleetCombatMicroUpdate,
-                reinterpret_cast<void*>(&hk_fleet_combat_micro_update),
-                reinterpret_cast<void**>(&g_s9a.orig_fleet_combat_micro),
-                kSigS9aFleetCombatMicroUpdate,
-                sizeof(kSigS9aFleetCombatMicroUpdate)))
-        {
-            ++ok;
-        } else {
-            ++fail;
-        }
-    }
+        const HookTxMark fc_tx = mts_hook_tx_begin();
+        bool group_ok = mts_install_detour(
+            "S9A3_FleetCombatMicroUpdate",
+            ctx.exe_base + s9a_rva::kS9aFleetCombatMicroUpdate,
+            reinterpret_cast<void*>(&hk_fleet_combat_micro_update),
+            reinterpret_cast<void**>(&g_s9a.orig_fleet_combat_micro),
+            kSigS9aFleetCombatMicroUpdate,
+            sizeof(kSigS9aFleetCombatMicroUpdate));
+        uint32_t group_cnt = group_ok ? 1u : 0u;
 
-    if (g_s9a.opt_avg_range) {
-        if (mts_install_detour(
-                "S9A4_FleetGetAvgCombatRange",
-                ctx.exe_base + s9a_rva::kS9aFleetGetAvgCombatRange,
-                reinterpret_cast<void*>(&hk_fleet_get_avg_combat_range),
-                reinterpret_cast<void**>(&g_s9a.orig_get_avg_range),
-                kSigS9aFleetGetAvgCombatRange,
-                sizeof(kSigS9aFleetGetAvgCombatRange)))
-        {
-            ++ok;
-        } else {
-            ++fail;
+        if (group_ok && g_s9a.opt_avg_range) {
+            if (mts_install_detour(
+                    "S9A4_FleetGetAvgCombatRange",
+                    ctx.exe_base + s9a_rva::kS9aFleetGetAvgCombatRange,
+                    reinterpret_cast<void*>(&hk_fleet_get_avg_combat_range),
+                    reinterpret_cast<void**>(&g_s9a.orig_get_avg_range),
+                    kSigS9aFleetGetAvgCombatRange,
+                    sizeof(kSigS9aFleetGetAvgCombatRange)))
+            {
+                ++group_cnt;
+            } else {
+                group_ok = false;
+            }
         }
-    }
 
-    if (g_s9a.opt_target_score) {
-        if (mts_install_detour(
+        if (group_ok && g_s9a.opt_target_score) {
+            const bool ok5a = mts_install_detour(
                 "S9A5a_PickShipPrimaryTarget",
                 ctx.exe_base + s9a_rva::kS9aPickShipPrimaryTarget,
                 reinterpret_cast<void*>(&hk_pick_ship_primary_target),
                 reinterpret_cast<void**>(&g_s9a.orig_pick_primary_target),
                 kSigS9aPickShipPrimaryTarget,
-                sizeof(kSigS9aPickShipPrimaryTarget)))
-        {
-            ++ok;
-        } else {
-            ++fail;
-        }
-
-        if (mts_install_detour(
+                sizeof(kSigS9aPickShipPrimaryTarget));
+            const bool ok5b = ok5a && mts_install_detour(
                 "S9A5b_ScorePrimaryTarget",
                 ctx.exe_base + s9a_rva::kS9aScorePrimaryTarget,
                 reinterpret_cast<void*>(&hk_score_primary_target),
                 reinterpret_cast<void**>(&g_s9a.orig_score_primary_target),
                 kSigS9aScorePrimaryTarget,
-                sizeof(kSigS9aScorePrimaryTarget)))
-        {
-            ++ok;
+                sizeof(kSigS9aScorePrimaryTarget));
+            if (ok5a && ok5b) {
+                group_cnt += 2u;
+            } else {
+                group_ok = false;
+            }
+        }
+
+        if (group_ok) {
+            ok += group_cnt;
         } else {
+            mts_hook_tx_rollback(fc_tx);
+            g_s9a.orig_fleet_combat_micro  = nullptr;
+            g_s9a.orig_get_avg_range       = nullptr;
+            g_s9a.orig_pick_primary_target = nullptr;
+            g_s9a.orig_score_primary_target= nullptr;
+            g_s9a.opt_avg_range            = false;
+            g_s9a.opt_target_score         = false;
             ++fail;
         }
     }
 
+    if (fail > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s9a.orig_build_target_cache   = nullptr;
+        g_s9a.orig_target_cache_par_for = nullptr;
+        g_s9a.orig_fleet_combat_micro   = nullptr;
+        g_s9a.orig_get_avg_range        = nullptr;
+        g_s9a.orig_pick_primary_target  = nullptr;
+        g_s9a.orig_score_primary_target = nullptr;
+        g_s9a.opt_target_cache          = false;
+        g_s9a.opt_avg_range             = false;
+        g_s9a.opt_target_score          = false;
+        ok                              = 0u;
+    }
+
     g_s9a.hooks_ok     = ok;
     g_s9a.hooks_failed = fail;
-    g_s9a.installed    = (ok > 0);
+    g_s9a.installed    = (ok > 0u && fail == 0u);
 
     res.enabled      = true;
     res.installed    = g_s9a.installed;

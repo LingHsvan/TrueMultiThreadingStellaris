@@ -903,6 +903,206 @@ static void run_allocator_benchmark() {
     }
 }
 
+// ============================================================================
+// Test 6: Issue #13 Partial-Install Rollback, Null-Pointer & Cross-Heap Guards
+// ============================================================================
+static void test_partial_install_rollback_and_null_guards() {
+    std::printf("\n=== [Test 6] Partial-Install Atomic Rollback & Cross-Heap / Null-Ptr Guards ===\n");
+
+    g_sim_heap = GetProcessHeap();
+    CHECK(g_sim_heap != nullptr, "GetProcessHeap() non-null");
+
+    const uintptr_t near_base = reinterpret_cast<uintptr_t>(&sim_malloc_base);
+    CHECK(mts::hook_engine_init(near_base), "hook_engine_init succeeded");
+    mts::mts_set_hook_logger(&test_logf);
+    mts::mts_uninstall_all_detours();
+    mts::reset_opt_allocator_for_test();
+
+    // 6A. Live executable sim_* partial-failure rollback at Step 3 (msize), Step 4 (malloc),
+    //     Step 5 (calloc), and Step 7 (_aligned_malloc).
+    //     Hooks 0..k-1 ACTUALLY patch sim_free_base_nonnull / sim_realloc_base in .text, then
+    //     step k fails on a `0xC3` (ret_in_prologue) stub, forcing mts_hook_tx_rollback!
+    uint8_t* unhookable_ret = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    CHECK(unhookable_ret != nullptr, "VirtualAlloc RWX unhookable_ret stub");
+    std::memset(unhookable_ret, 0xC3, 64); // `ret` at byte +0 triggers HookStatus::RetInPrologue
+    FlushInstructionCache(GetCurrentProcess(), unhookable_ret, 64);
+
+    const uintptr_t sim_addrs[7] = {
+        reinterpret_cast<uintptr_t>(&sim_free_base_nonnull),
+        reinterpret_cast<uintptr_t>(&sim_realloc_base),
+        reinterpret_cast<uintptr_t>(&sim_msize_base),
+        reinterpret_cast<uintptr_t>(&sim_malloc_base),
+        reinterpret_cast<uintptr_t>(&sim_calloc_base),
+        reinterpret_cast<uintptr_t>(&sim_aligned_free),
+        reinterpret_cast<uintptr_t>(&sim_aligned_malloc),
+    };
+    uint8_t orig_prologues[7][16] = {};
+    for (size_t i = 0; i < 7; ++i) {
+        std::memcpy(orig_prologues[i], reinterpret_cast<const void*>(sim_addrs[i]), 16);
+    }
+
+    constexpr size_t kMsvcMaxReq = static_cast<size_t>(-0x20);
+    struct StepFailCase {
+        size_t      step_idx; // 0-based index in 7-hook order
+        const char* label;
+    };
+    const StepFailCase fail_cases[4] = {
+        { 2, "Step 3 (_msize_base)"    },
+        { 3, "Step 4 (_malloc_base)"   },
+        { 4, "Step 5 (_calloc_base)"   },
+        { 6, "Step 7 (_aligned_malloc)"},
+    };
+
+    for (const auto& fc : fail_cases) {
+        mts::AllocatorCustomTargets t{};
+        t.free_base_nonnull = sim_addrs[0];
+        t.realloc_base      = sim_addrs[1];
+        t.msize_base        = (fc.step_idx == 2) ? reinterpret_cast<uintptr_t>(unhookable_ret) : sim_addrs[2];
+        t.malloc_base       = (fc.step_idx == 3) ? reinterpret_cast<uintptr_t>(unhookable_ret) : sim_addrs[3];
+        t.calloc_base       = (fc.step_idx == 4) ? reinterpret_cast<uintptr_t>(unhookable_ret) : sim_addrs[4];
+        t.aligned_free      = sim_addrs[5];
+        t.aligned_malloc    = (fc.step_idx == 6) ? reinterpret_cast<uintptr_t>(unhookable_ret) : sim_addrs[6];
+
+        const mts::OptModuleResult r = mts::init_opt_allocator_for_test(t, 2000, nullptr);
+        CHECK(r.enabled && !r.installed && r.hooks_ok == 0 && r.hooks_failed == 1,
+              "%s failure must report installed=false hooks_ok=0 hooks_failed=1 (got inst=%d ok=%u fail=%u)",
+              fc.label, r.installed ? 1 : 0, r.hooks_ok, r.hooks_failed);
+
+        // Assert 100% of .text bytes across all 7 sim_* targets are restored & undetoured!
+        for (size_t i = 0; i < 7; ++i) {
+            CHECK(!mts::mts_is_target_detoured(sim_addrs[i]),
+                  "%s failure left sim target %zu marked detoured!", fc.label, i);
+            CHECK(std::memcmp(reinterpret_cast<const void*>(sim_addrs[i]), orig_prologues[i], 16) == 0,
+                  "%s failure did not restore 100%% of .text bytes on sim target %zu!", fc.label, i);
+        }
+
+        // Execute realloc(nullptr, 64): MUST take native Win32 path (not mimalloc) & survive _msize + free!
+        void* p64 = sim_realloc_base(nullptr, 64);
+        CHECK(p64 != nullptr && !mi_is_in_heap_region(p64),
+              "%s post-rollback realloc(nullptr, 64) must allocate on native Win32 heap", fc.label);
+        if (p64) {
+            CHECK(sim_msize_base(p64) >= 64, "%s post-rollback native _msize(p64) >= 64", fc.label);
+            sim_free_base(p64);
+        }
+
+        // Execute over-limit realloc(nullptr, kMsvcHeapMaxReq + 16): MUST return nullptr cleanly (0 null-ptr crash)!
+        void* p_over = sim_realloc_base(nullptr, kMsvcMaxReq + 16);
+        CHECK(p_over == nullptr,
+              "%s post-rollback realloc(nullptr, kMsvcHeapMaxReq + 16) must return nullptr cleanly", fc.label);
+
+        mts::reset_opt_allocator_for_test();
+        std::printf("  [PASS] %s mid-install failure: .text 100%% restored, realloc(null,64) & over-limit safe\n",
+                    fc.label);
+    }
+
+    VirtualFree(unhookable_ret, 0, MEM_RELEASE);
+
+    // 6B. Synthetic sparse v4.6.2 PE image test for init_opt_allocator(ctx):
+    //     - Unmapped MEM_RESERVE / PAGE_NOACCESS & PAGE_GUARD readability checks (zero AV)
+    //     - Clean 7/7 install + signature tampering at Step 3, Step 4, Step 5, Step 7
+    size_t spec_cnt = 0;
+    const mts::AllocatorHookSpec* specs = mts::get_stellaris_allocator_hook_specs(&spec_cnt);
+    CHECK(spec_cnt == 7 && specs != nullptr, "7 allocator specs available");
+
+    uint8_t* mock_pe = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x02400000u, MEM_RESERVE, PAGE_NOACCESS));
+    CHECK(mock_pe != nullptr, "VirtualAlloc MEM_RESERVE mock_pe");
+    if (mock_pe && specs) {
+        SetEnvironmentVariableW(L"MTS_OPT_ALLOCATOR", L"1");
+        SetEnvironmentVariableW(L"MTS_LOW_MEM_MODE", L"0");
+
+        // Uncommitted PAGE_NOACCESS pages at RVAs -> verify_bytes safely rejects with 0 crash
+        mts::MtContext ctx{};
+        ctx.exe_base = reinterpret_cast<uintptr_t>(mock_pe);
+        const mts::OptModuleResult r_unmapped = mts::init_opt_allocator(ctx);
+        CHECK(r_unmapped.enabled && !r_unmapped.installed && r_unmapped.hooks_ok == 0,
+              "Uncommitted MEM_RESERVE RVAs safely rejected via mts_is_readable_range");
+
+        // Commit pages covering _free_base prefix + all 7 allocator hook RVAs
+        auto commit_page = [&](uint32_t rva, DWORD prot) -> bool {
+            const uintptr_t page = (reinterpret_cast<uintptr_t>(mock_pe) + rva) & ~uintptr_t{0xFFFu};
+            return VirtualAlloc(reinterpret_cast<void*>(page), 0x2000u, MEM_COMMIT, prot) != nullptr;
+        };
+        bool pages_ok = commit_page(mts::allocator_rva::kFreeBaseEntry, PAGE_EXECUTE_READWRITE);
+        for (size_t i = 0; i < spec_cnt; ++i) {
+            pages_ok = pages_ok && commit_page(specs[i].rva, PAGE_EXECUTE_READWRITE);
+        }
+        CHECK(pages_ok, "Committed sparse mock_pe pages for all 7 allocator RVAs");
+
+        auto populate_vanilla_bytes = [&]() {
+            static constexpr uint8_t kPrefix[5] = { 0x48, 0x85, 0xc9, 0x74, 0x37 };
+            std::memset(mock_pe + mts::allocator_rva::kFreeBaseEntry, 0x90, 64);
+            std::memcpy(mock_pe + mts::allocator_rva::kFreeBaseEntry, kPrefix, 5);
+            for (size_t i = 0; i < spec_cnt; ++i) {
+                std::memset(mock_pe + specs[i].rva, 0x90, 32);
+                std::memcpy(mock_pe + specs[i].rva, specs[i].expected_sig, specs[i].sig_len);
+            }
+            FlushInstructionCache(GetCurrentProcess(), mock_pe, 0x02400000u);
+        };
+
+        populate_vanilla_bytes();
+        CHECK(mts::hook_engine_init(reinterpret_cast<uintptr_t>(mock_pe)), "hook_engine_init near mock_pe");
+
+        // PAGE_GUARD on _free_base page must also be rejected without raising STATUS_GUARD_PAGE_VIOLATION
+        {
+            DWORD old_prot = 0;
+            void* free_page = reinterpret_cast<void*>(
+                (reinterpret_cast<uintptr_t>(mock_pe) + mts::allocator_rva::kFreeBaseEntry) & ~uintptr_t{0xFFFu});
+            CHECK(VirtualProtect(free_page, 0x1000u, PAGE_EXECUTE_READWRITE | PAGE_GUARD, &old_prot) != 0,
+                  "Set PAGE_GUARD on _free_base page");
+            const mts::OptModuleResult r_guard = mts::init_opt_allocator(ctx);
+            CHECK(r_guard.enabled && !r_guard.installed && r_guard.hooks_ok == 0,
+                  "PAGE_GUARD target safely rejected without tripping guard-page exception");
+            VirtualProtect(free_page, 0x1000u, PAGE_EXECUTE_READWRITE, &old_prot);
+        }
+
+        // Tamper signature on Step 3 (msize), Step 4 (malloc), Step 5 (calloc), Step 7 (_aligned_malloc)
+        for (const auto& fc : fail_cases) {
+            populate_vanilla_bytes();
+            uint8_t vanilla_snap[7][24] = {};
+            for (size_t i = 0; i < spec_cnt; ++i) {
+                std::memcpy(vanilla_snap[i], mock_pe + specs[i].rva, 24);
+            }
+
+            // Corrupt byte +2 of step fc.step_idx's 12-byte prologue
+            mock_pe[specs[fc.step_idx].rva + 2] ^= 0xFFu;
+            const uint8_t tampered_byte = mock_pe[specs[fc.step_idx].rva + 2];
+
+            const mts::OptModuleResult r_tamper = mts::init_opt_allocator(ctx);
+            CHECK(r_tamper.enabled && !r_tamper.installed && r_tamper.hooks_ok == 0 && r_tamper.hooks_failed == 1,
+                  "init_opt_allocator %s sig tamper -> installed=false ok=0 fail=1", fc.label);
+
+            // Verify hooks 0..fc.step_idx-1 were 100% rolled back to exact vanilla bytes!
+            for (size_t i = 0; i < spec_cnt; ++i) {
+                CHECK(!mts::mts_is_target_detoured(ctx.exe_base + specs[i].rva),
+                      "init_opt_allocator %s tamper left RVA 0x%08x detoured", fc.label, specs[i].rva);
+                if (i == fc.step_idx) {
+                    CHECK(mock_pe[specs[i].rva + 2] == tampered_byte, "tampered site untouched");
+                } else {
+                    CHECK(std::memcmp(mock_pe + specs[i].rva, vanilla_snap[i], 24) == 0,
+                          "init_opt_allocator %s tamper failed to restore RVA 0x%08x bytes",
+                          fc.label, specs[i].rva);
+                }
+            }
+            mts::reset_opt_allocator_for_test();
+        }
+
+        // Finally verify clean 7/7 install on intact signatures succeeds & rolls back on uninstall
+        populate_vanilla_bytes();
+        const mts::OptModuleResult r_full = mts::init_opt_allocator(ctx);
+        CHECK(r_full.enabled && r_full.installed && r_full.hooks_ok == 7 && r_full.hooks_failed == 0,
+              "init_opt_allocator intact 7/7 install succeeded (%s)", r_full.summary);
+        mts::shutdown_opt_allocator(false);
+        mts::mts_uninstall_all_detours();
+        mts::reset_opt_allocator_for_test();
+
+        SetEnvironmentVariableW(L"MTS_OPT_ALLOCATOR", nullptr);
+        SetEnvironmentVariableW(L"MTS_LOW_MEM_MODE", nullptr);
+        VirtualFree(mock_pe, 0, MEM_RELEASE);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -915,6 +1115,7 @@ int main() {
     test_stellaris_prologue_decoding();
     test_cross_heap_and_multithreaded_stress();
     run_allocator_benchmark();
+    test_partial_install_rollback_and_null_guards();
 
     if (g_failures == 0) {
         std::printf("\n[ALL PASS] test_allocator passed with 0 failures!\n");

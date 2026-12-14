@@ -614,6 +614,81 @@ void test_5k_galaxy_and_avx2_bench() {
     CHECK(!cpu_avx2 || avx_ms < sca_ms, "D3 AVX2 faster than scalar on 64-entry modifier array");
 }
 
+// ============================================================================
+// Test 7: Coupled D2 Bracket & Full-Module Atomic Rollback on Partial Failure
+// ============================================================================
+void test_daily_atomic_rollback() {
+    std::printf("[Test 7] Coupled D2 bracket & full-module atomic rollback...\n");
+    size_t count = 0;
+    const mts::DailyHookSpec* specs = mts::get_stellaris_daily_hook_specs(&count);
+    CHECK(count == 10u && specs != nullptr, "10 daily hook specs available");
+    if (!specs || count != 10u) return;
+
+    uint8_t* mock_pe = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x02400000u, MEM_RESERVE, PAGE_NOACCESS));
+    CHECK(mock_pe != nullptr, "VirtualAlloc MEM_RESERVE mock_pe for opt_daily");
+    if (!mock_pe) return;
+
+    bool pages_ok = true;
+    for (size_t i = 0; i < count; ++i) {
+        const uintptr_t page = (reinterpret_cast<uintptr_t>(mock_pe) + specs[i].rva) & ~uintptr_t{0xFFFu};
+        pages_ok = pages_ok && (VirtualAlloc(reinterpret_cast<void*>(page), 0x2000u,
+                                             MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr);
+    }
+    CHECK(pages_ok, "Committed sparse pages for 10 opt_daily RVAs");
+
+    auto populate_vanilla = [&]() {
+        for (size_t i = 0; i < count; ++i) {
+            std::memset(mock_pe + specs[i].rva, 0x90, 32);
+            std::memcpy(mock_pe + specs[i].rva, specs[i].expected_sig, specs[i].sig_len);
+        }
+        FlushInstructionCache(GetCurrentProcess(), mock_pe, 0x02400000u);
+    };
+
+    CHECK(mts::hook_engine_init(reinterpret_cast<uintptr_t>(mock_pe)), "hook_engine_init near mock_pe");
+    mts::mts_uninstall_all_detours();
+
+    populate_vanilla();
+    uint8_t snaps[10][24] = {};
+    for (size_t i = 0; i < count; ++i) {
+        std::memcpy(snaps[i], mock_pe + specs[i].rva, 24);
+    }
+
+    // Tamper 3rd D2 bracket hook (index 4: D2 post-flush) so D1(0,1) + D2(2,3) install first, then index 4 fails!
+    mock_pe[specs[4].rva + 2] ^= 0xFFu;
+    const uint8_t tampered_b = mock_pe[specs[4].rva + 2];
+
+    SetEnvironmentVariableW(L"MTS_OPT_DAILY", L"1");
+    mts::MtContext ctx{};
+    ctx.exe_base       = reinterpret_cast<uintptr_t>(mock_pe);
+    ctx.physical_cores = 8u;
+    const mts::OptModuleResult r_fail = mts::init_opt_daily(ctx);
+    CHECK(r_fail.enabled && !r_fail.installed && r_fail.hooks_ok == 0u && r_fail.hooks_failed == 1u,
+          "Partial failure in D2 bracket rolls back entire opt_daily module & reports installed=false");
+
+    bool all_restored = true;
+    for (size_t i = 0; i < count; ++i) {
+        if (mts::mts_is_target_detoured(ctx.exe_base + specs[i].rva)) all_restored = false;
+        if (i == 4u) {
+            if (mock_pe[specs[i].rva + 2] != tampered_b) all_restored = false;
+        } else if (std::memcmp(mock_pe + specs[i].rva, snaps[i], 24) != 0) {
+            all_restored = false;
+        }
+    }
+    CHECK(all_restored, "All prior opt_daily detours restored 100% in .text after D2 partial failure");
+    mts::shutdown_opt_daily(false);
+
+    // Intact 10/10 install succeeds cleanly
+    populate_vanilla();
+    const mts::OptModuleResult r_ok = mts::init_opt_daily(ctx);
+    CHECK(r_ok.enabled && r_ok.installed && r_ok.hooks_ok == 10u && r_ok.hooks_failed == 0u,
+          "Intact 10/10 opt_daily install succeeds");
+    mts::shutdown_opt_daily(false);
+    mts::mts_uninstall_all_detours();
+    SetEnvironmentVariableW(L"MTS_OPT_DAILY", nullptr);
+    VirtualFree(mock_pe, 0, MEM_RELEASE);
+}
+
 } // namespace
 
 int main() {
@@ -624,6 +699,7 @@ int main() {
     test_d3_hull_regen_quick();
     test_worker_pool_stress();
     test_5k_galaxy_and_avx2_bench();
+    test_daily_atomic_rollback();
 
     std::printf("\n=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

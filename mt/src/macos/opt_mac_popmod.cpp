@@ -2126,9 +2126,16 @@ MacModuleStatus init_opt_mac_popmod(const MacContext& ctx) {
     g_pm.fn_mutex_lock          = reinterpret_cast<MutexFn>(ctx.exe_base + kFnOffPdxMutexLock);
     g_pm.fn_mutex_unlock        = reinterpret_cast<MutexFn>(ctx.exe_base + kFnOffPdxMutexUnlock);
 
+    uintptr_t installed_addrs[32] = {};
+    size_t    installed_cnt       = 0;
+
     auto try_hook = [&](const char* hname, uintptr_t rva, const uint8_t sig[12], void* detour, void** out_orig) -> bool {
-        if (ctx.install_detour(hname, ctx.exe_base + rva, sig, detour, out_orig)) {
+        const uintptr_t target = ctx.exe_base + rva;
+        if (ctx.install_detour(hname, target, sig, detour, out_orig)) {
             ++status.hooks_ok;
+            if (installed_cnt < 32u) {
+                installed_addrs[installed_cnt++] = target;
+            }
             return true;
         }
         ++status.hooks_failed;
@@ -2233,7 +2240,35 @@ MacModuleStatus init_opt_mac_popmod(const MacContext& ctx) {
         }
     }
 
-    g_pm.installed   = (g_pm.lookup_active || g_pm.modops_active || g_pm.lazy_active);
+    if (status.hooks_failed > 0u) {
+        for (size_t i = installed_cnt; i > 0u; --i) {
+            if (ctx.uninstall_hook) {
+                ctx.uninstall_hook(installed_addrs[i - 1u]);
+            }
+        }
+        g_pm.orig_ship_dual_lookup   = nullptr;
+        g_pm.orig_mod_value_lookup   = nullptr;
+        g_pm.orig_add_entry_unscaled = nullptr;
+        g_pm.orig_add_entry_scaled   = nullptr;
+        g_pm.orig_add_modifier       = nullptr;
+        g_pm.orig_copy_scaled        = nullptr;
+        g_pm.orig_mod_clear          = nullptr;
+        g_pm.orig_add_child_node     = nullptr;
+        g_pm.orig_add_scaled_child   = nullptr;
+        g_pm.orig_rebuild_popgroup   = nullptr;
+        for (size_t s = 0u; s < popmod::kNumTooltipReaderHooks; ++s) {
+            g_mac_popmod_orig_tooltip[s] = nullptr;
+        }
+        g_pm.lookup_active = false;
+        g_pm.modops_active = false;
+        g_pm.lazy_active   = false;
+        release_lazy_tables();
+        lookup_ok          = 0u;
+        modops_ok          = 0u;
+        status.hooks_ok    = 0u;
+    }
+
+    g_pm.installed   = (status.hooks_ok > 0u && status.hooks_failed == 0u);
     status.installed = g_pm.installed;
 
     std::snprintf(

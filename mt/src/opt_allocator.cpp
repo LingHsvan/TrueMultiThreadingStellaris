@@ -56,9 +56,23 @@ static FnMsizeBase       g_orig_msize_base        = nullptr;
 static FnAlignedMalloc   g_orig_aligned_malloc    = nullptr;
 static FnAlignedFree     g_orig_aligned_free      = nullptr;
 
+// Gate ensuring the 5 core UCRT hooks (_free_base+5, _realloc_base, _msize_base,
+// _malloc_base, _calloc_base) ONLY switch to mimalloc when ALL 5 succeed atomically.
+static std::atomic<bool> g_core_hooks_active{false};
+
 // Gate ensuring _aligned_malloc and _aligned_free ONLY switch to direct mimalloc
 // when BOTH hooks are installed as a verified atomic pair.
 static std::atomic<bool> g_aligned_hooks_active{false};
+
+static void clear_orig_trampolines() noexcept {
+    g_orig_malloc_base       = nullptr;
+    g_orig_calloc_base       = nullptr;
+    g_orig_realloc_base      = nullptr;
+    g_orig_free_base_nonnull = nullptr;
+    g_orig_msize_base        = nullptr;
+    g_orig_aligned_malloc    = nullptr;
+    g_orig_aligned_free      = nullptr;
+}
 
 // Module state
 static bool     g_enabled          = false;
@@ -133,8 +147,11 @@ static __forceinline AllocThreadStats* get_thread_stats() noexcept {
 //      and OOM / _callnewh / std::bad_alloc semantics.
 
 static void* __cdecl hk_malloc_base(size_t size) noexcept {
+    if (!g_core_hooks_active.load(std::memory_order_acquire)) {
+        return g_orig_malloc_base ? g_orig_malloc_base(size) : nullptr;
+    }
     if (size > kMsvcHeapMaxReq) {
-        return g_orig_malloc_base(size);
+        return g_orig_malloc_base ? g_orig_malloc_base(size) : nullptr;
     }
     void* p = mi_malloc(size ? size : 1);
     if (p != nullptr) {
@@ -143,12 +160,15 @@ static void* __cdecl hk_malloc_base(size_t size) noexcept {
     }
     // Genuine OOM: forward to original _malloc_base so stellaris.exe's own
     // _query_new_mode / _callnewh / errno = ENOMEM path executes cleanly.
-    return g_orig_malloc_base(size);
+    return g_orig_malloc_base ? g_orig_malloc_base(size) : nullptr;
 }
 
 static void* __cdecl hk_calloc_base(size_t count, size_t size) noexcept {
+    if (!g_core_hooks_active.load(std::memory_order_acquire)) {
+        return g_orig_calloc_base ? g_orig_calloc_base(count, size) : nullptr;
+    }
     if (count != 0 && (kMsvcHeapMaxReq / count) < size) {
-        return g_orig_calloc_base(count, size);
+        return g_orig_calloc_base ? g_orig_calloc_base(count, size) : nullptr;
     }
     const size_t total = count * size;
     void* p = (total == 0) ? mi_zalloc(1) : mi_calloc(count, size);
@@ -158,11 +178,22 @@ static void* __cdecl hk_calloc_base(size_t count, size_t size) noexcept {
         ++st->mi_callocs;
         return p;
     }
-    return g_orig_calloc_base(count, size);
+    return g_orig_calloc_base ? g_orig_calloc_base(count, size) : nullptr;
 }
 
 static void __cdecl hk_free_base_nonnull(void* ptr) noexcept {
     if (ptr == nullptr) {
+        return;
+    }
+    if (!g_core_hooks_active.load(std::memory_order_acquire)) {
+        if (mi_is_in_heap_region(ptr)) {
+            mi_free(ptr);
+            ++get_thread_stats()->mi_frees;
+            return;
+        }
+        if (g_orig_free_base_nonnull) {
+            g_orig_free_base_nonnull(ptr);
+        }
         return;
     }
     if (mi_is_in_heap_region(ptr)) {
@@ -171,10 +202,36 @@ static void __cdecl hk_free_base_nonnull(void* ptr) noexcept {
         return;
     }
     ++get_thread_stats()->fallback_frees;
-    g_orig_free_base_nonnull(ptr);
+    if (g_orig_free_base_nonnull) {
+        g_orig_free_base_nonnull(ptr);
+    }
 }
 
 static void* __cdecl hk_realloc_base(void* ptr, size_t new_size) noexcept {
+    if (!g_core_hooks_active.load(std::memory_order_acquire)) {
+        if (ptr != nullptr && mi_is_in_heap_region(ptr)) {
+            if (new_size == 0) {
+                mi_free(ptr);
+                ++get_thread_stats()->mi_frees;
+                return nullptr;
+            }
+            if (new_size > kMsvcHeapMaxReq) {
+                return g_orig_realloc_base ? g_orig_realloc_base(ptr, new_size) : nullptr;
+            }
+            void* p = mi_realloc(ptr, new_size);
+            if (p != nullptr) {
+                ++get_thread_stats()->mi_reallocs;
+            }
+            return p;
+        }
+        if (g_orig_realloc_base) {
+            return g_orig_realloc_base(ptr, new_size);
+        }
+        if (ptr == nullptr && g_orig_malloc_base) {
+            return g_orig_malloc_base(new_size);
+        }
+        return nullptr;
+    }
     if (ptr == nullptr) {
         return hk_malloc_base(new_size);
     }
@@ -185,13 +242,15 @@ static void* __cdecl hk_realloc_base(void* ptr, size_t new_size) noexcept {
             return nullptr;
         }
         ++get_thread_stats()->fallback_frees;
-        g_orig_free_base_nonnull(ptr);
+        if (g_orig_free_base_nonnull) {
+            g_orig_free_base_nonnull(ptr);
+        }
         return nullptr;
     }
     if (new_size > kMsvcHeapMaxReq) {
         // MSVC _realloc_base checks > -0x20 BEFORE touching ptr; sets errno=ENOMEM,
         // leaves ptr intact, returns nullptr.
-        return g_orig_realloc_base(ptr, new_size);
+        return g_orig_realloc_base ? g_orig_realloc_base(ptr, new_size) : nullptr;
     }
     if (mi_is_in_heap_region(ptr)) {
         void* p = mi_realloc(ptr, new_size);
@@ -204,32 +263,39 @@ static void* __cdecl hk_realloc_base(void* ptr, size_t new_size) noexcept {
         return nullptr;
     }
     ++get_thread_stats()->fallback_reallocs;
-    return g_orig_realloc_base(ptr, new_size);
+    return g_orig_realloc_base ? g_orig_realloc_base(ptr, new_size) : nullptr;
 }
 
 static size_t __cdecl hk_msize_base(void* ptr) noexcept {
+    if (!g_core_hooks_active.load(std::memory_order_acquire)) {
+        if (ptr != nullptr && mi_is_in_heap_region(ptr)) {
+            return mi_usable_size(ptr);
+        }
+        return g_orig_msize_base ? g_orig_msize_base(ptr) : static_cast<size_t>(-1);
+    }
     if (ptr == nullptr) {
-        return g_orig_msize_base(nullptr);
+        return g_orig_msize_base ? g_orig_msize_base(nullptr) : static_cast<size_t>(-1);
     }
     if (mi_is_in_heap_region(ptr)) {
         ++get_thread_stats()->mi_msizes;
         return mi_usable_size(ptr);
     }
-    return g_orig_msize_base(ptr);
+    return g_orig_msize_base ? g_orig_msize_base(ptr) : static_cast<size_t>(-1);
 }
 
 static void* __cdecl hk_aligned_malloc(size_t size, size_t alignment) noexcept {
-    if (!g_aligned_hooks_active.load(std::memory_order_acquire)) {
-        return g_orig_aligned_malloc(size, alignment);
+    if (!g_core_hooks_active.load(std::memory_order_acquire) ||
+        !g_aligned_hooks_active.load(std::memory_order_acquire)) {
+        return g_orig_aligned_malloc ? g_orig_aligned_malloc(size, alignment) : nullptr;
     }
     // Validate alignment identically to MSVC _aligned_malloc (0x02209fd0..0x02209fdc):
     // must be non-zero power of 2; invalid alignment forwards to orig (sets EINVAL + invalid_param).
     if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
-        return g_orig_aligned_malloc(size, alignment);
+        return g_orig_aligned_malloc ? g_orig_aligned_malloc(size, alignment) : nullptr;
     }
     const size_t eff_align = (alignment < sizeof(void*)) ? sizeof(void*) : alignment;
     if (size > kMsvcHeapMaxReq - eff_align) {
-        return g_orig_aligned_malloc(size, alignment);
+        return g_orig_aligned_malloc ? g_orig_aligned_malloc(size, alignment) : nullptr;
     }
     void* p = mi_malloc_aligned(size ? size : 1, eff_align);
     if (p != nullptr) {
@@ -247,7 +313,8 @@ static void __cdecl hk_aligned_free(void* ptr) noexcept {
     if (ptr == nullptr) {
         return;
     }
-    if (g_aligned_hooks_active.load(std::memory_order_acquire) && mi_is_in_heap_region(ptr)) {
+    if ((g_aligned_hooks_active.load(std::memory_order_acquire) || mi_is_in_heap_region(ptr)) &&
+        mi_is_in_heap_region(ptr)) {
         mi_free(ptr);
         AllocThreadStats* st = get_thread_stats();
         ++st->mi_frees;
@@ -255,7 +322,9 @@ static void __cdecl hk_aligned_free(void* ptr) noexcept {
         return;
     }
     ++get_thread_stats()->fallback_aligned_frees;
-    g_orig_aligned_free(ptr);
+    if (g_orig_aligned_free) {
+        g_orig_aligned_free(ptr);
+    }
 }
 
 // ============================================================================
@@ -319,8 +388,9 @@ static bool configure_and_warmup_mimalloc(int purge_delay_ms) {
     return true;
 }
 
-static bool verify_bytes(uintptr_t addr, const uint8_t* expected, size_t len) {
+static bool verify_bytes(uintptr_t addr, const uint8_t* expected, size_t len) noexcept {
     if (!addr || !expected || len == 0) return false;
+    if (!mts_is_readable_range(addr, len)) return false;
     return std::memcmp(reinterpret_cast<const void*>(addr), expected, len) == 0;
 }
 
@@ -373,7 +443,9 @@ OptModuleResult init_opt_allocator(const MtContext& ctx) {
     g_installed    = false;
     g_hooks_ok     = 0;
     g_hooks_failed = 0;
+    g_core_hooks_active.store(false, std::memory_order_release);
     g_aligned_hooks_active.store(false, std::memory_order_release);
+    clear_orig_trampolines();
 
     if (!g_enabled) {
         res.enabled   = false;
@@ -404,8 +476,7 @@ OptModuleResult init_opt_allocator(const MtContext& ctx) {
         return res;
     }
 
-    // Step 1: Pre-verify ALL 5 core UCRT signatures (plus _free_base's 5B null-check prefix)
-    // BEFORE patching a single byte. All-or-nothing prevents any cross-heap mismatch.
+    // Step 1: Verify _free_base's 5B null-check prefix BEFORE patching any byte.
     const uintptr_t base = ctx.exe_base;
     if (!verify_bytes(base + allocator_rva::kFreeBaseEntry, kFreeBaseNullPrefix, sizeof(kFreeBaseNullPrefix))) {
         alloc_logf("ALLOCATOR ABORT: _free_base null-check prefix mismatch at RVA 0x%08x",
@@ -415,112 +486,91 @@ OptModuleResult init_opt_allocator(const MtContext& ctx) {
         std::snprintf(res.summary, sizeof(res.summary), "aborted: _free_base prefix signature mismatch");
         return res;
     }
-    for (size_t i = 0; i < 5; ++i) {
-        const auto& h = kAllocatorHooks[i];
+
+    auto install_spec = [&](size_t idx, void* detour_fn, void** out_orig) -> bool {
+        const auto& h = kAllocatorHooks[idx];
         if (!verify_bytes(base + h.rva, h.expected_sig, h.sig_len)) {
             alloc_logf("ALLOCATOR ABORT: prologue signature mismatch for %s at RVA 0x%08x", h.name, h.rva);
-            res.hooks_failed = 1;
-            g_hooks_failed   = 1;
-            std::snprintf(res.summary, sizeof(res.summary), "aborted: %s signature mismatch", h.name);
-            return res;
+            return false;
         }
-    }
+        return mts_install_detour(h.name, base + h.rva, detour_fn, out_orig, h.expected_sig, h.sig_len);
+    };
 
-    // Step 2: Install core UCRT consumers FIRST (_free_base+5, _realloc_base, _msize_base).
-    // If ANY consumer fails, abort BEFORE hooking any producer (_malloc_base, _calloc_base)!
-    const bool ok_free = mts_install_detour(
-        kAllocatorHooks[0].name, base + kAllocatorHooks[0].rva,
-        reinterpret_cast<void*>(&hk_free_base_nonnull),
-        reinterpret_cast<void**>(&g_orig_free_base_nonnull),
-        kAllocatorHooks[0].expected_sig, kAllocatorHooks[0].sig_len);
-    const bool ok_realloc = ok_free && mts_install_detour(
-        kAllocatorHooks[1].name, base + kAllocatorHooks[1].rva,
-        reinterpret_cast<void*>(&hk_realloc_base),
-        reinterpret_cast<void**>(&g_orig_realloc_base),
-        kAllocatorHooks[1].expected_sig, kAllocatorHooks[1].sig_len);
-    const bool ok_msize = ok_realloc && mts_install_detour(
-        kAllocatorHooks[2].name, base + kAllocatorHooks[2].rva,
-        reinterpret_cast<void*>(&hk_msize_base),
-        reinterpret_cast<void**>(&g_orig_msize_base),
-        kAllocatorHooks[2].expected_sig, kAllocatorHooks[2].sig_len);
+    // Step 2: Atomic transaction for all 5 core UCRT hooks (consumers first, then producers).
+    // g_core_hooks_active stays FALSE during installation; if ANY of the 5 fails, roll back
+    // core_tx immediately, zero g_orig_*, and restore .text to 100% vanilla state.
+    const HookTxMark core_tx = mts_hook_tx_begin();
+    const bool ok_free    = install_spec(0, reinterpret_cast<void*>(&hk_free_base_nonnull),
+                                         reinterpret_cast<void**>(&g_orig_free_base_nonnull));
+    const bool ok_realloc = ok_free && install_spec(1, reinterpret_cast<void*>(&hk_realloc_base),
+                                                    reinterpret_cast<void**>(&g_orig_realloc_base));
+    const bool ok_msize   = ok_realloc && install_spec(2, reinterpret_cast<void*>(&hk_msize_base),
+                                                       reinterpret_cast<void**>(&g_orig_msize_base));
+    const bool ok_malloc  = ok_msize && install_spec(3, reinterpret_cast<void*>(&hk_malloc_base),
+                                                     reinterpret_cast<void**>(&g_orig_malloc_base));
+    const bool ok_calloc  = ok_malloc && install_spec(4, reinterpret_cast<void*>(&hk_calloc_base),
+                                                      reinterpret_cast<void**>(&g_orig_calloc_base));
 
-    if (!ok_free || !ok_realloc || !ok_msize) {
-        g_hooks_ok     = static_cast<uint32_t>(ok_free) + static_cast<uint32_t>(ok_realloc) + static_cast<uint32_t>(ok_msize);
-        g_hooks_failed = 3u - g_hooks_ok;
-        res.hooks_ok     = g_hooks_ok;
-        res.hooks_failed = g_hooks_failed;
+    if (!ok_free || !ok_realloc || !ok_msize || !ok_malloc || !ok_calloc) {
+        mts_hook_tx_rollback(core_tx);
+        clear_orig_trampolines();
+        g_hooks_ok       = 0;
+        g_hooks_failed   = 1;
+        res.hooks_ok     = 0;
+        res.hooks_failed = 1;
         res.installed    = false;
-        alloc_logf("ALLOCATOR ABORT: core consumer hook failed (free=%d realloc=%d msize=%d); producers NOT hooked",
-                   ok_free ? 1 : 0, ok_realloc ? 1 : 0, ok_msize ? 1 : 0);
-        std::snprintf(res.summary, sizeof(res.summary),
-                      "aborted: consumer hook failed (free=%d realloc=%d msize=%d)",
-                      ok_free ? 1 : 0, ok_realloc ? 1 : 0, ok_msize ? 1 : 0);
+        const char* failed_name =
+            !ok_free ? kAllocatorHooks[0].name :
+            (!ok_realloc ? kAllocatorHooks[1].name :
+            (!ok_msize ? kAllocatorHooks[2].name :
+            (!ok_malloc ? kAllocatorHooks[3].name : kAllocatorHooks[4].name)));
+        alloc_logf("ALLOCATOR ABORT: core hook %s failed; rolled back all core detours to vanilla", failed_name);
+        std::snprintf(res.summary, sizeof(res.summary), "aborted: %s failed (rolled back to vanilla)", failed_name);
         return res;
     }
 
-    // Step 3: Install core UCRT producers (_malloc_base, _calloc_base).
-    const bool ok_malloc = mts_install_detour(
-        kAllocatorHooks[3].name, base + kAllocatorHooks[3].rva,
-        reinterpret_cast<void*>(&hk_malloc_base),
-        reinterpret_cast<void**>(&g_orig_malloc_base),
-        kAllocatorHooks[3].expected_sig, kAllocatorHooks[3].sig_len);
-    const bool ok_calloc = mts_install_detour(
-        kAllocatorHooks[4].name, base + kAllocatorHooks[4].rva,
-        reinterpret_cast<void*>(&hk_calloc_base),
-        reinterpret_cast<void**>(&g_orig_calloc_base),
-        kAllocatorHooks[4].expected_sig, kAllocatorHooks[4].sig_len);
+    // Step 3: Atomic transaction for aligned pair (_aligned_free + _aligned_malloc).
+    // Enforce strict 7/7 all-or-nothing contract: if either aligned hook fails, roll back BOTH
+    // aligned_tx and core_tx so zero partial allocator hooks remain in .text.
+    const HookTxMark aligned_tx = mts_hook_tx_begin();
+    const bool ok_afree   = install_spec(5, reinterpret_cast<void*>(&hk_aligned_free),
+                                         reinterpret_cast<void**>(&g_orig_aligned_free));
+    const bool ok_amalloc = ok_afree && install_spec(6, reinterpret_cast<void*>(&hk_aligned_malloc),
+                                                     reinterpret_cast<void**>(&g_orig_aligned_malloc));
 
-    uint32_t ok_count   = 3u + static_cast<uint32_t>(ok_malloc) + static_cast<uint32_t>(ok_calloc);
-    uint32_t fail_count = 5u - ok_count;
-
-    // Step 4: Install aligned pair (_aligned_free + _aligned_malloc) atomically.
-    // Pre-verify BOTH signatures first; only flip g_aligned_hooks_active when BOTH succeed.
-    bool ok_aligned_pair = false;
-    const bool aligned_sigs_ok =
-        verify_bytes(base + kAllocatorHooks[5].rva, kAllocatorHooks[5].expected_sig, kAllocatorHooks[5].sig_len) &&
-        verify_bytes(base + kAllocatorHooks[6].rva, kAllocatorHooks[6].expected_sig, kAllocatorHooks[6].sig_len);
-
-    if (aligned_sigs_ok) {
-        const bool ok_afree = mts_install_detour(
-            kAllocatorHooks[5].name, base + kAllocatorHooks[5].rva,
-            reinterpret_cast<void*>(&hk_aligned_free),
-            reinterpret_cast<void**>(&g_orig_aligned_free),
-            kAllocatorHooks[5].expected_sig, kAllocatorHooks[5].sig_len);
-        const bool ok_amalloc = ok_afree && mts_install_detour(
-            kAllocatorHooks[6].name, base + kAllocatorHooks[6].rva,
-            reinterpret_cast<void*>(&hk_aligned_malloc),
-            reinterpret_cast<void**>(&g_orig_aligned_malloc),
-            kAllocatorHooks[6].expected_sig, kAllocatorHooks[6].sig_len);
-
-        if (ok_afree && ok_amalloc) {
-            g_aligned_hooks_active.store(true, std::memory_order_release);
-            ok_aligned_pair = true;
-            ok_count += 2u;
-        } else {
-            ok_count   += static_cast<uint32_t>(ok_afree) + static_cast<uint32_t>(ok_amalloc);
-            fail_count += 2u - (static_cast<uint32_t>(ok_afree) + static_cast<uint32_t>(ok_amalloc));
-            alloc_logf("ALLOCATOR WARN: aligned pair incomplete (afree=%d amalloc=%d); falling back via _malloc_base/_free_base",
-                       ok_afree ? 1 : 0, ok_amalloc ? 1 : 0);
-        }
-    } else {
-        fail_count += 2u;
-        alloc_logf("ALLOCATOR WARN: aligned prologue signature mismatch; aligned ops remain safely routed via _malloc_base/_free_base");
+    if (!ok_afree || !ok_amalloc) {
+        mts_hook_tx_rollback(aligned_tx);
+        mts_hook_tx_rollback(core_tx);
+        clear_orig_trampolines();
+        g_hooks_ok       = 0;
+        g_hooks_failed   = 1;
+        res.hooks_ok     = 0;
+        res.hooks_failed = 1;
+        res.installed    = false;
+        const char* failed_name = !ok_afree ? kAllocatorHooks[5].name : kAllocatorHooks[6].name;
+        alloc_logf("ALLOCATOR ABORT: aligned hook %s failed; rolled back all 7 allocator detours to vanilla",
+                   failed_name);
+        std::snprintf(res.summary, sizeof(res.summary), "aborted: %s failed (rolled back to vanilla)", failed_name);
+        return res;
     }
 
-    g_hooks_ok     = ok_count;
-    g_hooks_failed = fail_count;
-    g_installed    = ok_malloc; // Core allocator active when consumers + _malloc_base succeeded
+    g_core_hooks_active.store(true, std::memory_order_release);
+    g_aligned_hooks_active.store(true, std::memory_order_release);
+
+    g_hooks_ok     = 7u;
+    g_hooks_failed = 0u;
+    g_installed    = true;
 
     res.hooks_ok     = g_hooks_ok;
     res.hooks_failed = g_hooks_failed;
     res.installed    = g_installed;
 
     std::snprintf(res.summary, sizeof(res.summary),
-                  "mimalloc v%d.%d.%d eager_commit=%d purge_delay=%ldms purge_decommits=%d arena=%ldMB low_mem=%d hooks=%u/7 aligned=%s",
+                  "mimalloc v%d.%d.%d eager_commit=%d purge_delay=%ldms purge_decommits=%d arena=%ldMB low_mem=%d hooks=%u/7 aligned=direct",
                   mi_version() / 100, (mi_version() % 100) / 10, mi_version() % 10,
                   g_eager_commit ? 1 : 0, g_purge_delay_ms, g_purge_decommits ? 1 : 0,
                   g_arena_reserve_mb, g_low_mem_host ? 1 : 0,
-                  g_hooks_ok, ok_aligned_pair ? "direct" : "via_base");
+                  g_hooks_ok);
 
     alloc_logf("ALLOCATOR READY: %s", res.summary);
     return res;
@@ -549,6 +599,10 @@ void shutdown_opt_allocator(bool process_terminating) {
                static_cast<unsigned long long>(st.mi_aligned_allocs),
                static_cast<unsigned long long>(st.mi_aligned_frees),
                static_cast<unsigned long long>(st.fallback_aligned_frees));
+
+    g_core_hooks_active.store(false, std::memory_order_release);
+    g_aligned_hooks_active.store(false, std::memory_order_release);
+    g_installed = false;
 
     if (process_terminating) {
         // Prevent mimalloc's atexit(_mi_auto_process_done) from calling FlsFree or tearing down
@@ -614,14 +668,9 @@ void append_opt_allocator_json(char* buf, size_t buf_cap, size_t* pos) {
 // Standalone Test Entry Points (exercising the real detours & hook engine)
 // ============================================================================
 void reset_opt_allocator_for_test() {
+    g_core_hooks_active.store(false, std::memory_order_release);
     g_aligned_hooks_active.store(false, std::memory_order_release);
-    g_orig_malloc_base       = nullptr;
-    g_orig_calloc_base       = nullptr;
-    g_orig_realloc_base      = nullptr;
-    g_orig_free_base_nonnull = nullptr;
-    g_orig_msize_base        = nullptr;
-    g_orig_aligned_malloc    = nullptr;
-    g_orig_aligned_free      = nullptr;
+    clear_orig_trampolines();
     g_enabled                = false;
     g_installed              = false;
     g_hooks_ok               = 0;
@@ -642,7 +691,9 @@ OptModuleResult init_opt_allocator_for_test(const AllocatorCustomTargets& target
     g_installed = false;
     g_hooks_ok = 0;
     g_hooks_failed = 0;
+    g_core_hooks_active.store(false, std::memory_order_release);
     g_aligned_hooks_active.store(false, std::memory_order_release);
+    clear_orig_trampolines();
 
     if (!configure_and_warmup_mimalloc(purge_delay_ms)) {
         res.hooks_failed = 7;
@@ -656,6 +707,7 @@ OptModuleResult init_opt_allocator_for_test(const AllocatorCustomTargets& target
         return mts_install_detour(name, target, detour, orig, nullptr, 0);
     };
 
+    const HookTxMark core_tx = mts_hook_tx_begin();
     const bool ok_free    = install("test_free_base_nonnull", targets.free_base_nonnull,
                                     reinterpret_cast<void*>(&hk_free_base_nonnull),
                                     reinterpret_cast<void**>(&g_orig_free_base_nonnull));
@@ -665,47 +717,55 @@ OptModuleResult init_opt_allocator_for_test(const AllocatorCustomTargets& target
     const bool ok_msize   = ok_realloc && install("test_msize_base", targets.msize_base,
                                                   reinterpret_cast<void*>(&hk_msize_base),
                                                   reinterpret_cast<void**>(&g_orig_msize_base));
-    if (!ok_free || !ok_realloc || !ok_msize) {
-        g_hooks_ok     = static_cast<uint32_t>(ok_free) + static_cast<uint32_t>(ok_realloc) + static_cast<uint32_t>(ok_msize);
-        g_hooks_failed = 3u - g_hooks_ok;
-        res.hooks_ok     = g_hooks_ok;
-        res.hooks_failed = g_hooks_failed;
+    const bool ok_malloc  = ok_msize && install("test_malloc_base", targets.malloc_base,
+                                                reinterpret_cast<void*>(&hk_malloc_base),
+                                                reinterpret_cast<void**>(&g_orig_malloc_base));
+    const bool ok_calloc  = ok_malloc && install("test_calloc_base", targets.calloc_base,
+                                                 reinterpret_cast<void*>(&hk_calloc_base),
+                                                 reinterpret_cast<void**>(&g_orig_calloc_base));
+
+    if (!ok_free || !ok_realloc || !ok_msize || !ok_malloc || !ok_calloc) {
+        mts_hook_tx_rollback(core_tx);
+        clear_orig_trampolines();
+        g_hooks_ok       = 0;
+        g_hooks_failed   = 1;
+        res.hooks_ok     = 0;
+        res.hooks_failed = 1;
+        res.installed    = false;
+        std::snprintf(res.summary, sizeof(res.summary), "aborted: test core hook failed (rolled back)");
         return res;
     }
 
-    const bool ok_malloc = install("test_malloc_base", targets.malloc_base,
-                                   reinterpret_cast<void*>(&hk_malloc_base),
-                                   reinterpret_cast<void**>(&g_orig_malloc_base));
-    const bool ok_calloc = install("test_calloc_base", targets.calloc_base,
-                                   reinterpret_cast<void*>(&hk_calloc_base),
-                                   reinterpret_cast<void**>(&g_orig_calloc_base));
-
-    uint32_t ok_cnt = 3u + static_cast<uint32_t>(ok_malloc) + static_cast<uint32_t>(ok_calloc);
-    uint32_t fl_cnt = 5u - ok_cnt;
-
-    if (targets.aligned_free && targets.aligned_malloc) {
-        const bool ok_af = install("test_aligned_free", targets.aligned_free,
-                                   reinterpret_cast<void*>(&hk_aligned_free),
-                                   reinterpret_cast<void**>(&g_orig_aligned_free));
-        const bool ok_am = ok_af && install("test_aligned_malloc", targets.aligned_malloc,
-                                            reinterpret_cast<void*>(&hk_aligned_malloc),
-                                            reinterpret_cast<void**>(&g_orig_aligned_malloc));
-        if (ok_af && ok_am) {
-            g_aligned_hooks_active.store(true, std::memory_order_release);
-            ok_cnt += 2u;
-        } else {
-            ok_cnt += static_cast<uint32_t>(ok_af) + static_cast<uint32_t>(ok_am);
-            fl_cnt += 2u - (static_cast<uint32_t>(ok_af) + static_cast<uint32_t>(ok_am));
-        }
+    const HookTxMark aligned_tx = mts_hook_tx_begin();
+    const bool ok_af = install("test_aligned_free", targets.aligned_free,
+                               reinterpret_cast<void*>(&hk_aligned_free),
+                               reinterpret_cast<void**>(&g_orig_aligned_free));
+    const bool ok_am = ok_af && install("test_aligned_malloc", targets.aligned_malloc,
+                                        reinterpret_cast<void*>(&hk_aligned_malloc),
+                                        reinterpret_cast<void**>(&g_orig_aligned_malloc));
+    if (!ok_af || !ok_am) {
+        mts_hook_tx_rollback(aligned_tx);
+        mts_hook_tx_rollback(core_tx);
+        clear_orig_trampolines();
+        g_hooks_ok       = 0;
+        g_hooks_failed   = 1;
+        res.hooks_ok     = 0;
+        res.hooks_failed = 1;
+        res.installed    = false;
+        std::snprintf(res.summary, sizeof(res.summary), "aborted: test aligned hook failed (rolled back)");
+        return res;
     }
 
-    g_hooks_ok       = ok_cnt;
-    g_hooks_failed   = fl_cnt;
-    g_installed      = ok_malloc;
+    g_core_hooks_active.store(true, std::memory_order_release);
+    g_aligned_hooks_active.store(true, std::memory_order_release);
+
+    g_hooks_ok       = 7u;
+    g_hooks_failed   = 0u;
+    g_installed      = true;
     res.hooks_ok     = g_hooks_ok;
     res.hooks_failed = g_hooks_failed;
     res.installed    = g_installed;
-    std::snprintf(res.summary, sizeof(res.summary), "test_hooks=%u failed=%u", ok_cnt, fl_cnt);
+    std::snprintf(res.summary, sizeof(res.summary), "test_hooks=7 failed=0");
     return res;
 }
 

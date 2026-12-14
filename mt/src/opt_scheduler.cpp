@@ -988,6 +988,9 @@ static void __fastcall hk_SubmitSingleTask(
 // ============================================================================
 
 static void* __fastcall hk_TaskSlabAlloc(void* this_slab, size_t size, uint32_t align) {
+    if (!g_sched.taskslab_on) {
+        return g_sched.orig_taskslab_alloc ? g_sched.orig_taskslab_alloc(this_slab, size, align) : nullptr;
+    }
     void* p = g_sched.task_slab.try_alloc(size, align);
     if (p) {
         return p;
@@ -1286,6 +1289,25 @@ static bool install_sched_patch(
     return ok;
 }
 
+static void clear_sched_trampolines() noexcept {
+    g_sched.orig_submit_batch      = nullptr;
+    g_sched.orig_submit_single     = nullptr;
+    g_sched.orig_worker_ring_drain = nullptr;
+    g_sched.orig_wake_workers      = nullptr;
+    g_sched.orig_waitgroup_move    = nullptr;
+    g_sched.orig_waitgroup_append  = nullptr;
+    g_sched.orig_taskslab_alloc    = nullptr;
+    g_sched.orig_taskslab_free     = nullptr;
+    g_sched.orig_get_cpu_count     = nullptr;
+    g_sched.orig_pdx_task_spawn    = nullptr;
+    g_sched.orig_add_workers       = nullptr;
+    g_sched.orig_worker_trampoline = nullptr;
+    g_sched.orig_set_prio_pdx      = nullptr;
+    g_sched.orig_spin_wait_task    = nullptr;
+    g_sched.orig_should_render_mid = nullptr;
+    g_sched.orig_midtick_render    = nullptr;
+}
+
 } // namespace
 
 // ============================================================================
@@ -1408,35 +1430,58 @@ OptModuleResult init_opt_scheduler(const MtContext& ctx) {
         }
     }
 
+    const HookTxMark mod_tx = mts_hook_tx_begin();
+
     // ------------------------------------------------------------------------
-    // 1. MTS_OPT_WAKEFIX
+    // 1. MTS_OPT_WAKEFIX (atomic 6-hook ring/wakeup group)
     // ------------------------------------------------------------------------
     if (g_sched.wakefix_on) {
         g_sched.wake_cb.mtx_lock   = reinterpret_cast<int(__cdecl*)(void*)>(ctx.exe_base + sched_rva::kCrtMtxLock);
         g_sched.wake_cb.mtx_unlock = reinterpret_cast<int(__cdecl*)(void*)>(ctx.exe_base + sched_rva::kCrtMtxUnlock);
         g_sched.wake_cb.cnd_signal = reinterpret_cast<int(__cdecl*)(void*)>(ctx.exe_base + sched_rva::kCrtCndSignal);
 
-        install_sched_detour("Sched_WakeWorkers",      sched_rva::kWakeWorkers,      &hk_WakeWorkers,      &g_sched.orig_wake_workers,      kSigWakeWorkers,      sizeof(kSigWakeWorkers));
-        install_sched_detour("Sched_WorkerRingDrain",  sched_rva::kWorkerRingDrain,  &hk_WorkerRingDrain,  &g_sched.orig_worker_ring_drain, kSigWorkerRingDrain,  sizeof(kSigWorkerRingDrain));
-        install_sched_detour("Sched_WaitGroupMove",    sched_rva::kWaitGroupMove,    &hk_WaitGroupMove,    &g_sched.orig_waitgroup_move,    kSigWaitGroupMove,    sizeof(kSigWaitGroupMove));
-        install_sched_detour("Sched_WaitGroupAppend",  sched_rva::kWaitGroupAppend,  &hk_WaitGroupAppend,  &g_sched.orig_waitgroup_append,  kSigWaitGroupAppend,  sizeof(kSigWaitGroupAppend));
-        install_sched_detour("Sched_SubmitBatchTask",  sched_rva::kSubmitBatchTask,  &hk_SubmitBatchTask,  &g_sched.orig_submit_batch,      kSigSubmitBatchTask,  sizeof(kSigSubmitBatchTask));
-        install_sched_detour("Sched_SubmitSingleTask", sched_rva::kSubmitSingleTask, &hk_SubmitSingleTask, &g_sched.orig_submit_single,     kSigSubmitSingleTask, sizeof(kSigSubmitSingleTask));
+        const HookTxMark wake_tx = mts_hook_tx_begin();
+        const uint32_t ok_before = g_sched.hooks_ok;
+        const bool w1 = install_sched_detour("Sched_WakeWorkers",      sched_rva::kWakeWorkers,      &hk_WakeWorkers,      &g_sched.orig_wake_workers,      kSigWakeWorkers,      sizeof(kSigWakeWorkers));
+        const bool w2 = install_sched_detour("Sched_WorkerRingDrain",  sched_rva::kWorkerRingDrain,  &hk_WorkerRingDrain,  &g_sched.orig_worker_ring_drain, kSigWorkerRingDrain,  sizeof(kSigWorkerRingDrain));
+        const bool w3 = install_sched_detour("Sched_WaitGroupMove",    sched_rva::kWaitGroupMove,    &hk_WaitGroupMove,    &g_sched.orig_waitgroup_move,    kSigWaitGroupMove,    sizeof(kSigWaitGroupMove));
+        const bool w4 = install_sched_detour("Sched_WaitGroupAppend",  sched_rva::kWaitGroupAppend,  &hk_WaitGroupAppend,  &g_sched.orig_waitgroup_append,  kSigWaitGroupAppend,  sizeof(kSigWaitGroupAppend));
+        const bool w5 = install_sched_detour("Sched_SubmitBatchTask",  sched_rva::kSubmitBatchTask,  &hk_SubmitBatchTask,  &g_sched.orig_submit_batch,      kSigSubmitBatchTask,  sizeof(kSigSubmitBatchTask));
+        const bool w6 = install_sched_detour("Sched_SubmitSingleTask", sched_rva::kSubmitSingleTask, &hk_SubmitSingleTask, &g_sched.orig_submit_single,     kSigSubmitSingleTask, sizeof(kSigSubmitSingleTask));
+        if (!(w1 && w2 && w3 && w4 && w5 && w6)) {
+            mts_hook_tx_rollback(wake_tx);
+            g_sched.hooks_ok               = ok_before;
+            g_sched.orig_wake_workers      = nullptr;
+            g_sched.orig_worker_ring_drain = nullptr;
+            g_sched.orig_waitgroup_move    = nullptr;
+            g_sched.orig_waitgroup_append  = nullptr;
+            g_sched.orig_submit_batch      = nullptr;
+            g_sched.orig_submit_single     = nullptr;
+            g_sched.wakefix_on             = false;
+        }
     }
 
     // ------------------------------------------------------------------------
-    // 2. MTS_OPT_TASKSLAB
+    // 2. MTS_OPT_TASKSLAB (installs consumer TaskSlabFree BEFORE producer TaskSlabAlloc)
     // ------------------------------------------------------------------------
     if (g_sched.taskslab_on) {
+        g_sched.taskslab_on = false;
         if (g_sched.task_slab.init()) {
-            bool ok_a = install_sched_detour("Sched_TaskSlabAlloc", sched_rva::kTaskSlabAlloc, &hk_TaskSlabAlloc, &g_sched.orig_taskslab_alloc, kSigTaskSlabAlloc, sizeof(kSigTaskSlabAlloc));
-            bool ok_f = install_sched_detour("Sched_TaskSlabFree",  sched_rva::kTaskSlabFree,  &hk_TaskSlabFree,  &g_sched.orig_taskslab_free,  kSigTaskSlabFree,  sizeof(kSigTaskSlabFree));
-            if (!ok_a || !ok_f) {
-                g_sched.taskslab_on = false;
+            const HookTxMark slab_tx = mts_hook_tx_begin();
+            const uint32_t ok_before = g_sched.hooks_ok;
+            const bool ok_f = install_sched_detour("Sched_TaskSlabFree",  sched_rva::kTaskSlabFree,  &hk_TaskSlabFree,  &g_sched.orig_taskslab_free,  kSigTaskSlabFree,  sizeof(kSigTaskSlabFree));
+            const bool ok_a = ok_f && install_sched_detour("Sched_TaskSlabAlloc", sched_rva::kTaskSlabAlloc, &hk_TaskSlabAlloc, &g_sched.orig_taskslab_alloc, kSigTaskSlabAlloc, sizeof(kSigTaskSlabAlloc));
+            if (ok_f && ok_a) {
+                g_sched.taskslab_on = true;
+            } else {
+                mts_hook_tx_rollback(slab_tx);
+                g_sched.hooks_ok            = ok_before;
+                g_sched.orig_taskslab_free  = nullptr;
+                g_sched.orig_taskslab_alloc = nullptr;
+                g_sched.task_slab.shutdown(false);
             }
         } else {
             ++g_sched.hooks_failed;
-            g_sched.taskslab_on = false;
         }
     }
 
@@ -1452,13 +1497,6 @@ OptModuleResult init_opt_scheduler(const MtContext& ctx) {
 
     if (g_sched.affinity_on) {
         init_cpu_set_tables();
-
-        // Soft-assign Main thread on attach onto primary_core_mask (P-cores on Hybrid P+E,
-        // V-Cache CCD0 on Asymmetric X3D / Single-CCD, or explicit MTS_SYMMETRIC_CCD_PIN=1).
-        // Symmetric Dual-CCD Ryzen 9 leaves Main + Normal workers unpinned across both CCDs.
-        if (g_sched.pin_vcache_ccd && g_sched.vcache_ccd_mask != 0 && apply_thread_pin(GetCurrentThread(), true)) {
-            InterlockedIncrement(&g_sched.pinned_main_calls);
-        }
 
         if (g_sched.pin_vcache_ccd) {
             install_sched_detour("Sched_PdxTaskSpawn", sched_rva::kPdxTaskSpawn, &hk_PdxTaskSpawn, &g_sched.orig_pdx_task_spawn, kSigPdxTaskSpawn, sizeof(kSigPdxTaskSpawn));
@@ -1502,9 +1540,29 @@ OptModuleResult init_opt_scheduler(const MtContext& ctx) {
         install_sched_detour("Sched_ShouldRenderMidTick", sched_rva::kShouldRenderMidTick, &hk_ShouldRenderMidTick, &g_sched.orig_should_render_mid, kSigShouldRenderMidTick, sizeof(kSigShouldRenderMidTick));
     }
 
+    if (g_sched.hooks_failed > 0u) {
+        mts_hook_tx_rollback(mod_tx);
+        if (g_sched.taskslab_on) {
+            g_sched.task_slab.shutdown(false);
+        }
+        clear_sched_trampolines();
+        g_sched.wakefix_on      = false;
+        g_sched.taskslab_on     = false;
+        g_sched.affinity_on     = false;
+        g_sched.zen_spin_on     = false;
+        g_sched.ttas_on         = false;
+        g_sched.ttas_patches_ok = 0u;
+        g_sched.hooks_ok        = 0u;
+    } else if (g_sched.affinity_on && g_sched.pin_vcache_ccd && g_sched.vcache_ccd_mask != 0 &&
+               apply_thread_pin(GetCurrentThread(), true))
+    {
+        // Soft-assign Main thread on attach onto primary_core_mask once all scheduler hooks verified cleanly.
+        InterlockedIncrement(&g_sched.pinned_main_calls);
+    }
+
     res.hooks_ok     = g_sched.hooks_ok;
     res.hooks_failed = g_sched.hooks_failed;
-    res.installed    = (g_sched.hooks_ok > 0);
+    res.installed    = (g_sched.hooks_ok > 0u && g_sched.hooks_failed == 0u);
 
     const int32_t p_cap_report = (g_sched.normal_primary_worker_cap == 0xFFFFFFFFu)
                                      ? -1

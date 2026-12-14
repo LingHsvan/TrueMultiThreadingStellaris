@@ -1346,6 +1346,8 @@ OptModuleResult init_opt_micro(const MtContext& ctx) {
         }
     }
 
+    const HookTxMark tx = mts_hook_tx_begin();
+
     auto install_one = [&](const char* name, uint32_t rva, void* detour, void** orig_out,
                            const uint8_t* sig, size_t sig_len) {
         if (mts_install_detour(name, ctx.exe_base + rva, detour, orig_out, sig, sig_len)) {
@@ -1392,9 +1394,20 @@ OptModuleResult init_opt_micro(const MtContext& ctx) {
                     kSigShipSectionMicro, sizeof(kSigShipSectionMicro));
     }
 
+    if (res.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_micro.orig_ship_micro_ser = nullptr;
+        g_micro.orig_move_towards   = nullptr;
+        g_micro.orig_serial_post    = nullptr;
+        g_micro.orig_fleet_move_mgr = nullptr;
+        g_micro.orig_aura_mgr       = nullptr;
+        g_micro.orig_section_micro  = nullptr;
+        res.hooks_ok                = 0u;
+    }
+
     g_micro.hooks_ok     = res.hooks_ok;
     g_micro.hooks_failed = res.hooks_failed;
-    res.installed        = (res.hooks_ok > 0 && res.hooks_failed == 0);
+    res.installed        = (res.hooks_ok > 0u && res.hooks_failed == 0u);
     g_micro.installed    = res.installed;
 
     std::snprintf(res.summary, sizeof(res.summary),

@@ -2258,6 +2258,7 @@ OptModuleResult init_opt_pops_trade(const MtContext& ctx) {
 
     uint32_t pops_ok  = 0;
     uint32_t trade_ok = 0;
+    const mts::HookTxMark tx = mts::mts_hook_tx_begin();
 
     if (g_pops_enabled) {
         if (mts::mts_install_detour(
@@ -2376,7 +2377,24 @@ OptModuleResult init_opt_pops_trade(const MtContext& ctx) {
         g_trade_installed = (trade_ok == 2u);
     }
 
-    res.installed = (res.hooks_ok > 0 && res.hooks_failed == 0);
+    if (res.hooks_failed > 0u) {
+        mts::mts_hook_tx_rollback(tx);
+        g_orig_calc_avail_job_slots   = nullptr;
+        g_orig_get_max_job_slots      = nullptr;
+        g_orig_update_pop_job_weights = nullptr;
+        g_orig_pop_calc_job_weights   = nullptr;
+        g_orig_pop_calc_housing       = nullptr;
+        g_orig_pop_calc_pol_power     = nullptr;
+        g_orig_starbase_bfs           = nullptr;
+        g_orig_trade_find_path        = nullptr;
+        g_pops_installed              = false;
+        g_trade_installed             = false;
+        pops_ok                       = 0u;
+        trade_ok                      = 0u;
+        res.hooks_ok                  = 0u;
+    }
+
+    res.installed = (res.hooks_ok > 0u && res.hooks_failed == 0u);
     std::snprintf(
         res.summary,
         sizeof(res.summary),

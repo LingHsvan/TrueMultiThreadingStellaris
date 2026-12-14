@@ -1867,6 +1867,8 @@ OptModuleResult init_s7m_species_ethic(const MtContext& ctx) {
     g_st.fn_script_prof_ctor    = reinterpret_cast<ScriptProfCtorFn>(ctx.exe_base + rva::kScriptProfNodeCtor);
     g_st.fn_script_prof_end     = reinterpret_cast<ScriptProfEndFn>(ctx.exe_base + rva::kScriptProfNodeEnd);
 
+    const HookTxMark tx = mts_hook_tx_begin();
+
     if (g_st.opt_species) {
         if (mts_install_detour(
                 "S7M1_CountryGetUniqueBaseSpecies",
@@ -1925,7 +1927,19 @@ OptModuleResult init_s7m_species_ethic(const MtContext& ctx) {
         }
     }
 
-    res.installed  = (res.hooks_ok > 0u);
+    if (res.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_st.orig_get_unique_species = nullptr;
+        g_st.orig_find_pop_group     = nullptr;
+        g_st.orig_ethic_calc_attr    = nullptr;
+        g_st.orig_mod_node_add       = nullptr;
+        g_st.opt_species             = false;
+        g_st.opt_popgroup            = false;
+        g_st.opt_ethic               = false;
+        res.hooks_ok                 = 0u;
+    }
+
+    res.installed  = (res.hooks_ok > 0u && res.hooks_failed == 0u);
     g_st.installed = res.installed;
     std::snprintf(
         res.summary,

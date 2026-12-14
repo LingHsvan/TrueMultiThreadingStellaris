@@ -3076,6 +3076,14 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
         g_mr.cull_cb.apply_pos           = reinterpret_cast<void (*)(void*, const float*)>(
             ctx.exe_base + render_rva::kFnApplyClusterPos);
 
+        uintptr_t installed_addrs[32] = {};
+        size_t    installed_cnt       = 0;
+        auto record_hook = [&](uintptr_t rva) noexcept {
+            if (installed_cnt < 32u) {
+                installed_addrs[installed_cnt++] = ctx.exe_base + rva;
+            }
+        };
+
         // S6R1: CGuiGraphics::CollectRenderObjects + 5 C2dObject tree mutators
         if (g_mr.enable_gui_collect) {
             if (ctx.install_detour(
@@ -3085,6 +3093,7 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     reinterpret_cast<void*>(&detour_collect_render_objects),
                     reinterpret_cast<void**>(&g_mr.orig_collect_render))) {
                 ++ok;
+                record_hook(render_rva::kRvaCollectRenderObjects);
             } else {
                 g_mr.enable_gui_collect = false;
                 g_mr.enable_gui_tree    = false;
@@ -3099,35 +3108,35 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     ctx.exe_base + render_rva::kRvaC2dObjDtor,
                     render_rva::kSigC2dObjDtor,
                     reinterpret_cast<void*>(&detour_c2d_dtor),
-                    reinterpret_cast<void**>(&g_mr.orig_c2d_dtor))) { ++tree_ok; ++ok; } else { ++fail; }
+                    reinterpret_cast<void**>(&g_mr.orig_c2d_dtor))) { ++tree_ok; ++ok; record_hook(render_rva::kRvaC2dObjDtor); } else { ++fail; }
 
             if (ctx.install_detour(
                     "S6R1t2_C2dObjUnlink",
                     ctx.exe_base + render_rva::kRvaC2dObjUnlink,
                     render_rva::kSigC2dObjUnlink,
                     reinterpret_cast<void*>(&detour_c2d_unlink),
-                    reinterpret_cast<void**>(&g_mr.orig_c2d_unlink))) { ++tree_ok; ++ok; } else { ++fail; }
+                    reinterpret_cast<void**>(&g_mr.orig_c2d_unlink))) { ++tree_ok; ++ok; record_hook(render_rva::kRvaC2dObjUnlink); } else { ++fail; }
 
             if (ctx.install_detour(
                     "S6R1t3_C2dObjAttachBack",
                     ctx.exe_base + render_rva::kRvaC2dObjAttachBack,
                     render_rva::kSigC2dObjAttachBack,
                     reinterpret_cast<void*>(&detour_c2d_attach_back),
-                    reinterpret_cast<void**>(&g_mr.orig_c2d_attach_back))) { ++tree_ok; ++ok; } else { ++fail; }
+                    reinterpret_cast<void**>(&g_mr.orig_c2d_attach_back))) { ++tree_ok; ++ok; record_hook(render_rva::kRvaC2dObjAttachBack); } else { ++fail; }
 
             if (ctx.install_detour(
                     "S6R1t4_C2dObjAttachFront",
                     ctx.exe_base + render_rva::kRvaC2dObjAttachFront,
                     render_rva::kSigC2dObjAttachFront,
                     reinterpret_cast<void*>(&detour_c2d_attach_front),
-                    reinterpret_cast<void**>(&g_mr.orig_c2d_attach_frt))) { ++tree_ok; ++ok; } else { ++fail; }
+                    reinterpret_cast<void**>(&g_mr.orig_c2d_attach_frt))) { ++tree_ok; ++ok; record_hook(render_rva::kRvaC2dObjAttachFront); } else { ++fail; }
 
             if (ctx.install_detour(
                     "S6R1t5_C2dObjInsertAfter",
                     ctx.exe_base + render_rva::kRvaC2dObjInsertAfter,
                     render_rva::kSigC2dObjInsertAfter,
                     reinterpret_cast<void*>(&detour_c2d_insert_after),
-                    reinterpret_cast<void**>(&g_mr.orig_c2d_ins_after))) { ++tree_ok; ++ok; } else { ++fail; }
+                    reinterpret_cast<void**>(&g_mr.orig_c2d_ins_after))) { ++tree_ok; ++ok; record_hook(render_rva::kRvaC2dObjInsertAfter); } else { ++fail; }
 
             if (tree_ok != 5u) {
                 g_mr.enable_gui_tree = false;
@@ -3143,6 +3152,7 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     reinterpret_cast<void*>(&detour_cull_icons),
                     reinterpret_cast<void**>(&g_mr.orig_cull_icons))) {
                 ++ok;
+                record_hook(render_rva::kRvaMapIconCullIcons);
             } else {
                 g_mr.enable_cull_icons = false;
                 ++fail;
@@ -3158,6 +3168,7 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     reinterpret_cast<void*>(&detour_map_icon_mgr_update),
                     reinterpret_cast<void**>(&g_mr.orig_map_icon_update))) {
                 ++ok;
+                record_hook(render_rva::kRvaMapIconMgrUpdate);
             } else {
                 g_mr.enable_map_icon_mgr = false;
                 ++fail;
@@ -3173,6 +3184,7 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     reinterpret_cast<void*>(&detour_update_gal_obj_icons),
                     reinterpret_cast<void**>(&g_mr.orig_update_gal_ic))) {
                 ++ok;
+                record_hook(render_rva::kRvaUpdateGalObjIcons);
             } else {
                 ++fail;
             }
@@ -3184,6 +3196,7 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     reinterpret_cast<void*>(&detour_update_gal_icon_array),
                     reinterpret_cast<void**>(&g_mr.orig_update_gal_arr))) {
                 ++ok;
+                record_hook(render_rva::kRvaUpdateGalIconArray);
             } else {
                 ++fail;
             }
@@ -3198,6 +3211,7 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     reinterpret_cast<void*>(&detour_gui_handle_input),
                     reinterpret_cast<void**>(&g_mr.orig_gui_handle_in))) {
                 ++ok;
+                record_hook(render_rva::kRvaGuiHandleInput);
             } else {
                 g_mr.enable_input_fast = false;
                 ++fail;
@@ -3213,6 +3227,7 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     reinterpret_cast<void*>(&detour_app_update_one_frame),
                     reinterpret_cast<void**>(&g_mr.orig_update_frame))) {
                 ++ok;
+                record_hook(render_rva::kRvaAppUpdateOneFrame);
             } else {
                 ++fail;
             }
@@ -3224,12 +3239,15 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     reinterpret_cast<void*>(&detour_ingame_idler_render),
                     reinterpret_cast<void**>(&g_mr.orig_ingame_render))) {
                 ++ok;
+                record_hook(render_rva::kRvaInGameIdlerRender);
             } else {
                 ++fail;
             }
 
 #if MTS_MAC_HAS_SCHEDULER_HDR
-            mac_set_midtick_pregate(&mac_should_allow_midtick_render);
+            if (fail == 0u) {
+                mac_set_midtick_pregate(&mac_should_allow_midtick_render);
+            }
 #endif
         }
 
@@ -3242,6 +3260,7 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     reinterpret_cast<void*>(&detour_update_tick_speed),
                     reinterpret_cast<void**>(&g_mr.orig_update_tick_spd))) {
                 ++ok;
+                record_hook(render_rva::kRvaUpdateTickSpeed);
             } else {
                 g_mr.enable_smooth_interact = false;
                 ++fail;
@@ -3257,10 +3276,47 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
                     reinterpret_cast<void*>(&detour_gfx_opengl_update_vb),
                     reinterpret_cast<void**>(&g_mr.orig_gfx_update_vb))) {
                 ++ok;
+                record_hook(render_rva::kRvaGfxOpenGLUpdateVB);
             } else {
                 g_mr.enable_vbo_orphan = false;
                 ++fail;
             }
+        }
+
+        if (fail > 0u) {
+#if MTS_MAC_HAS_SCHEDULER_HDR
+            mac_set_midtick_pregate(nullptr);
+#endif
+            for (size_t i = installed_cnt; i > 0u; --i) {
+                if (ctx.uninstall_hook) {
+                    ctx.uninstall_hook(installed_addrs[i - 1u]);
+                }
+            }
+            g_mr.orig_collect_render  = nullptr;
+            g_mr.orig_c2d_dtor        = nullptr;
+            g_mr.orig_c2d_unlink      = nullptr;
+            g_mr.orig_c2d_attach_back = nullptr;
+            g_mr.orig_c2d_attach_frt  = nullptr;
+            g_mr.orig_c2d_ins_after   = nullptr;
+            g_mr.orig_cull_icons      = nullptr;
+            g_mr.orig_map_icon_update = nullptr;
+            g_mr.orig_update_gal_ic   = nullptr;
+            g_mr.orig_update_gal_arr  = nullptr;
+            g_mr.orig_gui_handle_in   = nullptr;
+            g_mr.orig_update_frame    = nullptr;
+            g_mr.orig_ingame_render   = nullptr;
+            g_mr.orig_update_tick_spd = nullptr;
+            g_mr.orig_gfx_update_vb   = nullptr;
+            g_mr.enable_gui_collect     = false;
+            g_mr.enable_gui_tree        = false;
+            g_mr.enable_cull_icons      = false;
+            g_mr.enable_map_icon_mgr    = false;
+            g_mr.enable_gal_icons       = false;
+            g_mr.enable_input_fast      = false;
+            g_mr.enable_render_pace     = false;
+            g_mr.enable_smooth_interact = false;
+            g_mr.enable_vbo_orphan      = false;
+            ok                          = 0u;
         }
     }
 
@@ -3268,7 +3324,7 @@ MacModuleStatus init_opt_mac_render(const MacContext& ctx) {
     g_mr.hooks_failed = fail;
 
     status.enabled      = true;
-    status.installed    = (ok > 0u) || (g_mr.app_nap_token != nullptr);
+    status.installed    = (fail == 0u) && ((ok > 0u) || (g_mr.app_nap_token != nullptr));
     status.hooks_ok     = ok;
     status.hooks_failed = fail;
     std::snprintf(

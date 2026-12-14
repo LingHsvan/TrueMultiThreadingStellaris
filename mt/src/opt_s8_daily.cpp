@@ -100,7 +100,7 @@ OptModuleResult init_opt_s8_daily(const MtContext& ctx) {
         g_s8_state.res_s8c.hooks_failed +
         g_s8_state.res_s8d.hooks_failed;
 
-    out.installed        = (out.hooks_ok > 0u);
+    out.installed        = (out.hooks_ok > 0u && out.hooks_failed == 0u);
     g_s8_state.installed = out.installed;
 
     std::snprintf(

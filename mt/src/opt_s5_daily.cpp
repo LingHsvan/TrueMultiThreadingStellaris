@@ -4007,6 +4007,10 @@ OptModuleResult init_opt_s5_daily(const MtContext& ctx) {
     g_s5.fn_sys_access      = reinterpret_cast<CountrySysAccessFn>(base + s5_daily_rva::kCountrySysAccess);
     g_s5.fn_try_midtick_render = reinterpret_cast<TryMidTickRenderFn>(base + kTryMidTickRender);
 
+    g_s5.hooks_ok     = 0u;
+    g_s5.hooks_failed = 0u;
+    const HookTxMark tx = mts_hook_tx_begin();
+
     auto install_detour_idx = [&](size_t idx, void* detour_fn, void** out_orig) -> bool {
         const auto& e = kS5DailyVerifyTable[idx];
         if (mts_install_detour(e.name, base + e.rva, detour_fn, out_orig, e.expected_bytes, e.len)) {
@@ -4107,7 +4111,17 @@ OptModuleResult init_opt_s5_daily(const MtContext& ctx) {
                            reinterpret_cast<void**>(&g_s5.orig_pass4_dispatch));
     }
 
-    g_s5.installed   = (g_s5.hooks_ok > 0u);
+    if (g_s5.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s5.enable_serial    = false;
+        g_s5.enable_shipstats = false;
+        g_s5.enable_fleetpar  = false;
+        g_s5.enable_modifier  = false;
+        g_s5.enable_sensor    = false;
+        g_s5.hooks_ok         = 0u;
+    }
+
+    g_s5.installed   = (g_s5.hooks_ok > 0u && g_s5.hooks_failed == 0u);
     res.enabled      = true;
     res.installed    = g_s5.installed;
     res.hooks_ok     = g_s5.hooks_ok;

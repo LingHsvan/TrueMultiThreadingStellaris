@@ -933,6 +933,9 @@ struct alignas(kAppleCacheLine) MacSchedulerState {
     uint64_t              cntfrq_hz            = 24000000ULL;
     MacLogFn              log_fn               = nullptr;
     MacInstallDetourFn    install_detour       = nullptr;
+    MacUninstallHookFn    uninstall_hook       = nullptr;
+    uintptr_t             installed_targets[32] = {};
+    uint32_t              installed_count      = 0;
     MacAmpTopologyPlan    amp_plan             = {};
 
     std::atomic<bool>     cli_threads_forced{false};
@@ -1089,6 +1092,9 @@ void hk_SubmitBatchTask(
 // ----------------------------------------------------------------------------
 
 void* hk_TaskSlabAlloc(void* this_slab, size_t size, uint32_t align) {
+    if (!g_sched.taskslab_on) {
+        return g_sched.orig_taskslab_alloc ? g_sched.orig_taskslab_alloc(this_slab, size, align) : nullptr;
+    }
     void* p = g_sched.task_slab.try_alloc(size, align);
     if (p) {
         return p;
@@ -1644,19 +1650,55 @@ bool install_mac_sched_detour(
         return false;
     }
     void* orig_tramp = nullptr;
+    const uintptr_t target_addr = g_sched.exe_base + rva;
     const bool ok = g_sched.install_detour(
         name,
-        g_sched.exe_base + rva,
+        target_addr,
         expected_sig,
         reinterpret_cast<void*>(detour_fn),
         &orig_tramp);
     if (ok) {
         *out_orig = reinterpret_cast<FnPtr>(orig_tramp);
         ++g_sched.hooks_ok;
+        if (g_sched.installed_count < 32u) {
+            g_sched.installed_targets[g_sched.installed_count++] = target_addr;
+        }
     } else {
         ++g_sched.hooks_failed;
     }
     return ok;
+}
+
+void rollback_mac_sched_to(uint32_t mark) noexcept {
+    while (g_sched.installed_count > mark) {
+        const uintptr_t addr = g_sched.installed_targets[--g_sched.installed_count];
+        if (g_sched.uninstall_hook) {
+            g_sched.uninstall_hook(addr);
+        }
+        if (g_sched.hooks_ok > 0u) {
+            --g_sched.hooks_ok;
+        }
+    }
+}
+
+void clear_mac_sched_trampolines() noexcept {
+    g_sched.orig_worker_ring_drain = nullptr;
+    g_sched.orig_spin_wait_task    = nullptr;
+    g_sched.orig_should_render_qpc = nullptr;
+    g_sched.orig_taskslab_alloc    = nullptr;
+    g_sched.orig_taskslab_free     = nullptr;
+    g_sched.orig_wake_workers_cnt  = nullptr;
+    g_sched.orig_wake_workers      = nullptr;
+    g_sched.orig_pdx_task_spawn    = nullptr;
+    g_sched.orig_waitgroup_append  = nullptr;
+    g_sched.orig_waitgroup_move    = nullptr;
+    g_sched.orig_worker_trampoline = nullptr;
+    g_sched.orig_add_workers       = nullptr;
+    g_sched.orig_execute_task      = nullptr;
+    g_sched.orig_worker_pop_wait   = nullptr;
+    g_sched.orig_submit_single     = nullptr;
+    g_sched.orig_submit_batch      = nullptr;
+    g_sched.orig_get_cpu_count     = nullptr;
 }
 
 bool is_readable_vm_range(uintptr_t addr, size_t len) noexcept {
@@ -1750,10 +1792,12 @@ MacModuleStatus init_opt_mac_scheduler(const MacContext& ctx) {
     g_sched.midtick_on     = midtick_on;
     g_sched.exe_base       = ctx.exe_base;
     g_sched.cntfrq_hz      = (ctx.topo.cntfrq_hz > 0ULL) ? ctx.topo.cntfrq_hz : mac_read_cntfrq();
-    g_sched.log_fn         = ctx.log_fn;
-    g_sched.install_detour = ctx.install_detour;
-    g_sched.hooks_ok       = 0;
-    g_sched.hooks_failed   = 0;
+    g_sched.log_fn          = ctx.log_fn;
+    g_sched.install_detour  = ctx.install_detour;
+    g_sched.uninstall_hook  = ctx.uninstall_hook;
+    g_sched.installed_count = 0;
+    g_sched.hooks_ok        = 0;
+    g_sched.hooks_failed    = 0;
     g_sched.cli_threads_forced.store(false, std::memory_order_relaxed);
     g_sched.cli_threads_value.store(-1, std::memory_order_relaxed);
     g_sched.p_qos_applied.store(0ULL, std::memory_order_relaxed);
@@ -1787,11 +1831,6 @@ MacModuleStatus init_opt_mac_scheduler(const MacContext& ctx) {
 
     // 1. AMP P/E-Core Sizing & Worker QoS Routing
     if (g_sched.amp_qos_on) {
-        if (g_sched.amp_plan.use_p_user_initiated) {
-            if (::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) == 0) {
-                g_sched.p_qos_applied.fetch_add(1ULL, std::memory_order_relaxed);
-            }
-        }
         install_mac_sched_detour("MacSched_GetCpuCount",      kRvaGetCpuCount,      kSigGetCpuCount,      &hk_GetCpuCount,      &g_sched.orig_get_cpu_count);
         install_mac_sched_detour("MacSched_PdxTaskSpawn",     kRvaPdxTaskSpawn,     kSigPdxTaskSpawn,     &hk_PdxTaskSpawn,     &g_sched.orig_pdx_task_spawn);
         install_mac_sched_detour("MacSched_AddWorkers",       kRvaAddWorkers,       kSigAddWorkers,       &hk_AddWorkers,       &g_sched.orig_add_workers);
@@ -1799,34 +1838,57 @@ MacModuleStatus init_opt_mac_scheduler(const MacContext& ctx) {
             "MacSched_WorkerTrampoline", kRvaWorkerTrampoline, kSigWorkerTrampoline, &hk_WorkerTrampoline, &g_sched.orig_worker_trampoline);
     }
 
-    // 2. Smart Wakeup + Nested ParallelFor Fix
+    // 2. Smart Wakeup + Nested ParallelFor Fix (atomic coupled ring/wakeup group)
     if (g_sched.wakefix_on) {
+        const uint32_t wake_mark = g_sched.installed_count;
+        const bool tramp_was_hooked = worker_trampoline_hooked;
         if (!worker_trampoline_hooked) {
             worker_trampoline_hooked = install_mac_sched_detour(
                 "MacSched_WorkerTrampoline", kRvaWorkerTrampoline, kSigWorkerTrampoline, &hk_WorkerTrampoline, &g_sched.orig_worker_trampoline);
         }
-        install_mac_sched_detour("MacSched_WakeWorkers",      kRvaWakeWorkers,      kSigWakeWorkers,      &hk_WakeWorkers,      &g_sched.orig_wake_workers);
-        install_mac_sched_detour("MacSched_WakeWorkersCount", kRvaWakeWorkersCount, kSigWakeWorkersCount, &hk_WakeWorkersCount, &g_sched.orig_wake_workers_cnt);
-        install_mac_sched_detour("MacSched_WorkerRingDrain",  kRvaWorkerRingDrain,  kSigWorkerRingDrain,  &hk_WorkerRingDrain,  &g_sched.orig_worker_ring_drain);
-        install_mac_sched_detour("MacSched_WaitGroupMove",    kRvaWaitGroupMove,    kSigWaitGroupMove,    &hk_WaitGroupMove,    &g_sched.orig_waitgroup_move);
-        install_mac_sched_detour("MacSched_WaitGroupAppend",  kRvaWaitGroupAppend,  kSigWaitGroupAppend,  &hk_WaitGroupAppend,  &g_sched.orig_waitgroup_append);
-        install_mac_sched_detour("MacSched_SubmitSingleTask", kRvaSubmitSingleTask, kSigSubmitSingleTask, &hk_SubmitSingleTask, &g_sched.orig_submit_single);
-        install_mac_sched_detour("MacSched_SubmitBatchTask",  kRvaSubmitBatchTask,  kSigSubmitBatchTask,  &hk_SubmitBatchTask,  &g_sched.orig_submit_batch);
+        const bool w1 = install_mac_sched_detour("MacSched_WakeWorkers",      kRvaWakeWorkers,      kSigWakeWorkers,      &hk_WakeWorkers,      &g_sched.orig_wake_workers);
+        const bool w2 = install_mac_sched_detour("MacSched_WakeWorkersCount", kRvaWakeWorkersCount, kSigWakeWorkersCount, &hk_WakeWorkersCount, &g_sched.orig_wake_workers_cnt);
+        const bool w3 = install_mac_sched_detour("MacSched_WorkerRingDrain",  kRvaWorkerRingDrain,  kSigWorkerRingDrain,  &hk_WorkerRingDrain,  &g_sched.orig_worker_ring_drain);
+        const bool w4 = install_mac_sched_detour("MacSched_WaitGroupMove",    kRvaWaitGroupMove,    kSigWaitGroupMove,    &hk_WaitGroupMove,    &g_sched.orig_waitgroup_move);
+        const bool w5 = install_mac_sched_detour("MacSched_WaitGroupAppend",  kRvaWaitGroupAppend,  kSigWaitGroupAppend,  &hk_WaitGroupAppend,  &g_sched.orig_waitgroup_append);
+        const bool w6 = install_mac_sched_detour("MacSched_SubmitSingleTask", kRvaSubmitSingleTask, kSigSubmitSingleTask, &hk_SubmitSingleTask, &g_sched.orig_submit_single);
+        const bool w7 = install_mac_sched_detour("MacSched_SubmitBatchTask",  kRvaSubmitBatchTask,  kSigSubmitBatchTask,  &hk_SubmitBatchTask,  &g_sched.orig_submit_batch);
+        if (!(worker_trampoline_hooked && w1 && w2 && w3 && w4 && w5 && w6 && w7)) {
+            rollback_mac_sched_to(wake_mark);
+            if (!tramp_was_hooked) {
+                g_sched.orig_worker_trampoline = nullptr;
+                worker_trampoline_hooked = false;
+            }
+            g_sched.orig_wake_workers      = nullptr;
+            g_sched.orig_wake_workers_cnt  = nullptr;
+            g_sched.orig_worker_ring_drain = nullptr;
+            g_sched.orig_waitgroup_move    = nullptr;
+            g_sched.orig_waitgroup_append  = nullptr;
+            g_sched.orig_submit_single     = nullptr;
+            g_sched.orig_submit_batch      = nullptr;
+            g_sched.wakefix_on             = false;
+        }
     }
 
-    // 3. alignas(128) Lock-Free TaskSlab
+    // 3. alignas(128) Lock-Free TaskSlab (installs consumer TaskSlabFree BEFORE producer TaskSlabAlloc)
     if (g_sched.taskslab_on) {
+        g_sched.taskslab_on = false;
         if (g_sched.task_slab.init()) {
-            const bool ok_a = install_mac_sched_detour(
-                "MacSched_TaskSlabAlloc", kRvaTaskSlabAlloc, kSigTaskSlabAlloc, &hk_TaskSlabAlloc, &g_sched.orig_taskslab_alloc);
+            const uint32_t slab_mark = g_sched.installed_count;
             const bool ok_f = install_mac_sched_detour(
                 "MacSched_TaskSlabFree",  kRvaTaskSlabFree,  kSigTaskSlabFree,  &hk_TaskSlabFree,  &g_sched.orig_taskslab_free);
-            if (!ok_a || !ok_f) {
-                g_sched.taskslab_on = false;
+            const bool ok_a = ok_f && install_mac_sched_detour(
+                "MacSched_TaskSlabAlloc", kRvaTaskSlabAlloc, kSigTaskSlabAlloc, &hk_TaskSlabAlloc, &g_sched.orig_taskslab_alloc);
+            if (ok_f && ok_a) {
+                g_sched.taskslab_on = true;
+            } else {
+                rollback_mac_sched_to(slab_mark);
+                g_sched.orig_taskslab_free  = nullptr;
+                g_sched.orig_taskslab_alloc = nullptr;
+                g_sched.task_slab.shutdown();
             }
         } else {
             ++g_sched.hooks_failed;
-            g_sched.taskslab_on = false;
         }
     }
 
@@ -1893,9 +1955,27 @@ MacModuleStatus init_opt_mac_scheduler(const MacContext& ctx) {
             &g_sched.orig_should_render_qpc);
     }
 
+    if (g_sched.hooks_failed > 0u) {
+        rollback_mac_sched_to(0u);
+        g_sched.task_slab.shutdown();
+        clear_mac_sched_trampolines();
+        g_sched.amp_qos_on    = false;
+        g_sched.taskslab_on   = false;
+        g_sched.wakefix_on    = false;
+        g_sched.apple_spin_on = false;
+        g_sched.exec_timer_on = false;
+        g_sched.pop_wait_on   = false;
+        g_sched.midtick_on    = false;
+        g_sched.hooks_ok      = 0u;
+    } else if (g_sched.amp_qos_on && g_sched.amp_plan.use_p_user_initiated) {
+        if (::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) == 0) {
+            g_sched.p_qos_applied.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+    }
+
     st.hooks_ok     = g_sched.hooks_ok;
     st.hooks_failed = g_sched.hooks_failed;
-    st.installed    = (g_sched.hooks_ok > 0u);
+    st.installed    = (g_sched.hooks_ok > 0u && g_sched.hooks_failed == 0u);
 
     std::snprintf(
         st.detail,

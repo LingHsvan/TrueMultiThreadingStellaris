@@ -1928,6 +1928,7 @@ OptModuleResult init_s9d_sys3d_render(const MtContext& ctx) {
 
     uint32_t ok   = 0;
     uint32_t fail = 0;
+    const HookTxMark tx = mts_hook_tx_begin();
 
     if (g_s9d.enable_ship_gfx) {
         if (mts_install_detour(
@@ -1988,9 +1989,21 @@ OptModuleResult init_s9d_sys3d_render(const MtContext& ctx) {
         }
     }
 
+    if (fail > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s9d.orig_mgr_update         = reinterpret_cast<ShipGraphicsMgrUpdateFn>(base + s9d_rva::kShipGraphicsMgrUpdate);
+        g_s9d.orig_ship_gfx_update    = reinterpret_cast<ShipGraphicsUpdateFn>(base + s9d_rva::kShipGraphicsUpdate);
+        g_s9d.orig_ship_gfx_transform = reinterpret_cast<ShipGraphicsTransformFn>(base + s9d_rva::kShipGraphicsTransform);
+        g_s9d.orig_ship_gfx_destroy   = reinterpret_cast<ShipGraphicsDestroyFn>(base + s9d_rva::kShipGraphicsDestroy);
+        g_s9d.enable_subtick_dedup    = false;
+        g_s9d.enable_mgr_update       = false;
+        g_s9d.enable_ship_gfx         = false;
+        ok                            = 0u;
+    }
+
     g_s9d.hooks_ok     = ok;
     g_s9d.hooks_failed = fail;
-    g_s9d.installed    = (ok > 0u) || g_s9d.enable_subtick_dedup;
+    g_s9d.installed    = (fail == 0u) && ((ok > 0u) || g_s9d.enable_subtick_dedup);
 
     out.enabled      = true;
     out.installed    = g_s9d.installed;

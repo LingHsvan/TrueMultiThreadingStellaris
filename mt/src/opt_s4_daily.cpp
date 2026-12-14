@@ -2378,6 +2378,10 @@ OptModuleResult init_opt_s4_daily(const MtContext& ctx) {
     g_s4d.fn_map_ship_mod   = reinterpret_cast<MapShipSizeModIdFn>(base + s4_daily_rva::kMapShipSizeModId);
     g_s4d.fn_regen_combine  = reinterpret_cast<ShipRegenCombineFn>(base + s4_daily_rva::kShipRegenCombineHelper);
 
+    g_s4d.hooks_ok     = 0u;
+    g_s4d.hooks_failed = 0u;
+    const HookTxMark tx = mts_hook_tx_begin();
+
     auto install_detour_idx = [&](size_t idx, void* detour_fn, void** out_orig) -> bool {
         const auto& e = kS4DailyVerifyTable[idx];
         if (mts_install_detour(e.name, base + e.rva, detour_fn, out_orig, e.expected_bytes, e.len)) {
@@ -2447,7 +2451,28 @@ OptModuleResult init_opt_s4_daily(const MtContext& ctx) {
                            reinterpret_cast<void**>(&g_s4d.orig_ship_regen));
     }
 
-    g_s4d.installed  = (g_s4d.hooks_ok > 0u);
+    if (g_s4d.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s4d.orig_anyrel       = nullptr;
+        g_s4d.orig_modnode      = nullptr;
+        g_s4d.orig_sensor_wrap  = nullptr;
+        g_s4d.orig_sys_blocks   = nullptr;
+        g_s4d.orig_cansee_fleet = nullptr;
+        g_s4d.orig_sensor_vis   = nullptr;
+        g_s4d.orig_timed_mod    = nullptr;
+        g_s4d.orig_sector_upd   = nullptr;
+        g_s4d.orig_sector_find  = nullptr;
+        g_s4d.orig_ship_regen   = nullptr;
+        g_s4d.enable_anyrel     = false;
+        g_s4d.enable_modnode    = false;
+        g_s4d.enable_sensor     = false;
+        g_s4d.enable_fleet      = false;
+        g_s4d.enable_sector     = false;
+        g_s4d.enable_shipregen  = false;
+        g_s4d.hooks_ok          = 0u;
+    }
+
+    g_s4d.installed  = (g_s4d.hooks_ok > 0u && g_s4d.hooks_failed == 0u);
     res.enabled      = true;
     res.installed    = g_s4d.installed;
     res.hooks_ok     = g_s4d.hooks_ok;
