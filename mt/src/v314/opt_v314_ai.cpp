@@ -5228,6 +5228,8 @@ OptModuleResult init_opt_ai(const MtContext& ctx) {
         install_composite_check_sync_guard_v314();
     }
 
+    const mts::HookTxMark tx = mts::mts_hook_tx_begin();
+
     auto install_idx = [&](size_t idx, void* detour_fn, void** out_orig) -> bool {
         const AiHookVerifyEntry& e = kAiVerifyTable[idx];
         if (mts::mts_install_detour(e.name, base + e.rva, detour_fn, out_orig, e.expected_bytes, e.len)) {
@@ -5307,6 +5309,29 @@ OptModuleResult init_opt_ai(const MtContext& ctx) {
             install_idx(kVIdx_TrigEval, reinterpret_cast<void*>(&detour_trigger_evaluate),
                         reinterpret_cast<void**>(&g_ai.orig_trigger_eval));
         }
+    }
+
+    if (g_ai.hooks_failed > 0u) {
+        mts::mts_hook_tx_rollback(tx);
+        uninstall_composite_check_sync_guard_v314();
+        g_ai.orig_dist_weighted      = nullptr;
+        g_ai.orig_dist_hops          = nullptr;
+        g_ai.orig_dist_norelay       = nullptr;
+        g_ai.orig_dist_alwaysbp      = nullptr;
+        g_ai.orig_nearest_bypass     = nullptr;
+        g_ai.orig_ai_tptn            = nullptr;
+        g_ai.orig_ai_tpt1            = nullptr;
+        g_ai.orig_diplo_chunk        = nullptr;
+        g_ai.orig_bypass_can_use     = nullptr;
+        g_ai.orig_ai_find_safe_path  = nullptr;
+        g_ai.orig_fleet_path_std     = nullptr;
+        g_ai.orig_fleet_path_alt     = nullptr;
+        g_ai.orig_and_trigger_eval   = nullptr;
+        g_ai.orig_or_trigger_eval    = nullptr;
+        g_ai.orig_nor_trigger_eval   = nullptr;
+        g_ai.orig_nand_trigger_eval  = nullptr;
+        g_ai.orig_trigger_eval       = nullptr;
+        g_ai.hooks_ok                = 0u;
     }
 
     g_ai.installed   = ((g_ai.hooks_ok > 0u || g_ai.check_sync_vt_patched > 0u) && g_ai.hooks_failed == 0u);

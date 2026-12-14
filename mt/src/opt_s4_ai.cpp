@@ -4066,10 +4066,13 @@ OptModuleResult init_opt_s4_ai(const MtContext& ctx) {
         g_s4a.hooks_ok                 = 0;
         g_s4a.hooks_failed             = 0;
         g_s4a.trig_mgr_validate_hooked = false;
+        const HookTxMark uaf_tx = mts_hook_tx_begin();
         build_trigger_vtable_index(ctx.exe_base);
         install_composite_check_sync_guard();
         if (g_s4a.check_sync_vt_patched > 0u) {
             ++g_s4a.hooks_ok;
+        } else {
+            ++g_s4a.hooks_failed;
         }
         const S4AiVerifyEntry& ve = kS4AiVerifyTable[13];
         if (mts_install_detour(ve.name, ctx.exe_base + ve.rva,
@@ -4082,7 +4085,14 @@ OptModuleResult init_opt_s4_ai(const MtContext& ctx) {
         } else {
             ++g_s4a.hooks_failed;
         }
-        g_s4a.installed  = (g_s4a.check_sync_vt_patched > 0u || g_s4a.trig_mgr_validate_hooked);
+        if (g_s4a.hooks_failed > 0u) {
+            mts_hook_tx_rollback(uaf_tx);
+            uninstall_composite_check_sync_guard();
+            g_s4a.orig_trigger_mgr_validate = nullptr;
+            g_s4a.trig_mgr_validate_hooked  = false;
+            g_s4a.hooks_ok                  = 0u;
+        }
+        g_s4a.installed  = (g_s4a.hooks_ok > 0u && g_s4a.hooks_failed == 0u);
         res.enabled      = true;
         res.installed    = g_s4a.installed;
         res.hooks_ok     = g_s4a.hooks_ok;
@@ -4153,6 +4163,8 @@ OptModuleResult init_opt_s4_ai(const MtContext& ctx) {
     if (g_s4a.enable_trigger || g_s4a.enable_uaf_guard || g_s4a.enable_safepath || g_s4a.enable_fleetpath) {
         build_trigger_vtable_index(base);
     }
+
+    const HookTxMark tx = mts_hook_tx_begin();
 
     auto install_detour_idx = [&](size_t idx, void* detour_fn, void** out_orig) -> bool {
         const S4AiVerifyEntry& e = kS4AiVerifyTable[idx];
@@ -4238,7 +4250,34 @@ OptModuleResult init_opt_s4_ai(const MtContext& ctx) {
         }
     }
 
-    g_s4a.installed  = (g_s4a.hooks_ok > 0u);
+    if (g_s4a.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        uninstall_composite_check_sync_guard();
+        g_s4a.orig_trigger_mgr_validate = nullptr;
+        g_s4a.orig_worker_pop_or_wait   = nullptr;
+        g_s4a.orig_bypass_can_use       = nullptr;
+        g_s4a.orig_ai_find_safe_path    = nullptr;
+        g_s4a.orig_fleet_path_std       = nullptr;
+        g_s4a.orig_fleet_path_alt       = nullptr;
+        g_s4a.orig_fleet_insert_sort    = nullptr;
+        g_s4a.orig_fleet_stable_sort    = nullptr;
+        g_s4a.orig_planet_avail_jobs    = nullptr;
+        g_s4a.orig_nplanetjobs_avail    = nullptr;
+        g_s4a.orig_and_trigger_eval     = nullptr;
+        g_s4a.orig_or_trigger_eval      = nullptr;
+        g_s4a.orig_trigger_eval         = nullptr;
+        g_s4a.trig_mgr_validate_hooked  = false;
+        g_s4a.enable_sentinel           = false;
+        g_s4a.enable_safepath           = false;
+        g_s4a.enable_fleetpath          = false;
+        g_s4a.enable_fleetsort          = false;
+        g_s4a.enable_monthly            = false;
+        g_s4a.enable_trigger            = false;
+        g_s4a.enable_uaf_guard          = false;
+        g_s4a.hooks_ok                  = 0u;
+    }
+
+    g_s4a.installed  = (g_s4a.hooks_ok > 0u && g_s4a.hooks_failed == 0u);
     res.enabled      = true;
     res.installed    = g_s4a.installed;
     res.hooks_ok     = g_s4a.hooks_ok;

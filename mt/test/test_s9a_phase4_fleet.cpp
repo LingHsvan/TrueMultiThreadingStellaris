@@ -1780,6 +1780,38 @@ void run_test_live_detours_parallel_battle_and_verify() {
     mts::s9::shutdown_s9a_phase4_fleet(false);
     mts::mts_uninstall_all_detours();
 
+    // [Test 5] Coupled group atomic rollback: tamper 6th detour (S9A5b ScorePrimaryTarget)
+    // and verify all 5 previously installed detours (S9A1..S9A5a) roll back 100% in .text!
+    {
+        const uint32_t s9a_rvas[6] = {
+            mts::s9::s9a_rva::kS9aBuildCombatTargetCache,
+            mts::s9::s9a_rva::kS9aTargetCacheParallelFor,
+            mts::s9::s9a_rva::kS9aFleetCombatMicroUpdate,
+            mts::s9::s9a_rva::kS9aFleetGetAvgCombatRange,
+            mts::s9::s9a_rva::kS9aPickShipPrimaryTarget,
+            mts::s9::s9a_rva::kS9aScorePrimaryTarget,
+        };
+        uint8_t snaps[6][24] = {};
+        for (int i = 0; i < 6; ++i) {
+            std::memcpy(snaps[i], fake_exe + s9a_rvas[i], 24);
+        }
+        fake_exe[mts::s9::s9a_rva::kS9aScorePrimaryTarget + 2] ^= 0xFFu;
+
+        const mts::OptModuleResult rb_res = mts::s9::init_s9a_phase4_fleet(ctx);
+        check_cond(rb_res.enabled && !rb_res.installed && rb_res.hooks_ok == 0u && rb_res.hooks_failed >= 1u,
+                   "S9A5b failure rolls back entire s9a_phase4_fleet module & reports installed=false");
+
+        bool restored_ok = true;
+        for (int i = 0; i < 5; ++i) {
+            if (mts::mts_is_target_detoured(ctx.exe_base + s9a_rvas[i]) ||
+                std::memcmp(fake_exe + s9a_rvas[i], snaps[i], 24) != 0) {
+                restored_ok = false;
+            }
+        }
+        check_cond(restored_ok, "All 5 prior Stage 9A detours (S9A1..S9A5a) restored 100% in .text");
+        mts::s9::shutdown_s9a_phase4_fleet(false);
+    }
+
     VirtualFree(fake_exe, 0, MEM_RELEASE);
     g_world = nullptr;
 

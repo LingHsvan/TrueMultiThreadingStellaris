@@ -1302,6 +1302,8 @@ OptModuleResult init_s7m_army(const MtContext& ctx) {
     g_fn_pname_equals              = reinterpret_cast<PnameEqualsFn>(g_exe_base + army_rva::kFnPnameEquals);
     g_fn_pdx_murmur3_32            = reinterpret_cast<PdxMurmur3Seed32Fn>(g_exe_base + army_rva::kFnPdxMurmur3Seed32);
 
+    const HookTxMark tx = mts_hook_tx_begin();
+
     if (g_opt_quota) {
         if (mts_install_detour(
                 "S7M3_ColonyUpdateDefenseArmies",
@@ -1342,7 +1344,17 @@ OptModuleResult init_s7m_army(const MtContext& ctx) {
         }
     }
 
-    res.installed = (res.hooks_ok > 0) && (res.hooks_failed == 0);
+    if (res.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_orig_colony_update_def_armies = nullptr;
+        g_orig_namelist_gen_seq_name    = nullptr;
+        g_orig_pname_get_string         = nullptr;
+        g_opt_quota                     = false;
+        g_opt_ordinal                   = false;
+        res.hooks_ok                    = 0u;
+    }
+
+    res.installed = (res.hooks_ok > 0u) && (res.hooks_failed == 0u);
     g_installed   = res.installed;
     std::snprintf(
         res.summary,

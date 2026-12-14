@@ -1432,6 +1432,8 @@ OptModuleResult init_s8c_pop_daily(const MtContext& ctx) {
     g_s8c.fn_calc_slaver_guilds    = reinterpret_cast<CalcSlaverGuildsFn>(base + pop_daily_rva::kCalcSlaverGuildsEnslaved);
     g_s8c.fn_planet_get_coord      = reinterpret_cast<PlanetGetCoordObjFn>(base + pop_daily_rva::kPlanetGetCoordObj);
 
+    const HookTxMark tx = mts_hook_tx_begin();
+
     if (g_s8c.enable_serial) {
         if (mts_install_detour(
                 "S8C1_PopGroupDailySerial",
@@ -1460,6 +1462,15 @@ OptModuleResult init_s8c_pop_daily(const MtContext& ctx) {
         } else {
             ++g_s8c.hooks_failed;
         }
+    }
+
+    if (g_s8c.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s8c.orig_daily_serial   = nullptr;
+        g_s8c.orig_daily_prepass2 = nullptr;
+        g_s8c.enable_serial       = false;
+        g_s8c.enable_prepass2     = false;
+        g_s8c.hooks_ok            = 0u;
     }
 
     g_s8c.installed  = (g_s8c.hooks_ok > 0u && g_s8c.hooks_failed == 0u);

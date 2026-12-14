@@ -2949,6 +2949,7 @@ OptModuleResult init_opt_s4_micro(const MtContext& ctx) {
 
     uint32_t ok   = 0;
     uint32_t fail = 0;
+    const HookTxMark tx = mts_hook_tx_begin();
 
     // S4M1: FleetMoveMgr::MicroUpdate
     if (g_s4m.feat_fleetmove) {
@@ -3051,9 +3052,25 @@ OptModuleResult init_opt_s4_micro(const MtContext& ctx) {
         }
     }
 
+    if (fail > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s4m.orig_fleet_move_mgr  = nullptr;
+        g_s4m.orig_ship_aura_mgr   = nullptr;
+        g_s4m.orig_ship_par_top    = nullptr;
+        g_s4m.orig_combat_par_disp = nullptr;
+        g_s4m.orig_hangar_micro    = nullptr;
+        g_s4m.feat_fleetmove       = false;
+        g_s4m.feat_aura            = false;
+        g_s4m.feat_shipptr         = false;
+        g_s4m.feat_shippar         = false;
+        g_s4m.feat_combat          = false;
+        g_s4m.feat_hangar          = false;
+        ok = 0u;
+    }
+
     g_s4m.hooks_ok     = ok;
     g_s4m.hooks_failed = fail;
-    g_s4m.installed    = (ok > 0);
+    g_s4m.installed    = (ok > 0u && fail == 0u);
 
     res.enabled      = true;
     res.installed    = g_s4m.installed;

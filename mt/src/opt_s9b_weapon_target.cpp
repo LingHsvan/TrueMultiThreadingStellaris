@@ -2435,6 +2435,7 @@ OptModuleResult init_s9b_weapon_target(const MtContext& ctx) {
     }
 
     bind_exe_pointers(ctx.exe_base);
+    const HookTxMark tx = mts_hook_tx_begin();
 
     if (mts_install_detour(
             "S9B1_SelectWeaponTarget",
@@ -2482,6 +2483,15 @@ OptModuleResult init_s9b_weapon_target(const MtContext& ctx) {
         ++res.hooks_ok;
     } else {
         ++res.hooks_failed;
+    }
+
+    if (res.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s9b.orig_select_target  = nullptr;
+        g_s9b.orig_eval_score     = nullptr;
+        g_s9b.orig_select_pd      = nullptr;
+        g_s9b.orig_populate_cache = nullptr;
+        res.hooks_ok              = 0u;
     }
 
     res.installed      = (res.hooks_ok > 0u && res.hooks_failed == 0u);

@@ -2001,6 +2001,8 @@ OptModuleResult init_s7m_colony(const MtContext& ctx) {
     g_s7c.fn_debug_tracker        = reinterpret_cast<DebugTrackerGetterFn>(base + colony_rva::kDebugTrackerGetter);
     g_s7c.fn_debug_tls_slot       = reinterpret_cast<DebugTrackerTlsSlotFn>(base + colony_rva::kDebugTrackerTlsSlotGetter);
 
+    const HookTxMark tx = mts_hook_tx_begin();
+
     auto install_hook = [&](const char* name, uint32_t rva, void* detour_fn, void** out_orig, const uint8_t* sig, size_t sig_len) {
         if (mts_install_detour(name, base + rva, detour_fn, out_orig, sig, sig_len)) {
             ++g_s7c.hooks_ok;
@@ -2046,6 +2048,21 @@ OptModuleResult init_s7m_colony(const MtContext& ctx) {
                      reinterpret_cast<void*>(&detour_calc_pop_ethic_weights),
                      reinterpret_cast<void**>(&g_s7c.orig_calc_ethic_weights),
                      kSigCalcPopEthicWeights, sizeof(kSigCalcPopEthicWeights));
+    }
+
+    if (g_s7c.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s7c.orig_colony_mgr_monthly = nullptr;
+        g_s7c.orig_colony_serial      = nullptr;
+        g_s7c.orig_migration          = nullptr;
+        g_s7c.orig_pop_growth         = nullptr;
+        g_s7c.orig_pop_assembly       = nullptr;
+        g_s7c.orig_pop_decline        = nullptr;
+        g_s7c.orig_calc_ethic_weights = nullptr;
+        g_s7c.enable_stage1           = false;
+        g_s7c.enable_gates            = false;
+        g_s7c.enable_ethic            = false;
+        g_s7c.hooks_ok                = 0u;
     }
 
     g_s7c.installed  = (g_s7c.hooks_ok > 0u && g_s7c.hooks_failed == 0u);

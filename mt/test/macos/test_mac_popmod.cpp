@@ -1433,6 +1433,8 @@ size_t         g_macho_arm64_size  = 0;
 uintptr_t      g_fake_exe_base     = 0x200000000ULL;
 int            g_macho_sig_matches = 0;
 
+std::vector<uintptr_t> g_mock_active_hooks;
+
 bool mock_install_detour(
     const char* name,
     uintptr_t target_addr,
@@ -1460,8 +1462,23 @@ bool mock_install_detour(
         }
         ++g_macho_sig_matches;
     }
+    g_mock_active_hooks.push_back(target_addr);
     *out_orig_trampoline = reinterpret_cast<void*>(target_addr);
     return true;
+}
+
+bool mock_uninstall_hook(uintptr_t target_addr) {
+    if (!g_mock_active_hooks.empty() && g_mock_active_hooks.back() == target_addr) {
+        g_mock_active_hooks.pop_back();
+        return true;
+    }
+    for (auto it = g_mock_active_hooks.begin(); it != g_mock_active_hooks.end(); ++it) {
+        if (*it == target_addr) {
+            g_mock_active_hooks.erase(it);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool test_atomic_group_gate_and_readonly_macho_sigs() {
@@ -1471,16 +1488,20 @@ bool test_atomic_group_gate_and_readonly_macho_sigs() {
     ctx.log_fn          = nullptr;
     ctx.install_detour  = &mock_install_detour;
     ctx.apply_patch     = nullptr;
+    ctx.uninstall_hook  = &mock_uninstall_hook;
 
     // 1. If 1 of the 12 tooltip readers fails (hook index 9 + 7 = 16 -> EconMult1),
-    //    Stage 8A lazy child-tree elision MUST remain OFF (CPopGroup::RebuildMod not hooked)!
+    //    Stage 8A lazy child-tree elision MUST remain OFF (CPopGroup::RebuildMod not hooked)
+    //    AND all prior hooks MUST roll back cleanly in reverse LIFO order with installed == false!
     g_macho_arm64_slice  = nullptr;
     g_cur_hook_call      = 0;
     g_fail_on_hook_index = 16;
+    g_mock_active_hooks.clear();
     MacModuleStatus s_partial = init_opt_mac_popmod(ctx);
-    TEST_ASSERT(s_partial.enabled && s_partial.installed, "Lookup+Modops should still install");
-    TEST_ASSERT(s_partial.hooks_ok == 20u && s_partial.hooks_failed == 1u,
-                "Expected 20 ok (2+7+11) and 1 failed reader, skipping CPopGroup_RebuildMod!");
+    TEST_ASSERT(s_partial.enabled && !s_partial.installed,
+                "Partial hook failure must roll back leaf module and report installed=false");
+    TEST_ASSERT(s_partial.hooks_ok == 0u && s_partial.hooks_failed == 1u && g_mock_active_hooks.empty(),
+                "Expected full LIFO rollback of prior hooks (0 active) and 1 failed reader!");
     TEST_ASSERT(std::strstr(s_partial.detail, "lazy_tree=OFF(11/12 readers)") != nullptr,
                 "All-or-nothing gate MUST keep lazy_tree=OFF when any tooltip reader fails!");
     shutdown_opt_mac_popmod();
@@ -1488,12 +1509,15 @@ bool test_atomic_group_gate_and_readonly_macho_sigs() {
     // 2. When all 12/12 tooltip readers succeed, all 22/22 hooks install and lazy_tree=ON!
     g_cur_hook_call      = 0;
     g_fail_on_hook_index = -1;
+    g_mock_active_hooks.clear();
     MacModuleStatus s_full = init_opt_mac_popmod(ctx);
-    TEST_ASSERT(s_full.installed && s_full.hooks_ok == 22u && s_full.hooks_failed == 0u,
+    TEST_ASSERT(s_full.installed && s_full.hooks_ok == 22u && s_full.hooks_failed == 0u &&
+                g_mock_active_hooks.size() == 22u,
                 "Expected 22/22 hooks ok");
     TEST_ASSERT(std::strstr(s_full.detail, "lazy_tree=ON(12/12 readers)") != nullptr,
                 "Expected lazy_tree=ON(12/12 readers)");
     shutdown_opt_mac_popmod();
+    g_mock_active_hooks.clear();
 
 #if defined(__APPLE__)
     // 3. Optional READ-ONLY byte verification against local Steam Stellaris Mach-O on M1 Pro

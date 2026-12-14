@@ -2827,6 +2827,7 @@ OptModuleResult init_s8d_storm_vis(const MtContext& ctx) {
     g_s8d.fn_mega_get_owner       = reinterpret_cast<MegaGetOwnerFn>(base + s8d_rva::kMegaGetOwner);
 
     res.enabled = true;
+    const HookTxMark tx = mts_hook_tx_begin();
 
     if (g_s8d.opt_storm) {
         if (mts_install_detour(
@@ -2954,7 +2955,25 @@ OptModuleResult init_s8d_storm_vis(const MtContext& ctx) {
         }
     }
 
-    res.installed      = (res.hooks_ok > 0u);
+    if (res.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s8d.orig_storm_mgr_daily       = nullptr;
+        g_s8d.orig_storm_field_daily     = nullptr;
+        g_s8d.orig_storm_aftermath_daily = nullptr;
+        g_s8d.orig_spatial_collect       = nullptr;
+        g_s8d.orig_get_border_hops       = nullptr;
+        g_s8d.orig_pass5_dispatch        = nullptr;
+        g_s8d.orig_pass6_dispatch        = nullptr;
+        g_s8d.orig_get_unique_species    = nullptr;
+        g_s8d.orig_species_happiness     = nullptr;
+        g_s8d.orig_calc_starbase_usage   = nullptr;
+        g_s8d.opt_storm                  = false;
+        g_s8d.opt_vis                    = false;
+        g_s8d.opt_pass_pool              = false;
+        res.hooks_ok                     = 0u;
+    }
+
+    res.installed      = (res.hooks_ok > 0u && res.hooks_failed == 0u);
     g_s8d.hooks_ok     = res.hooks_ok;
     g_s8d.hooks_failed = res.hooks_failed;
     g_s8d.installed    = res.installed;

@@ -534,7 +534,7 @@ void test_partial_submodule_failures_and_all_failed() {
     mts::OptModuleResult r = mts::init_opt_s9_combat(ctx);
 
     check(r.enabled, "partial failure: enabled == true");
-    check(r.installed, "partial failure: installed == true when hooks_ok > 0");
+    check(!r.installed, "partial failure: installed == false when hooks_failed > 0");
     check(r.hooks_ok == 7u, "partial failure: hooks_ok == 7 (5+0+0+2)");
     check(r.hooks_failed == 7u, "partial failure: hooks_failed == 7 (2+4+0+1)");
     check(std::strcmp(r.summary, "s9a=5/7 s9b=0/4 s9c=0/0 s9d=2/3") == 0,
@@ -687,8 +687,8 @@ void test_json_serialization_and_safety() {
 
     check(v_en && v_en->kind == JsonValue::Kind::Bool && v_en->bool_val == true,
           "json enabled: enabled == true");
-    check(v_in && v_in->kind == JsonValue::Kind::Bool && v_in->bool_val == true,
-          "json enabled: installed == true");
+    check(v_in && v_in->kind == JsonValue::Kind::Bool && v_in->bool_val == false,
+          "json enabled (with hooks_failed == 1): installed == false");
     check(v_ok && v_ok->kind == JsonValue::Kind::Number && v_ok->uint_val == 15u,
           "json enabled: hooks_ok == 15");
     check(v_fl && v_fl->kind == JsonValue::Kind::Number && v_fl->uint_val == 1u,

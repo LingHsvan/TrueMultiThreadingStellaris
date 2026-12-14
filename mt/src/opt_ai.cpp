@@ -2673,6 +2673,8 @@ OptModuleResult init_opt_ai(const MtContext& ctx) {
         }
     }
 
+    const HookTxMark tx = mts_hook_tx_begin();
+
     auto install = [&](const char* name, uint32_t rva, void* detour, void** orig, const uint8_t* sig, size_t sig_len) {
         if (mts_install_detour(name, ctx.exe_base + rva, detour, orig, sig, sig_len)) {
             ++g_ai.hooks_ok;
@@ -2717,6 +2719,21 @@ OptModuleResult init_opt_ai(const MtContext& ctx) {
                 reinterpret_cast<void*>(&detour_diplo_parallel_chunk),
                 reinterpret_cast<void**>(&g_ai.orig_diplo_chunk),
                 kSigDiploParallelChunk, sizeof(kSigDiploParallelChunk));
+    }
+
+    if (g_ai.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_ai.orig_dist_weighted  = nullptr;
+        g_ai.orig_dist_hops      = nullptr;
+        g_ai.orig_dist_alwaysbp  = nullptr;
+        g_ai.orig_nearest_bypass = nullptr;
+        g_ai.orig_ai_tptn        = nullptr;
+        g_ai.orig_ai_tpt1        = nullptr;
+        g_ai.orig_diplo_chunk    = nullptr;
+        g_ai.bypass_dist_on      = false;
+        g_ai.lpt_on              = false;
+        g_ai.opinion_tls_on      = false;
+        g_ai.hooks_ok            = 0u;
     }
 
     g_ai.installed   = (g_ai.hooks_ok > 0u && g_ai.hooks_failed == 0u);

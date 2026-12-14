@@ -1433,6 +1433,7 @@ OptModuleResult init_s8b_fleet_serial(const MtContext& ctx) {
     }
 
     bind_default_exe_pointers(ctx.exe_base);
+    const HookTxMark tx = mts_hook_tx_begin();
 
     auto install_hook = [&](const char* name, uint32_t rva, void* detour, void** out_orig, const uint8_t* sig, size_t sig_len) {
         if (mts_install_detour(name, ctx.exe_base + rva, detour, out_orig, sig, sig_len)) {
@@ -1493,6 +1494,22 @@ OptModuleResult init_s8b_fleet_serial(const MtContext& ctx) {
             reinterpret_cast<void**>(&g_s8b.orig_hull_balance),
             kSigS8bFleetUpdateHullBalance,
             sizeof(kSigS8bFleetUpdateHullBalance));
+    }
+
+    if (res.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s8b.orig_leader_exp    = nullptr;
+        g_s8b.orig_bombard       = nullptr;
+        g_s8b.orig_follow        = nullptr;
+        g_s8b.orig_orders        = nullptr;
+        g_s8b.orig_auto_find_task= nullptr;
+        g_s8b.orig_hull_balance  = nullptr;
+        g_s8b.opt_leader_exp     = false;
+        g_s8b.opt_bombard        = false;
+        g_s8b.opt_follow         = false;
+        g_s8b.opt_orders         = false;
+        g_s8b.opt_hull_balance   = false;
+        res.hooks_ok             = 0u;
     }
 
     res.installed      = (res.hooks_ok > 0u && res.hooks_failed == 0u);

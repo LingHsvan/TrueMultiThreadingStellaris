@@ -952,6 +952,249 @@ static void test_symmetric_dual_ccd_and_bn_prio() {
     }
 }
 
+// ============================================================================
+// Test 10: TaskSlab Consumer-First Order & WakeFix Coupled Group Atomic Rollback
+// ============================================================================
+static HANDLE              g_mock_slab_heap = nullptr;
+static std::atomic<int>    g_mock_native_slab_allocs{0};
+static std::atomic<int>    g_mock_native_slab_frees{0};
+static std::atomic<int>    g_mock_foreign_free_bugs{0};
+
+static void* __fastcall mock_native_taskslab_alloc(void* /*this_slab*/, size_t size, uint32_t /*align*/) {
+    g_mock_native_slab_allocs.fetch_add(1, std::memory_order_relaxed);
+    return HeapAlloc(g_mock_slab_heap, 0, size ? size : 1);
+}
+
+static void __fastcall mock_native_taskslab_free(void* /*this_slab*/, void* ptr) {
+    if (!ptr) return;
+    g_mock_native_slab_frees.fetch_add(1, std::memory_order_relaxed);
+    if (!HeapValidate(g_mock_slab_heap, 0, ptr)) {
+        // A custom LockFreeTaskSlab pointer leaked into native TaskSlab::Free!
+        g_mock_foreign_free_bugs.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    HeapFree(g_mock_slab_heap, 0, ptr);
+}
+
+static void write_abs_jmp14_sched(uint8_t* dst, void* fn) {
+    dst[0] = 0xFFu;
+    dst[1] = 0x25u;
+    std::memset(dst + 2, 0, 4);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(fn);
+    std::memcpy(dst + 6, &addr, sizeof(addr));
+}
+
+static void test_taskslab_and_wakefix_atomic_rollback() {
+    std::printf("\n[TEST 10] TaskSlab consumer-first order & WakeFix coupled atomic rollback\n");
+
+    g_mock_slab_heap = HeapCreate(0, 64 * 1024, 0);
+    CHECK(g_mock_slab_heap != nullptr, "HeapCreate private test heap for native TaskSlab");
+    if (!g_mock_slab_heap) return;
+
+    const mts::SchedHookVerifyEntry* table = nullptr;
+    const size_t count = mts::get_scheduler_verify_table(&table);
+    auto find_entry = [&](uint32_t rva) -> const mts::SchedHookVerifyEntry* {
+        for (size_t i = 0; i < count; ++i) {
+            if (table[i].rva == rva) return &table[i];
+        }
+        return nullptr;
+    };
+
+    uint8_t* mock_pe = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x02400000u, MEM_RESERVE, PAGE_NOACCESS));
+    CHECK(mock_pe != nullptr, "VirtualAlloc MEM_RESERVE mock_pe for scheduler rollback test");
+    if (!mock_pe) {
+        HeapDestroy(g_mock_slab_heap);
+        g_mock_slab_heap = nullptr;
+        return;
+    }
+
+    const uint32_t target_rvas[] = {
+        mts::sched_rva::kTaskSlabAlloc,
+        mts::sched_rva::kTaskSlabFree,
+        mts::sched_rva::kWakeWorkers,
+        mts::sched_rva::kWorkerRingDrain,
+        mts::sched_rva::kWaitGroupMove,
+        mts::sched_rva::kWaitGroupAppend,
+        mts::sched_rva::kSubmitBatchTask,
+        mts::sched_rva::kSubmitSingleTask,
+    };
+    bool pages_ok = true;
+    for (uint32_t rva : target_rvas) {
+        const uintptr_t page = (reinterpret_cast<uintptr_t>(mock_pe) + rva) & ~uintptr_t{0xFFFu};
+        pages_ok = pages_ok && (VirtualAlloc(reinterpret_cast<void*>(page), 0x2000u,
+                                             MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr);
+    }
+    CHECK(pages_ok, "Committed sparse pages for TaskSlab & WakeFix RVAs");
+
+    const auto* e_alloc = find_entry(mts::sched_rva::kTaskSlabAlloc);
+    const auto* e_free  = find_entry(mts::sched_rva::kTaskSlabFree);
+    CHECK(e_alloc != nullptr && e_free != nullptr, "Located TaskSlabAlloc & TaskSlabFree verify entries");
+
+    auto populate_stubs = [&]() {
+        for (uint32_t rva : target_rvas) {
+            const auto* e = find_entry(rva);
+            if (!e) continue;
+            std::memset(mock_pe + rva, 0x90, 0xE0);
+            std::memcpy(mock_pe + rva, e->expected_bytes, e->len);
+        }
+        // Build live executable TaskSlabAlloc @ 0x01d2e680:
+        //   +0..+4:   48 89 5c 24 08 (mov [rsp+8], rbx)
+        //   +5..+9:   48 89 6c 24 10 (mov [rsp+10h], rbp)
+        //   +10..+14: 48 89 74 24 18 (mov [rsp+18h], rsi)
+        //   +15..+28: jmp mock_native_taskslab_alloc
+        uint8_t* p_alloc = mock_pe + mts::sched_rva::kTaskSlabAlloc;
+        p_alloc[12] = 0x74u; p_alloc[13] = 0x24u; p_alloc[14] = 0x18u;
+        write_abs_jmp14_sched(p_alloc + 15, reinterpret_cast<void*>(&mock_native_taskslab_alloc));
+
+        // Build live executable TaskSlabFree @ 0x01d2e7a0:
+        //   +0..+2:   48 85 d2             (test rdx, rdx)
+        //   +3..+8:   0f 84 c4 00 00 00    (je +0xc4 -> +0xcd: ret)
+        //   +9..+13:  48 89 5c 24 08       (mov [rsp+8], rbx)
+        //   +14..+27: jmp mock_native_taskslab_free
+        //   +0xcd:    c3                   (ret)
+        uint8_t* p_free = mock_pe + mts::sched_rva::kTaskSlabFree;
+        p_free[12] = 0x24u; p_free[13] = 0x08u;
+        write_abs_jmp14_sched(p_free + 14, reinterpret_cast<void*>(&mock_native_taskslab_free));
+        p_free[0xCD] = 0xC3u;
+
+        FlushInstructionCache(GetCurrentProcess(), mock_pe, 0x02400000u);
+    };
+
+    CHECK(mts::hook_engine_init(reinterpret_cast<uintptr_t>(mock_pe)), "hook_engine_init near scheduler mock_pe");
+    mts::mts_uninstall_all_detours();
+
+    using SlabAllocFn = void* (__fastcall*)(void*, size_t, uint32_t);
+    using SlabFreeFn  = void  (__fastcall*)(void*, void*);
+    auto live_alloc = reinterpret_cast<SlabAllocFn>(mock_pe + mts::sched_rva::kTaskSlabAlloc);
+    auto live_free  = reinterpret_cast<SlabFreeFn>(mock_pe + mts::sched_rva::kTaskSlabFree);
+
+    mts::MtContext ctx{};
+    ctx.exe_base           = reinterpret_cast<uintptr_t>(mock_pe);
+    ctx.physical_cores     = 8u;
+    ctx.logical_processors = 16u;
+    ctx.is_amd_cpu         = true;
+
+    // 10A. TaskSlabFree installation FAILS (tampered signature):
+    //      TaskSlabAlloc MUST remain 100% unhooked (consumer-first order + rollback), and
+    //      subsequent Alloc+Free calls MUST execute cleanly on native heap with 0 cross-allocator frees!
+    {
+        populate_stubs();
+        uint8_t alloc_snap[32] = {};
+        std::memcpy(alloc_snap, mock_pe + mts::sched_rva::kTaskSlabAlloc, sizeof(alloc_snap));
+        mock_pe[mts::sched_rva::kTaskSlabFree + 1] ^= 0xFFu; // Tamper consumer TaskSlabFree
+
+        SetEnvironmentVariableW(L"MTS_OPT_TASKSLAB", L"1");
+        g_mock_native_slab_allocs.store(0);
+        g_mock_native_slab_frees.store(0);
+        g_mock_foreign_free_bugs.store(0);
+
+        const mts::OptModuleResult r = mts::init_opt_scheduler(ctx);
+        CHECK(r.enabled && !r.installed && r.hooks_ok == 0 && r.hooks_failed == 1,
+              "10A: TaskSlabFree failure -> installed=false, hooks_ok=0, hooks_failed=1");
+        CHECK(!mts::mts_is_target_detoured(ctx.exe_base + mts::sched_rva::kTaskSlabAlloc) &&
+              std::memcmp(mock_pe + mts::sched_rva::kTaskSlabAlloc, alloc_snap, sizeof(alloc_snap)) == 0,
+              "10A: TaskSlabAlloc .text bytes 100% untouched when TaskSlabFree fails");
+
+        // Restore valid TaskSlabFree stub bytes so we can execute live Alloc -> Free roundtrip
+        populate_stubs();
+        void* p = live_alloc(nullptr, 128, 64);
+        CHECK(p != nullptr, "10A: live native TaskSlabAlloc returned valid block");
+        live_free(nullptr, p);
+        CHECK(g_mock_native_slab_allocs.load() == 1 &&
+              g_mock_native_slab_frees.load() == 1 &&
+              g_mock_foreign_free_bugs.load() == 0,
+              "10A: 0 cross-allocator frees (both Alloc & Free stayed on native heap)");
+
+        mts::shutdown_opt_scheduler(false);
+        SetEnvironmentVariableW(L"MTS_OPT_TASKSLAB", nullptr);
+    }
+
+    // 10B. TaskSlabFree SUCCEEDS first, then TaskSlabAlloc FAILS:
+    //      TaskSlabFree MUST be rolled back via HookTxMark!
+    {
+        populate_stubs();
+        uint8_t free_snap[32] = {};
+        std::memcpy(free_snap, mock_pe + mts::sched_rva::kTaskSlabFree, sizeof(free_snap));
+        mock_pe[mts::sched_rva::kTaskSlabAlloc + 2] ^= 0xFFu; // Tamper producer TaskSlabAlloc
+
+        SetEnvironmentVariableW(L"MTS_OPT_TASKSLAB", L"1");
+        const mts::OptModuleResult r = mts::init_opt_scheduler(ctx);
+        CHECK(r.enabled && !r.installed && r.hooks_ok == 0 && r.hooks_failed == 1,
+              "10B: TaskSlabAlloc failure rolls back TaskSlabFree -> installed=false, hooks_ok=0");
+        CHECK(!mts::mts_is_target_detoured(ctx.exe_base + mts::sched_rva::kTaskSlabFree) &&
+              std::memcmp(mock_pe + mts::sched_rva::kTaskSlabFree, free_snap, sizeof(free_snap)) == 0,
+              "10B: TaskSlabFree .text bytes 100% restored after TaskSlabAlloc failure");
+
+        mts::shutdown_opt_scheduler(false);
+        SetEnvironmentVariableW(L"MTS_OPT_TASKSLAB", nullptr);
+    }
+
+    // 10C. Intact TaskSlab (2/2) installs cleanly, uses LockFreeTaskSlab, and uninstalls cleanly
+    {
+        populate_stubs();
+        SetEnvironmentVariableW(L"MTS_OPT_TASKSLAB", L"1");
+        g_mock_native_slab_allocs.store(0);
+        g_mock_native_slab_frees.store(0);
+        g_mock_foreign_free_bugs.store(0);
+
+        const mts::OptModuleResult r = mts::init_opt_scheduler(ctx);
+        CHECK(r.enabled && r.installed && r.hooks_ok == 2 && r.hooks_failed == 0,
+              "10C: Intact TaskSlab installs 2/2 detours cleanly");
+
+        void* fast_p = live_alloc(nullptr, 128, 64);
+        CHECK(fast_p != nullptr && g_mock_native_slab_allocs.load() == 0,
+              "10C: Detoured TaskSlabAlloc served 128B slot from LockFreeTaskSlab");
+        live_free(nullptr, fast_p);
+        CHECK(g_mock_native_slab_frees.load() == 0 && g_mock_foreign_free_bugs.load() == 0,
+              "10C: Detoured TaskSlabFree recycled LockFreeTaskSlab slot with 0 native calls");
+
+        mts::shutdown_opt_scheduler(false);
+        mts::mts_uninstall_all_detours();
+        SetEnvironmentVariableW(L"MTS_OPT_TASKSLAB", nullptr);
+    }
+
+    // 10D. WakeFix 6-hook coupled group: failure on 6th hook (SubmitSingleTask) rolls back all 5 prior detours!
+    {
+        populate_stubs();
+        const uint32_t wake_rvas[6] = {
+            mts::sched_rva::kWakeWorkers,
+            mts::sched_rva::kWorkerRingDrain,
+            mts::sched_rva::kWaitGroupMove,
+            mts::sched_rva::kWaitGroupAppend,
+            mts::sched_rva::kSubmitBatchTask,
+            mts::sched_rva::kSubmitSingleTask,
+        };
+        uint8_t wake_snaps[6][24] = {};
+        for (int i = 0; i < 6; ++i) {
+            std::memcpy(wake_snaps[i], mock_pe + wake_rvas[i], 24);
+        }
+        mock_pe[mts::sched_rva::kSubmitSingleTask + 2] ^= 0xFFu; // Tamper 6th WakeFix hook
+
+        SetEnvironmentVariableW(L"MTS_OPT_WAKEFIX", L"1");
+        const mts::OptModuleResult r = mts::init_opt_scheduler(ctx);
+        CHECK(r.enabled && !r.installed && r.hooks_ok == 0 && r.hooks_failed == 1,
+              "10D: WakeFix 6th-hook failure rolls back entire group -> installed=false, hooks_ok=0");
+
+        bool wake_restored = true;
+        for (int i = 0; i < 5; ++i) {
+            if (mts::mts_is_target_detoured(ctx.exe_base + wake_rvas[i]) ||
+                std::memcmp(mock_pe + wake_rvas[i], wake_snaps[i], 24) != 0) {
+                wake_restored = false;
+            }
+        }
+        CHECK(wake_restored, "10D: All 5 previously installed WakeFix detours restored 100% in .text");
+
+        mts::shutdown_opt_scheduler(false);
+        SetEnvironmentVariableW(L"MTS_OPT_WAKEFIX", nullptr);
+    }
+
+    (void)mts::init_opt_scheduler(mts::MtContext{});
+    VirtualFree(mock_pe, 0, MEM_RELEASE);
+    HeapDestroy(g_mock_slab_heap);
+    g_mock_slab_heap = nullptr;
+}
+
 } // namespace
 
 int main() {
@@ -965,6 +1208,7 @@ int main() {
     test_disabled_json();
     test_taskslab_free_rel32_detour();
     test_symmetric_dual_ccd_and_bn_prio();
+    test_taskslab_and_wakefix_atomic_rollback();
 
     std::printf("\n=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

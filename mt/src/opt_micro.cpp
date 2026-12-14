@@ -1784,6 +1784,7 @@ OptModuleResult init_opt_micro(const MtContext& ctx) {
 
     uint32_t ok = 0;
     uint32_t fail = 0;
+    const HookTxMark tx = mts_hook_tx_begin();
 
     // M1: Parallel + Prefetched ShipMicroSerial patch (0x002f00cc)
     if (g_micro.feat_shipserial) {
@@ -1916,9 +1917,25 @@ OptModuleResult init_opt_micro(const MtContext& ctx) {
         }
     }
 
+    if (fail > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_micro.orig_sin_quarter    = nullptr;
+        g_micro.orig_move_formation = nullptr;
+        g_micro.orig_ship_copyback  = nullptr;
+        g_micro.orig_ship_par_range = nullptr;
+        g_micro.orig_fleet_move_post= nullptr;
+        g_micro.orig_ship_aura_p1   = nullptr;
+        g_micro.feat_shipserial     = false;
+        g_micro.feat_move           = false;
+        g_micro.feat_shippar        = false;
+        g_micro.feat_map            = false;
+        g_micro.feat_aura           = false;
+        ok = 0u;
+    }
+
     g_micro.hooks_ok     = ok;
     g_micro.hooks_failed = fail;
-    g_micro.installed    = (ok > 0);
+    g_micro.installed    = (ok > 0u && fail == 0u);
 
     res.enabled      = true;
     res.installed    = g_micro.installed;

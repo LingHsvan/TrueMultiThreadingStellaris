@@ -1115,6 +1115,10 @@ OptModuleResult init_opt_s7_popmod(const MtContext& ctx) {
     g_s7.live_host.fn_reserve_children   = reinterpret_cast<ModReserveFn>(base + s7_popmod_rva::kModReserveChildren);
     g_s7.live_host.use_avx2              = g_s7.has_avx2;
 
+    g_s7.hooks_ok     = 0u;
+    g_s7.hooks_failed = 0u;
+    const HookTxMark tx = mts_hook_tx_begin();
+
     auto install_detour_idx = [&](size_t idx, void* detour_fn, void** out_orig) -> bool {
         const S7PopModVerifyEntry& e = kS7PopModVerifyTable[idx];
         if (mts_install_detour(e.name, base + e.rva, detour_fn, out_orig, e.expected_bytes, e.len)) {
@@ -1143,8 +1147,11 @@ OptModuleResult init_opt_s7_popmod(const MtContext& ctx) {
 
     // S7D3: CModifierNode::AddChildNode body (0x006ebed0, inside 0x006ebec0)
     if (g_s7.enable_addnode) {
-        const auto* outer_prologue = reinterpret_cast<const uint8_t*>(base + s7_popmod_rva::kModNodeAddChildEntry);
-        if (std::memcmp(outer_prologue, kExpectedOuterPrologue6ebec0, sizeof(kExpectedOuterPrologue6ebec0)) == 0) {
+        const uintptr_t outer_addr = base + s7_popmod_rva::kModNodeAddChildEntry;
+        if (mts_is_readable_range(outer_addr, sizeof(kExpectedOuterPrologue6ebec0)) &&
+            std::memcmp(reinterpret_cast<const void*>(outer_addr),
+                        kExpectedOuterPrologue6ebec0,
+                        sizeof(kExpectedOuterPrologue6ebec0)) == 0) {
             g_s7.thunk_add_child_body = static_cast<uint8_t*>(
                 mts_alloc_near_exec(base + s7_popmod_rva::kModNodeAddChildBody, 96u));
             if (g_s7.thunk_add_child_body &&
@@ -1167,7 +1174,18 @@ OptModuleResult init_opt_s7_popmod(const MtContext& ctx) {
         }
     }
 
-    g_s7.installed   = (g_s7.hooks_ok > 0u);
+    if (g_s7.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_s7.orig_mod_clone      = nullptr;
+        g_s7.orig_mod_release    = nullptr;
+        g_s7.orig_add_child_body = nullptr;
+        g_s7.enable_clone        = false;
+        g_s7.enable_release      = false;
+        g_s7.enable_addnode      = false;
+        g_s7.hooks_ok            = 0u;
+    }
+
+    g_s7.installed   = (g_s7.hooks_ok > 0u && g_s7.hooks_failed == 0u);
     res.enabled      = true;
     res.installed    = g_s7.installed;
     res.hooks_ok     = g_s7.hooks_ok;

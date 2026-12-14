@@ -2144,13 +2144,19 @@ MacModuleStatus init_opt_mac_daily_micro(const MacContext& ctx) {
     g_dm.fn_pdx_malloc      = reinterpret_cast<PdxMallocFn>(b + mac_dm_off::kHelperPdxMalloc);
     g_dm.empty_combat_cache.init_empty(b);
 
-    uint32_t ok   = 0;
-    uint32_t fail = 0;
+    uint32_t  ok                  = 0;
+    uint32_t  fail                = 0;
+    uintptr_t installed_addrs[24] = {};
+    size_t    installed_cnt       = 0;
 
     auto try_hook = [&](size_t spec_idx, void* detour_fn, void** out_orig) -> bool {
         const MacDailyMicroHookSpec& spec = kMacDailyMicroHookSpecs[spec_idx];
-        if (ctx.install_detour(spec.name, b + spec.rva, spec.expected_sig, detour_fn, out_orig)) {
+        const uintptr_t target = b + spec.rva;
+        if (ctx.install_detour(spec.name, target, spec.expected_sig, detour_fn, out_orig)) {
             ++ok;
+            if (installed_cnt < 24u) {
+                installed_addrs[installed_cnt++] = target;
+            }
             return true;
         }
         ++fail;
@@ -2207,9 +2213,30 @@ MacModuleStatus init_opt_mac_daily_micro(const MacContext& ctx) {
                  reinterpret_cast<void**>(&g_dm.orig_shippar_range));
     }
 
+    if (fail > 0u) {
+        for (size_t i = installed_cnt; i > 0u; --i) {
+            if (ctx.uninstall_hook) {
+                ctx.uninstall_hook(installed_addrs[i - 1u]);
+            }
+        }
+        g_dm.orig_has_explored  = nullptr;
+        g_dm.orig_add_explored  = nullptr;
+        g_dm.orig_can_see_fleet = nullptr;
+        g_dm.orig_sensor_vis    = nullptr;
+        g_dm.orig_sys_access    = nullptr;
+        g_dm.orig_sector_strict = nullptr;
+        g_dm.orig_sector_allow  = nullptr;
+        g_dm.orig_sin_quarter   = nullptr;
+        g_dm.orig_ship_move     = nullptr;
+        g_dm.orig_ship_copyback = nullptr;
+        g_dm.orig_crandom_batch = nullptr;
+        g_dm.orig_shippar_range = nullptr;
+        ok                      = 0u;
+    }
+
     g_dm.hooks_ok     = ok;
     g_dm.hooks_failed = fail;
-    g_dm.installed    = (ok > 0u);
+    g_dm.installed    = (ok > 0u && fail == 0u);
     g_dm.active.store(g_dm.installed, std::memory_order_release);
 
     status.installed    = g_dm.installed;

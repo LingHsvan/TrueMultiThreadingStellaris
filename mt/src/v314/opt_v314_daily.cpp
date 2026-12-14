@@ -2170,6 +2170,8 @@ OptModuleResult init_opt_daily(const MtContext& ctx) {
         g_daily.pool.init(target_threads, aff);
     }
 
+    const HookTxMark tx = mts_hook_tx_begin();
+
     auto install_one = [&](const char* name, uint32_t rva, void* detour, void** orig_out,
                            const uint8_t* sig, size_t sig_len) {
         if (mts_install_detour(name, ctx.exe_base + rva, detour, orig_out, sig, sig_len)) {
@@ -2276,9 +2278,33 @@ OptModuleResult init_opt_daily(const MtContext& ctx) {
                     kSigModNodeMergeParent, sizeof(kSigModNodeMergeParent));
     }
 
+    if (res.hooks_failed > 0u) {
+        mts_hook_tx_rollback(tx);
+        g_daily.orig_sector_hop_allow  = nullptr;
+        g_daily.orig_sector_hop_strict = nullptr;
+        g_daily.orig_ship_prehook      = nullptr;
+        g_daily.orig_ship_post_flush   = nullptr;
+        g_daily.orig_ship_recalc       = nullptr;
+        g_daily.orig_mod_node_get_val  = nullptr;
+        g_daily.orig_mod_apply_mult    = nullptr;
+        g_daily.orig_country_sys_acc   = nullptr;
+        g_daily.orig_any_rel_eval      = nullptr;
+        g_daily.orig_sensor_pass2      = nullptr;
+        g_daily.orig_rule_can_see_flt  = nullptr;
+        g_daily.orig_country_see_flt   = nullptr;
+        g_daily.orig_mod_mgr_update    = nullptr;
+        g_daily.orig_fleet_upd_stats   = nullptr;
+        g_daily.orig_mod_add_unscaled  = nullptr;
+        g_daily.orig_mod_add_scaled    = nullptr;
+        g_daily.orig_mod_mark_dirty    = nullptr;
+        g_daily.orig_mod_ensure_up     = nullptr;
+        g_daily.orig_mod_merge_parent  = nullptr;
+        res.hooks_ok                   = 0u;
+    }
+
     g_daily.hooks_ok     = res.hooks_ok;
     g_daily.hooks_failed = res.hooks_failed;
-    res.installed        = (res.hooks_ok > 0 && res.hooks_failed == 0);
+    res.installed        = (res.hooks_ok > 0u && res.hooks_failed == 0u);
     g_daily.installed    = res.installed;
 
     std::snprintf(res.summary, sizeof(res.summary),

@@ -2636,10 +2636,17 @@ MacModuleStatus init_opt_mac_ai(const MacContext& ctx) {
     }
 #endif
 
+    uintptr_t installed_addrs[16] = {};
+    size_t    installed_cnt       = 0;
+
     auto install = [&](const MacAiHookSpec& spec, void* detour, void** orig) {
+        const uintptr_t target = ctx.exe_base + spec.rva;
         if (ctx.install_detour &&
-            ctx.install_detour(spec.name, ctx.exe_base + spec.rva, spec.expected_sig, detour, orig)) {
+            ctx.install_detour(spec.name, target, spec.expected_sig, detour, orig)) {
             ++g_ai.hooks_ok;
+            if (installed_cnt < 16u) {
+                installed_addrs[installed_cnt++] = target;
+            }
         } else {
             ++g_ai.hooks_failed;
         }
@@ -2680,6 +2687,27 @@ MacModuleStatus init_opt_mac_ai(const MacContext& ctx) {
         install(kMacAiHookSpecs[7],
                 reinterpret_cast<void*>(&detour_bypass_can_country_use),
                 reinterpret_cast<void**>(&g_ai.orig_bypass_can_use));
+    }
+
+    if (g_ai.hooks_failed > 0u) {
+        for (size_t i = installed_cnt; i > 0u; --i) {
+            if (ctx.uninstall_hook) {
+                ctx.uninstall_hook(installed_addrs[i - 1u]);
+            }
+        }
+        g_ai.orig_dist_weighted  = nullptr;
+        g_ai.orig_dist_hops      = nullptr;
+        g_ai.orig_dist_alwaysbp  = nullptr;
+        g_ai.orig_nearest_bypass = nullptr;
+        g_ai.orig_ai_tptn        = nullptr;
+        g_ai.orig_ai_tpt1        = nullptr;
+        g_ai.orig_diplo_chunk    = nullptr;
+        g_ai.orig_bypass_can_use = nullptr;
+        g_ai.bypass_dist_on      = false;
+        g_ai.lpt_on              = false;
+        g_ai.opinion_tls_on      = false;
+        g_ai.bypass_cache_on     = false;
+        g_ai.hooks_ok            = 0u;
     }
 
     g_ai.installed   = (g_ai.hooks_ok > 0u && g_ai.hooks_failed == 0u);

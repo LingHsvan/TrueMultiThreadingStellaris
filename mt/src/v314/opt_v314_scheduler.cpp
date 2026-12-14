@@ -1012,6 +1012,9 @@ static inline void release_ctask_ptr(uint8_t* task) noexcept {
 }
 
 static void* __fastcall hk_AllocCTask(const void* functor) {
+    if (!g_sched.taskslab_on) {
+        return g_sched.orig_alloc_ctask ? g_sched.orig_alloc_ctask(functor) : nullptr;
+    }
     return alloc_ctask_lockfree(functor);
 }
 
@@ -1889,25 +1892,35 @@ OptModuleResult init_opt_scheduler(const MtContext& ctx) {
         }
     }
 
+    const HookTxMark mod_tx = mts_hook_tx_begin();
+
     // ------------------------------------------------------------------------
     // 2. MTS_OPT_TASKSLAB (installs consumer ReleaseCTask before AllocCTask)
     // ------------------------------------------------------------------------
     if (g_sched.taskslab_on) {
+        g_sched.taskslab_on = false;
         if (g_sched.task_recycler.init(&destroy_ctask_via_vtable, nullptr)) {
+            const HookTxMark slab_tx = mts_hook_tx_begin();
+            const uint32_t ok_before = g_sched.hooks_ok;
             const bool ok_r = install_sched_detour(
                 "Sched314_ReleaseCTask", sched_rva::kReleaseCTask,
                 &hk_ReleaseCTask, &g_sched.orig_release_ctask,
                 kSigReleaseCTask, sizeof(kSigReleaseCTask));
-            const bool ok_a = install_sched_detour(
+            const bool ok_a = ok_r && install_sched_detour(
                 "Sched314_AllocCTask", sched_rva::kAllocCTask,
                 &hk_AllocCTask, &g_sched.orig_alloc_ctask,
                 kSigAllocCTask, sizeof(kSigAllocCTask));
-            if (!ok_r || !ok_a) {
-                g_sched.taskslab_on = false;
+            if (ok_r && ok_a) {
+                g_sched.taskslab_on = true;
+            } else {
+                mts_hook_tx_rollback(slab_tx);
+                g_sched.hooks_ok           = ok_before;
+                g_sched.orig_release_ctask = nullptr;
+                g_sched.orig_alloc_ctask   = nullptr;
+                g_sched.task_recycler.shutdown(false);
             }
         } else {
             ++g_sched.hooks_failed;
-            g_sched.taskslab_on = false;
         }
     }
 
@@ -1915,33 +1928,39 @@ OptModuleResult init_opt_scheduler(const MtContext& ctx) {
     // 1. MTS_OPT_WAKEFIX (installs WorkerLoop & TryStealTask before producers)
     // ------------------------------------------------------------------------
     if (g_sched.wakefix_on) {
+        g_sched.wakefix_on = false;
         if (g_sched.mpmc_ring.init(LockFreeMpmcTaskRing::kDefaultCapacity)) {
+            const HookTxMark wake_tx = mts_hook_tx_begin();
+            const uint32_t ok_before = g_sched.hooks_ok;
             const bool ok_w = install_sched_detour(
                 "Sched314_WorkerLoop", sched_rva::kWorkerLoop,
                 &hk_WorkerLoop, &g_sched.orig_worker_loop,
                 kSigWorkerLoop, sizeof(kSigWorkerLoop));
-            const bool ok_s = install_sched_detour(
+            const bool ok_s = ok_w && install_sched_detour(
                 "Sched314_TryStealTask", sched_rva::kTryStealTask,
                 &hk_TryStealTask, &g_sched.orig_try_steal,
                 kSigTryStealTask, sizeof(kSigTryStealTask));
-            bool ok_b = false;
-            bool ok_1 = false;
-            if (ok_w && ok_s) {
-                ok_b = install_sched_detour(
-                    "Sched314_SubmitBatchTask", sched_rva::kSubmitBatchTask,
-                    &hk_SubmitBatchTask, &g_sched.orig_submit_batch,
-                    kSigSubmitBatchTask, sizeof(kSigSubmitBatchTask));
-                ok_1 = install_sched_detour(
-                    "Sched314_SubmitSingleTask", sched_rva::kSubmitSingleTask,
-                    &hk_SubmitSingleTask, &g_sched.orig_submit_single,
-                    kSigSubmitSingleTask, sizeof(kSigSubmitSingleTask));
-            }
-            if (!ok_w || !ok_s || !ok_b || !ok_1) {
-                g_sched.wakefix_on = false;
+            const bool ok_b = ok_s && install_sched_detour(
+                "Sched314_SubmitBatchTask", sched_rva::kSubmitBatchTask,
+                &hk_SubmitBatchTask, &g_sched.orig_submit_batch,
+                kSigSubmitBatchTask, sizeof(kSigSubmitBatchTask));
+            const bool ok_1 = ok_b && install_sched_detour(
+                "Sched314_SubmitSingleTask", sched_rva::kSubmitSingleTask,
+                &hk_SubmitSingleTask, &g_sched.orig_submit_single,
+                kSigSubmitSingleTask, sizeof(kSigSubmitSingleTask));
+            if (ok_w && ok_s && ok_b && ok_1) {
+                g_sched.wakefix_on = true;
+            } else {
+                mts_hook_tx_rollback(wake_tx);
+                g_sched.hooks_ok           = ok_before;
+                g_sched.orig_worker_loop   = nullptr;
+                g_sched.orig_try_steal     = nullptr;
+                g_sched.orig_submit_batch  = nullptr;
+                g_sched.orig_submit_single = nullptr;
+                g_sched.mpmc_ring.shutdown(false);
             }
         } else {
             ++g_sched.hooks_failed;
-            g_sched.wakefix_on = false;
         }
     }
 
@@ -1963,12 +1982,6 @@ OptModuleResult init_opt_scheduler(const MtContext& ctx) {
 
     if (g_sched.affinity_on) {
         init_cpu_set_tables();
-
-        if (should_pin_short_to_vcache() && g_sched.vcache_ccd_mask != 0 &&
-            apply_thread_pin(GetCurrentThread(), true))
-        {
-            InterlockedIncrement(&g_sched.pinned_main_calls);
-        }
 
         install_sched_detour(
             "Sched314_PdxTaskInit", sched_rva::kPdxTaskInit,
@@ -2027,9 +2040,40 @@ OptModuleResult init_opt_scheduler(const MtContext& ctx) {
             kSigShouldRenderMidTick, sizeof(kSigShouldRenderMidTick));
     }
 
+    if (g_sched.hooks_failed > 0u) {
+        mts_hook_tx_rollback(mod_tx);
+        g_sched.mpmc_ring.shutdown(false);
+        g_sched.task_recycler.shutdown(false);
+        g_sched.orig_submit_batch      = nullptr;
+        g_sched.orig_submit_single     = nullptr;
+        g_sched.orig_try_steal         = nullptr;
+        g_sched.orig_worker_loop       = nullptr;
+        g_sched.orig_alloc_ctask       = nullptr;
+        g_sched.orig_release_ctask     = nullptr;
+        g_sched.orig_get_cpu_count     = nullptr;
+        g_sched.orig_pdx_task_init     = nullptr;
+        g_sched.orig_add_workers       = nullptr;
+        g_sched.orig_worker_trampoline = nullptr;
+        g_sched.orig_set_prio_pdx      = nullptr;
+        g_sched.orig_waitgroup_wait    = nullptr;
+        g_sched.orig_should_render_mid = nullptr;
+        g_sched.orig_midtick_render    = nullptr;
+        g_sched.wakefix_on             = false;
+        g_sched.taskslab_on            = false;
+        g_sched.affinity_on            = false;
+        g_sched.zen_spin_on            = false;
+        g_sched.ttas_on                = false;
+        g_sched.ttas_patches_ok        = 0u;
+        g_sched.hooks_ok               = 0u;
+    } else if (g_sched.affinity_on && should_pin_short_to_vcache() &&
+               g_sched.vcache_ccd_mask != 0 && apply_thread_pin(GetCurrentThread(), true))
+    {
+        InterlockedIncrement(&g_sched.pinned_main_calls);
+    }
+
     res.hooks_ok     = g_sched.hooks_ok;
     res.hooks_failed = g_sched.hooks_failed;
-    res.installed    = (g_sched.hooks_ok > 0);
+    res.installed    = (g_sched.hooks_ok > 0u && g_sched.hooks_failed == 0u);
 
     const int32_t p_cap_report = (g_sched.plan.short_vcache_workers == 0xFFFFFFFFu)
                                      ? -1
