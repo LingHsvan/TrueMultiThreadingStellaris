@@ -32,6 +32,7 @@ mt/third_party/mimalloc/test/
 /bench/
 /video/
 /CI_CD_AUDIT*.md
+/CMAKE_MIGRATION*.md
 /run_overnight_ab_video.bat
 /run_overnight_ab_video.ps1
 *.sav

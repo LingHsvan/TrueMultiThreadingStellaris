@@ -41,17 +41,24 @@ Delete `version.dll` and `stellaris_mt.ini` (and optional `stellaris_mt.log`) fr
 
 ---
 
-## Verified Performance Highlights (Ryzen 7 5800X3D, `MTS_SMT_THREADS=12`)
+## Verified Performance Highlights (Ryzen 7 5800X3D + RTX 4080, Out-of-the-Box `.ini`)
 
-### Stellaris v4.6.2 (`9281`) — 5,000-Star Year-2300 Live Galaxy (`tpt=1`, visible D3D11)
+### Stellaris v4.6.2 (`9281`) — 3-Way `1920×1080` Foreground Visible Benchmarks (`Vanilla` vs `v1.0.0` vs `v1.2.0`, `tpt=1`)
 
-| Metric (`2300.01.01 -> 2301.01.02`, `360d`, `tpt=1`) | Vanilla v4.6.2 | Full MT (Stage 3A–6.5, Smart 30Hz) | Speedup |
-|---|---:|---:|---:|
-| **Save Load** | `483.42 s` (`8m 03s`) | **`41.61 s`** | **`11.62×` faster** |
-| **1-Year Live Sim (`360d`)** | `371.70 s` (`6m 11.7s`) | **`111.68 s` (`1m 51.7s`)** | **`3.33×` faster (`310.2 ms/day`)** |
+| Scenario & Metric (`1920×1080` Foreground, `tpt=1`) | Vanilla v4.6.2 | `stellaris_mt` v1.0.0 | `stellaris_mt` v1.2.0 | `v1.2.0` Improvement |
+|---|---:|---:|---:|---:|
+| **1,000-Star `Huge` (`2.5×` Hyperlanes, `695` Portals) — `RecalcCachedData`** | `6.12 s` | `31.70 s` *(G=512 cap)* | **`2.18 s`** | **`2.81×` vs Vanilla / `14.54×` vs `v1.0.0`** |
+| **1,000-Star `Huge` (`2.5×` Hyperlanes, `695` Portals) — `90d` Live Sim** | `43.66 s` (`485.1 ms/d`) | `58.47 s` (`649.7 ms/d`) | **`29.58 s` (`328.7 ms/d`)** | **`1.48×` vs Vanilla / `1.98×` vs `v1.0.0`** |
+| **1,000-Star `Huge` — Peak Physical RAM / Virtual Commit** | `4,890` / `6,644 MB` | `5,319` / `10,983 MB` | **`5,084` / `7,172 MB`** | **`-3.81 GB` Commit vs `v1.0.0`** |
+| **5,000-Star Mega (`2.5×` Hyperlanes = `25,644` Edges, `1,257` Portals) — `RecalcCachedData`** | `219.34 s` | `1,123.36 s` | **`5.47 s`** | **`40.10×` vs Vanilla / `205.37×` vs `v1.0.0`** |
+| **5,000-Star Mega (`2.5×` Hyperlanes) — Pure Save Load (`Launch -> Playable`)** | `376.00 s` (`400.49 s`) | `1,141.65 s` (`1,164.11 s`) | **`23.33 s` (`47.15 s`)** | **`16.12×` load (`8.49×` boot) vs Vanilla** |
+| **5,000-Star Mega (`2.5×` Hyperlanes) — `60d` Live Sim** | `169.20 s` (`2,819.9 ms/d`) | `> 279.14 s` *(timeout)* | **`83.39 s` (`1,389.8 ms/d`)** | **`2.03×` vs Vanilla (`85.6×` fewer sim page faults)** |
+| **5,000-Star Mega — Peak Physical RAM / Virtual Commit** | `5,369` / `8,613 MB` | `7,142` / `13,057 MB` | **`6,528` / `9,111 MB`** | **`-3.95 GB` Commit vs `v1.0.0`** |
+| **6,302-Ship Single-System Battle (`10d`) — Galaxy View (`sys=-1`)** | `73.53 s` | `222.70 s` | **`16.30 s`** | **`4.51×` vs Vanilla / `13.66×` vs `v1.0.0`** |
+| **6,302-Ship Single-System Battle (`10d`) — 3D Battle View (`sys=125`)** | `142.67 s` | `276.02 s` | **`71.00 s`** | **`2.01×` vs Vanilla / `3.89×` vs `v1.0.0`** |
 
-- **`v1.2.0` Stage 9 Massive 6,300-Ship Fleet Combat & 3D Battle Overhaul (`MTS_OPT_S9_COMBAT=1`)**: Accelerates 6,302-ship single-system fleet battles at `1920x1080` foreground (`tpt=1`, 10 days) by **`4.51×` in Galaxy View** (`73.53 s -> 16.30 s`, `3.33×` faster than `v1.1.0`) and **`2.01×` in 3D Inside-System View** (`142.67 s -> 71.00 s`, `1.52×` faster than `v1.1.0`), with `0` shadow mismatches across `15,011+` live checks.
-- **L2 Sparse CSR (`opt_ai`) on 920-Hyper-Relay Late-Game Galaxies**: Replaces `O(K^3)` Floyd-Warshall and the `512`-portal cap with `<220 KB` L2-resident Forward/Reverse Sparse CSR + Bidirectional 4-ary Heap Dijkstra / Resumable Source Cache (**`10.49×` faster `RecalcCachedData` save-load** and **`+22.4%` faster simulation** vs `v1.0.0`, `-120 MB` lower RAM on 5,000-star galaxies, `0` fallbacks).
+- **L1/L2-Resident Sparse CSR (`opt_ai`)**: Packs `N=975, E=3,818, G=662` into **`48.8 KB` (`0.202 ms`)** and `N=4,969, E=25,644, G=1,234` into **`320.1 KB` (`1.310 ms`)**, eliminating `O(K^3)` Floyd-Warshall, `O(N^2)` portal tables, and `v1.0.0`'s `512`-portal cap (`0` fallbacks).
+- **Stage 9 Massive Fleet Combat & 3D Battle Render (`MTS_OPT_S9_COMBAT=1`)**: Combines Phase-4 `SCombatTargetCache` dedup, `<512 KB` 64B `ShipTargetHotEntry` L2 table, `_mul128` 128-bit fixed-point damage math, and frozen-subtick duplicate `MidTickRender` suppression + `O(N)` trail/shield compaction (`0` mismatches across `15,011+` live shadow checks; `-1.91 GB` physical RAM & `-3.92 GB` commit charge vs `v1.0.0` in 3D view).
 
 ### Stellaris v3.14.1592653 (`b9c5`) — 2,500-Star & 1,000-Star Late-Game Galaxies (`2450 -> 2451`)
 
