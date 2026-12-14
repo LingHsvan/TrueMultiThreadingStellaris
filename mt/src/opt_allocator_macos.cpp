@@ -1,8 +1,10 @@
 #include "opt_allocator.h"
+#include "pal/pal_env.h"
 #include "pal/pal_platform.h"
 
 #include <mimalloc.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -30,11 +32,12 @@ namespace mts {
 
 namespace {
 
-constexpr size_t kMaxAllocStatSlots = 64u; // power of 2
+constexpr uint32_t kMaxAllocStatSlots = 128u;
 
 // Align each thread's stats slot to Apple Silicon 128B L1/L2 cache line
-// to avoid false sharing across concurrent workers. Uses pthread_self() hash
-// instead of `thread_local` so dyld/TLS init never triggers recursive malloc.
+// to avoid false sharing across concurrent workers. Uses pthread_key_t
+// (direct tpidrro_el0 TSD) instead of `thread_local` so Mach-O TLV init
+// never triggers recursive malloc during DYLD_INTERPOSE.
 struct alignas(MTS_CACHELINE_SIZE) AllocThreadSlot {
     uint64_t mi_allocs              = 0;
     uint64_t mi_callocs             = 0;
@@ -49,7 +52,26 @@ struct alignas(MTS_CACHELINE_SIZE) AllocThreadSlot {
 };
 static_assert(sizeof(AllocThreadSlot) == MTS_CACHELINE_SIZE, "AllocThreadSlot must match cache line size");
 
-AllocThreadSlot g_alloc_slots[kMaxAllocStatSlots]{};
+struct alignas(MTS_CACHELINE_SIZE) AllocOverflowStats {
+    std::atomic<uint64_t> mi_allocs{0};
+    std::atomic<uint64_t> mi_callocs{0};
+    std::atomic<uint64_t> mi_reallocs{0};
+    std::atomic<uint64_t> fallback_reallocs{0};
+    std::atomic<uint64_t> mi_frees{0};
+    std::atomic<uint64_t> fallback_frees{0};
+    std::atomic<uint64_t> mi_msizes{0};
+    std::atomic<uint64_t> mi_aligned_allocs{0};
+    std::atomic<uint64_t> mi_aligned_frees{0};
+    std::atomic<uint64_t> fallback_aligned_frees{0};
+};
+
+AllocThreadSlot       g_alloc_slots[kMaxAllocStatSlots]{};
+AllocOverflowStats    g_overflow_stats{};
+std::atomic<uint32_t> g_next_stat_slot{0u};
+std::atomic<bool>     g_stat_key_init_attempted{false};
+std::atomic<bool>     g_stat_key_ready{false};
+pthread_key_t         g_stat_key{};
+void* const           kOverflowSentinel = reinterpret_cast<void*>(uintptr_t{1});
 
 // Safe pass-through gates:
 // - `g_alloc_active` stays false until init_opt_allocator(ctx) enables it.
@@ -63,11 +85,47 @@ bool              g_zone_reg      = false;
 long              g_purge_delay   = 2000L;
 MtLogFn           g_log_fn        = nullptr;
 
-inline AllocThreadSlot* get_stat_slot() noexcept {
-    const uintptr_t tid = reinterpret_cast<uintptr_t>(::pthread_self());
-    const uint32_t idx = static_cast<uint32_t>((tid >> 8) ^ (tid >> 16)) & (kMaxAllocStatSlots - 1u);
-    return &g_alloc_slots[idx];
+void ensure_stat_key_initialized() noexcept {
+    bool expected = false;
+    if (g_stat_key_init_attempted.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+        if (::pthread_key_create(&g_stat_key, nullptr) == 0) {
+            g_stat_key_ready.store(true, std::memory_order_release);
+        }
+    }
 }
+
+inline AllocThreadSlot* get_stat_slot() noexcept {
+    if (__builtin_expect(!g_stat_key_ready.load(std::memory_order_acquire), 0)) {
+        return nullptr;
+    }
+    void* raw = ::pthread_getspecific(g_stat_key);
+    if (__builtin_expect(raw != nullptr, 1)) {
+        return (raw == kOverflowSentinel) ? nullptr : static_cast<AllocThreadSlot*>(raw);
+    }
+    uint32_t cur = g_next_stat_slot.load(std::memory_order_relaxed);
+    while (cur < kMaxAllocStatSlots) {
+        if (g_next_stat_slot.compare_exchange_weak(
+                cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            AllocThreadSlot* slot = &g_alloc_slots[cur];
+            if (::pthread_setspecific(g_stat_key, slot) != 0) {
+                return nullptr;
+            }
+            return slot;
+        }
+    }
+    (void)::pthread_setspecific(g_stat_key, kOverflowSentinel);
+    return nullptr;
+}
+
+#define MTS_STAT_INC(field)                                                             \
+    do {                                                                                \
+        if (AllocThreadSlot* _mts_s = get_stat_slot()) {                                \
+            __atomic_store_n(&_mts_s->field, _mts_s->field + 1u, __ATOMIC_RELAXED);     \
+        } else {                                                                        \
+            g_overflow_stats.field.fetch_add(1u, std::memory_order_relaxed);            \
+        }                                                                               \
+    } while (0)
 
 template <typename... Args>
 void alloc_logf(const char* fmt, Args... args) {
@@ -221,7 +279,7 @@ void* mts_malloc(size_t size) noexcept {
     if (!g_alloc_active.load(std::memory_order_acquire)) {
         return ::malloc(size);
     }
-    ++get_stat_slot()->mi_allocs;
+    MTS_STAT_INC(mi_allocs);
     return mi_malloc(size);
 }
 
@@ -229,39 +287,39 @@ void* mts_calloc(size_t count, size_t size) noexcept {
     if (!g_alloc_active.load(std::memory_order_acquire)) {
         return ::calloc(count, size);
     }
-    ++get_stat_slot()->mi_callocs;
+    MTS_STAT_INC(mi_callocs);
     return mi_calloc(count, size);
 }
 
 void* mts_realloc(void* ptr, size_t new_size) noexcept {
     if (!g_alloc_active.load(std::memory_order_acquire)) {
         if (is_mi_ptr(ptr)) {
-            ++get_stat_slot()->mi_reallocs;
+            MTS_STAT_INC(mi_reallocs);
             return mi_realloc(ptr, new_size);
         }
         return ::realloc(ptr, new_size);
     }
     if (!ptr) {
-        ++get_stat_slot()->mi_reallocs;
+        MTS_STAT_INC(mi_reallocs);
         return mi_malloc(new_size);
     }
     if (is_mi_ptr(ptr)) {
-        ++get_stat_slot()->mi_reallocs;
+        MTS_STAT_INC(mi_reallocs);
         return mi_realloc(ptr, new_size);
     }
-    ++get_stat_slot()->fallback_reallocs;
+    MTS_STAT_INC(fallback_reallocs);
     return ::realloc(ptr, new_size);
 }
 
 void mts_free(void* ptr) noexcept {
     if (!ptr) return;
     if (is_mi_ptr(ptr)) {
-        ++get_stat_slot()->mi_frees;
+        MTS_STAT_INC(mi_frees);
         mi_free(ptr);
         return;
     }
     if (g_mi_ever_used.load(std::memory_order_acquire)) {
-        ++get_stat_slot()->fallback_frees;
+        MTS_STAT_INC(fallback_frees);
     }
     ::free(ptr);
 }
@@ -276,7 +334,7 @@ int mts_posix_memalign(void** memptr, size_t alignment, size_t size) noexcept {
     }
     void* p = mi_malloc_aligned(size ? size : 1u, alignment);
     if (!p) return ENOMEM;
-    ++get_stat_slot()->mi_aligned_allocs;
+    MTS_STAT_INC(mi_aligned_allocs);
     *memptr = p;
     return 0;
 }
@@ -291,7 +349,7 @@ void* mts_aligned_alloc(size_t alignment, size_t size) noexcept {
     const size_t eff = (alignment < sizeof(void*)) ? sizeof(void*) : alignment;
     void* p = mi_malloc_aligned(size ? size : 1u, eff);
     if (p) {
-        ++get_stat_slot()->mi_aligned_allocs;
+        MTS_STAT_INC(mi_aligned_allocs);
     }
     return p;
 }
@@ -300,14 +358,14 @@ void* mts_valloc(size_t size) noexcept {
     if (!g_alloc_active.load(std::memory_order_acquire)) {
         return ::valloc(size);
     }
-    ++get_stat_slot()->mi_aligned_allocs;
+    MTS_STAT_INC(mi_aligned_allocs);
     return mi_malloc_aligned(size ? size : 1u, MTS_PAGE_SIZE);
 }
 
 size_t mts_malloc_size(const void* ptr) noexcept {
     if (!ptr) return 0u;
     if (is_mi_ptr(ptr)) {
-        ++get_stat_slot()->mi_msizes;
+        MTS_STAT_INC(mi_msizes);
         return mi_usable_size(ptr);
     }
     return ::malloc_size(ptr);
@@ -320,7 +378,7 @@ void* mts_op_new(size_t size) {
     }
     void* p = mi_malloc(size ? size : 1u);
     if (p) {
-        ++get_stat_slot()->mi_allocs;
+        MTS_STAT_INC(mi_allocs);
         return p;
     }
     return ::operator new(size);
@@ -332,7 +390,7 @@ void* mts_op_new_arr(size_t size) {
     }
     void* p = mi_malloc(size ? size : 1u);
     if (p) {
-        ++get_stat_slot()->mi_allocs;
+        MTS_STAT_INC(mi_allocs);
         return p;
     }
     return ::operator new[](size);
@@ -346,7 +404,7 @@ void* mts_op_new_aligned(size_t size, std::align_val_t align) {
     const size_t eff = (a < sizeof(void*)) ? sizeof(void*) : a;
     void* p = mi_malloc_aligned(size ? size : 1u, eff);
     if (p) {
-        ++get_stat_slot()->mi_aligned_allocs;
+        MTS_STAT_INC(mi_aligned_allocs);
         return p;
     }
     return ::operator new(size, align);
@@ -357,7 +415,7 @@ void* mts_op_new_nothrow(size_t size, const std::nothrow_t& nt) noexcept {
         return ::operator new(size, nt);
     }
     void* p = mi_malloc(size ? size : 1u);
-    if (p) ++get_stat_slot()->mi_allocs;
+    if (p) MTS_STAT_INC(mi_allocs);
     return p;
 }
 
@@ -366,19 +424,19 @@ void* mts_op_new_arr_nothrow(size_t size, const std::nothrow_t& nt) noexcept {
         return ::operator new[](size, nt);
     }
     void* p = mi_malloc(size ? size : 1u);
-    if (p) ++get_stat_slot()->mi_allocs;
+    if (p) MTS_STAT_INC(mi_allocs);
     return p;
 }
 
 void mts_op_delete(void* ptr) noexcept {
     if (!ptr) return;
     if (is_mi_ptr(ptr)) {
-        ++get_stat_slot()->mi_frees;
+        MTS_STAT_INC(mi_frees);
         mi_free(ptr);
         return;
     }
     if (g_mi_ever_used.load(std::memory_order_acquire)) {
-        ++get_stat_slot()->fallback_frees;
+        MTS_STAT_INC(fallback_frees);
     }
     ::operator delete(ptr);
 }
@@ -386,12 +444,12 @@ void mts_op_delete(void* ptr) noexcept {
 void mts_op_delete_arr(void* ptr) noexcept {
     if (!ptr) return;
     if (is_mi_ptr(ptr)) {
-        ++get_stat_slot()->mi_frees;
+        MTS_STAT_INC(mi_frees);
         mi_free(ptr);
         return;
     }
     if (g_mi_ever_used.load(std::memory_order_acquire)) {
-        ++get_stat_slot()->fallback_frees;
+        MTS_STAT_INC(fallback_frees);
     }
     ::operator delete[](ptr);
 }
@@ -399,14 +457,66 @@ void mts_op_delete_arr(void* ptr) noexcept {
 void mts_op_delete_aligned(void* ptr, std::align_val_t align) noexcept {
     if (!ptr) return;
     if (is_mi_ptr(ptr)) {
-        ++get_stat_slot()->mi_aligned_frees;
+        MTS_STAT_INC(mi_aligned_frees);
         mi_free(ptr);
         return;
     }
     if (g_mi_ever_used.load(std::memory_order_acquire)) {
-        ++get_stat_slot()->fallback_aligned_frees;
+        MTS_STAT_INC(fallback_aligned_frees);
     }
     ::operator delete(ptr, align);
+}
+
+void mts_op_delete_sized(void* ptr, std::size_t size) noexcept {
+    if (!ptr) return;
+    if (is_mi_ptr(ptr)) {
+        MTS_STAT_INC(mi_frees);
+        mi_free(ptr);
+        return;
+    }
+    if (g_mi_ever_used.load(std::memory_order_acquire)) {
+        MTS_STAT_INC(fallback_frees);
+    }
+    ::operator delete(ptr, size);
+}
+
+void mts_op_delete_arr_sized(void* ptr, std::size_t size) noexcept {
+    if (!ptr) return;
+    if (is_mi_ptr(ptr)) {
+        MTS_STAT_INC(mi_frees);
+        mi_free(ptr);
+        return;
+    }
+    if (g_mi_ever_used.load(std::memory_order_acquire)) {
+        MTS_STAT_INC(fallback_frees);
+    }
+    ::operator delete[](ptr, size);
+}
+
+void mts_op_delete_sized_aligned(void* ptr, std::size_t size, std::align_val_t align) noexcept {
+    if (!ptr) return;
+    if (is_mi_ptr(ptr)) {
+        MTS_STAT_INC(mi_aligned_frees);
+        mi_free(ptr);
+        return;
+    }
+    if (g_mi_ever_used.load(std::memory_order_acquire)) {
+        MTS_STAT_INC(fallback_aligned_frees);
+    }
+    ::operator delete(ptr, size, align);
+}
+
+void mts_op_delete_arr_sized_aligned(void* ptr, std::size_t size, std::align_val_t align) noexcept {
+    if (!ptr) return;
+    if (is_mi_ptr(ptr)) {
+        MTS_STAT_INC(mi_aligned_frees);
+        mi_free(ptr);
+        return;
+    }
+    if (g_mi_ever_used.load(std::memory_order_acquire)) {
+        MTS_STAT_INC(fallback_aligned_frees);
+    }
+    ::operator delete[](ptr, size, align);
 }
 
 struct MtsInterposeEntry {
@@ -416,11 +526,13 @@ struct MtsInterposeEntry {
 
 #define MTS_INTERPOSE_ENTRY(rep, tgt) { reinterpret_cast<const void*>(rep), reinterpret_cast<const void*>(tgt) }
 
-using OpNewFn           = void* (*)(size_t);
-using OpNewAlignedFn    = void* (*)(size_t, std::align_val_t);
-using OpNewNothrowFn    = void* (*)(size_t, const std::nothrow_t&);
-using OpDeleteFn        = void  (*)(void*);
-using OpDeleteAlignedFn = void  (*)(void*, std::align_val_t);
+using OpNewFn                = void* (*)(size_t);
+using OpNewAlignedFn         = void* (*)(size_t, std::align_val_t);
+using OpNewNothrowFn         = void* (*)(size_t, const std::nothrow_t&);
+using OpDeleteFn             = void  (*)(void*);
+using OpDeleteAlignedFn      = void  (*)(void*, std::align_val_t);
+using OpDeleteSizedFn        = void  (*)(void*, std::size_t);
+using OpDeleteSizedAlignedFn = void  (*)(void*, std::size_t, std::align_val_t);
 
 __attribute__((used))
 static const MtsInterposeEntry g_mts_interposes[] __attribute__((section("__DATA,__interpose"))) = {
@@ -449,7 +561,17 @@ static const MtsInterposeEntry g_mts_interposes[] __attribute__((section("__DATA
                         static_cast<OpDeleteFn>(&::operator delete[])),
     MTS_INTERPOSE_ENTRY(static_cast<OpDeleteAlignedFn>(&mts_op_delete_aligned),
                         static_cast<OpDeleteAlignedFn>(&::operator delete)),
+    MTS_INTERPOSE_ENTRY(static_cast<OpDeleteSizedFn>(&mts_op_delete_sized),
+                        static_cast<OpDeleteSizedFn>(&::operator delete)),
+    MTS_INTERPOSE_ENTRY(static_cast<OpDeleteSizedFn>(&mts_op_delete_arr_sized),
+                        static_cast<OpDeleteSizedFn>(&::operator delete[])),
+    MTS_INTERPOSE_ENTRY(static_cast<OpDeleteSizedAlignedFn>(&mts_op_delete_sized_aligned),
+                        static_cast<OpDeleteSizedAlignedFn>(&::operator delete)),
+    MTS_INTERPOSE_ENTRY(static_cast<OpDeleteSizedAlignedFn>(&mts_op_delete_arr_sized_aligned),
+                        static_cast<OpDeleteSizedAlignedFn>(&::operator delete[])),
 };
+
+constexpr uint32_t kInterposeCount = static_cast<uint32_t>(MTS_COUNTOF(g_mts_interposes));
 
 } // namespace
 
@@ -462,24 +584,36 @@ AllocatorStatsSnapshot get_opt_allocator_stats() {
     AllocatorStatsSnapshot snap{};
     snap.enabled          = g_enabled;
     snap.installed        = g_installed;
-    snap.hooks_installed  = g_installed ? 16u : 0u;
+    snap.hooks_installed  = g_installed ? kInterposeCount : 0u;
     snap.hooks_failed     = 0u;
     snap.mimalloc_version = mi_version();
     snap.purge_delay_ms   = g_purge_delay;
 
-    for (size_t i = 0; i < kMaxAllocStatSlots; ++i) {
+    const uint32_t used_slots = std::min(g_next_stat_slot.load(std::memory_order_acquire), kMaxAllocStatSlots);
+    for (uint32_t i = 0; i < used_slots; ++i) {
         const auto& s = g_alloc_slots[i];
-        snap.mi_allocs              += s.mi_allocs;
-        snap.mi_callocs             += s.mi_callocs;
-        snap.mi_reallocs            += s.mi_reallocs;
-        snap.fallback_reallocs      += s.fallback_reallocs;
-        snap.mi_frees               += s.mi_frees;
-        snap.fallback_frees         += s.fallback_frees;
-        snap.mi_msizes              += s.mi_msizes;
-        snap.mi_aligned_allocs      += s.mi_aligned_allocs;
-        snap.mi_aligned_frees       += s.mi_aligned_frees;
-        snap.fallback_aligned_frees += s.fallback_aligned_frees;
+        snap.mi_allocs              += __atomic_load_n(&s.mi_allocs, __ATOMIC_RELAXED);
+        snap.mi_callocs             += __atomic_load_n(&s.mi_callocs, __ATOMIC_RELAXED);
+        snap.mi_reallocs            += __atomic_load_n(&s.mi_reallocs, __ATOMIC_RELAXED);
+        snap.fallback_reallocs      += __atomic_load_n(&s.fallback_reallocs, __ATOMIC_RELAXED);
+        snap.mi_frees               += __atomic_load_n(&s.mi_frees, __ATOMIC_RELAXED);
+        snap.fallback_frees         += __atomic_load_n(&s.fallback_frees, __ATOMIC_RELAXED);
+        snap.mi_msizes              += __atomic_load_n(&s.mi_msizes, __ATOMIC_RELAXED);
+        snap.mi_aligned_allocs      += __atomic_load_n(&s.mi_aligned_allocs, __ATOMIC_RELAXED);
+        snap.mi_aligned_frees       += __atomic_load_n(&s.mi_aligned_frees, __ATOMIC_RELAXED);
+        snap.fallback_aligned_frees += __atomic_load_n(&s.fallback_aligned_frees, __ATOMIC_RELAXED);
     }
+
+    snap.mi_allocs              += g_overflow_stats.mi_allocs.load(std::memory_order_relaxed);
+    snap.mi_callocs             += g_overflow_stats.mi_callocs.load(std::memory_order_relaxed);
+    snap.mi_reallocs            += g_overflow_stats.mi_reallocs.load(std::memory_order_relaxed);
+    snap.fallback_reallocs      += g_overflow_stats.fallback_reallocs.load(std::memory_order_relaxed);
+    snap.mi_frees               += g_overflow_stats.mi_frees.load(std::memory_order_relaxed);
+    snap.fallback_frees         += g_overflow_stats.fallback_frees.load(std::memory_order_relaxed);
+    snap.mi_msizes              += g_overflow_stats.mi_msizes.load(std::memory_order_relaxed);
+    snap.mi_aligned_allocs      += g_overflow_stats.mi_aligned_allocs.load(std::memory_order_relaxed);
+    snap.mi_aligned_frees       += g_overflow_stats.mi_aligned_frees.load(std::memory_order_relaxed);
+    snap.fallback_aligned_frees += g_overflow_stats.fallback_aligned_frees.load(std::memory_order_relaxed);
     return snap;
 }
 
@@ -496,13 +630,21 @@ OptModuleResult init_opt_allocator(const MtContext& ctx) {
         return res;
     }
 
-    int purge_ms = mts_env_int("MTS_ALLOCATOR_PURGE_MS", 2000);
+    char purge_buf[64] = {};
+    int purge_ms = 2000;
+    if (mts_env_get("MTS_ALLOC_PURGE_DELAY", purge_buf, sizeof(purge_buf)) && purge_buf[0] != '\0') {
+        purge_ms = mts_env_int("MTS_ALLOC_PURGE_DELAY", 2000);
+    } else if (mts_env_get("MTS_ALLOCATOR_PURGE_MS", purge_buf, sizeof(purge_buf)) && purge_buf[0] != '\0') {
+        purge_ms = mts_env_int("MTS_ALLOCATOR_PURGE_MS", 2000);
+    }
     if (purge_ms < -1) purge_ms = -1;
     if (purge_ms > 60000) purge_ms = 60000;
     g_purge_delay = static_cast<long>(purge_ms);
 
     mi_option_set(mi_option_destroy_on_exit, 0);
     mi_option_set(mi_option_purge_delay, g_purge_delay);
+
+    ensure_stat_key_initialized();
 
     if (!g_zone_reg) {
         ::malloc_zone_register(&g_mi_zone);
@@ -514,12 +656,12 @@ OptModuleResult init_opt_allocator(const MtContext& ctx) {
     g_installed = true;
 
     const int ver = mi_version();
-    alloc_logf("ALLOCATOR macOS ready: mimalloc v%d.%d.%d interpose=16 companion_zone=1 purge_delay=%ldms",
-               ver / 100, (ver % 100) / 10, ver % 10, g_purge_delay);
+    alloc_logf("ALLOCATOR macOS ready: mimalloc v%d.%d.%d interpose=%u companion_zone=1 purge_delay=%ldms",
+               ver / 100, (ver % 100) / 10, ver % 10, kInterposeCount, g_purge_delay);
 
     res.enabled   = true;
     res.installed = true;
-    res.hooks_ok  = 16u;
+    res.hooks_ok  = kInterposeCount;
     std::snprintf(res.summary, sizeof(res.summary),
                   "mimalloc v%d.%d.%d (__DATA,__interpose + companion zone, purge=%ldms)",
                   ver / 100, (ver % 100) / 10, ver % 10, g_purge_delay);

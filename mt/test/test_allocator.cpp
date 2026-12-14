@@ -8,6 +8,7 @@
 #include "hook.h"
 #include "mt_module.h"
 #include "opt_allocator.h"
+#include "pal/pal_env.h"
 
 #include <mimalloc.h>
 
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -961,6 +963,208 @@ int main() {
     // Verify clean exit sentinel works without touching arenas during teardown
     mi_option_set(mi_option_destroy_on_exit, 2);
     CHECK(mi_option_get(mi_option_destroy_on_exit) == 2, "mi_option_destroy_on_exit==2 before exit");
+
+#ifdef __APPLE__
+    // Prevent Apple Clang -O2 from eliding matched ::operator new / ::operator delete pairs.
+    auto prevent_alloc_elision = [](void* p) noexcept -> void* {
+        asm volatile("" : "+r"(p) : : "memory");
+        return p;
+    };
+
+    // A. Pre-hook system allocations (while g_alloc_active == false)
+    void* sys_s1 = prevent_alloc_elision(::operator new(64u));
+    void* sys_s2 = prevent_alloc_elision(::operator new[](128u));
+    void* sys_s3 = prevent_alloc_elision(::operator new(96u, std::align_val_t{64}));
+    void* sys_s4 = prevent_alloc_elision(::operator new[](256u, std::align_val_t{128}));
+    CHECK(sys_s1 && !mi_is_in_heap_region(sys_s1), "pre-hook ::operator new on system heap");
+    CHECK(sys_s2 && !mi_is_in_heap_region(sys_s2), "pre-hook ::operator new[] on system heap");
+    CHECK(sys_s3 && !mi_is_in_heap_region(sys_s3), "pre-hook aligned ::operator new on system heap");
+    CHECK(sys_s4 && !mi_is_in_heap_region(sys_s4), "pre-hook aligned ::operator new[] on system heap");
+
+    // B. Purge delay env precedence & interpose activation
+    mts::MtContext ctx{};
+    ctx.log_fn = &test_logf;
+    mts::mts_env_set("MTS_OPT_ALLOCATOR", "1");
+    mts::mts_env_unset("MTS_ALLOC_PURGE_DELAY");
+    mts::mts_env_set("MTS_ALLOCATOR_PURGE_MS", "1500");
+    mts::OptModuleResult r1 = mts::init_opt_allocator(ctx);
+    CHECK(r1.enabled && r1.installed && r1.hooks_ok == 20u,
+          "init_opt_allocator reports 20/20 interposes (got %u)", r1.hooks_ok);
+    CHECK(mts::get_opt_allocator_stats().purge_delay_ms == 1500L,
+          "fallback MTS_ALLOCATOR_PURGE_MS=1500 honored when MTS_ALLOC_PURGE_DELAY unset");
+
+    mts::mts_env_set("MTS_ALLOC_PURGE_DELAY", "750");
+    mts::OptModuleResult r2 = mts::init_opt_allocator(ctx);
+    CHECK(r2.installed && mts::get_opt_allocator_stats().purge_delay_ms == 750L,
+          "MTS_ALLOC_PURGE_DELAY=750 overrides MTS_ALLOCATOR_PURGE_MS");
+
+    mts::mts_env_unset("MTS_ALLOC_PURGE_DELAY");
+    mts::mts_env_unset("MTS_ALLOCATOR_PURGE_MS");
+    mts::OptModuleResult r3 = mts::init_opt_allocator(ctx);
+    CHECK(r3.installed &&
+          mts::get_opt_allocator_stats().purge_delay_ms == 2000L &&
+          mts::get_opt_allocator_stats().hooks_installed == 20u,
+          "default purge_delay_ms==2000 and hooks_installed==20");
+
+    // C. Pre-hook fallback sized deletes (all 4 overloads)
+    // Note: libc++abi's sized/unsized delete implementations delegate to unsized
+    // operator delete / free, which dyld also interposes, so fallback_* may
+    // increment by >= 1 while mi_* must remain strictly unchanged.
+    {
+        auto before = mts::get_opt_allocator_stats();
+        ::operator delete(sys_s1, 64u);
+        auto after = mts::get_opt_allocator_stats();
+        CHECK(after.fallback_frees > before.fallback_frees &&
+              after.mi_frees == before.mi_frees,
+              "sized operator delete routes pre-hook ptr to fallback (fb=%llu->%llu mi=%llu->%llu)",
+              static_cast<unsigned long long>(before.fallback_frees),
+              static_cast<unsigned long long>(after.fallback_frees),
+              static_cast<unsigned long long>(before.mi_frees),
+              static_cast<unsigned long long>(after.mi_frees));
+
+        before = after;
+        ::operator delete[](sys_s2, 128u);
+        after = mts::get_opt_allocator_stats();
+        CHECK(after.fallback_frees > before.fallback_frees &&
+              after.mi_frees == before.mi_frees,
+              "sized operator delete[] routes pre-hook ptr to fallback (fb=%llu->%llu mi=%llu->%llu)",
+              static_cast<unsigned long long>(before.fallback_frees),
+              static_cast<unsigned long long>(after.fallback_frees),
+              static_cast<unsigned long long>(before.mi_frees),
+              static_cast<unsigned long long>(after.mi_frees));
+
+        before = after;
+        ::operator delete(sys_s3, 96u, std::align_val_t{64});
+        after = mts::get_opt_allocator_stats();
+        CHECK(after.fallback_aligned_frees > before.fallback_aligned_frees &&
+              after.mi_aligned_frees == before.mi_aligned_frees,
+              "aligned sized operator delete routes pre-hook ptr to fallback (fb=%llu->%llu mi=%llu->%llu)",
+              static_cast<unsigned long long>(before.fallback_aligned_frees),
+              static_cast<unsigned long long>(after.fallback_aligned_frees),
+              static_cast<unsigned long long>(before.mi_aligned_frees),
+              static_cast<unsigned long long>(after.mi_aligned_frees));
+
+        before = after;
+        ::operator delete[](sys_s4, 256u, std::align_val_t{128});
+        after = mts::get_opt_allocator_stats();
+        CHECK(after.fallback_aligned_frees > before.fallback_aligned_frees &&
+              after.mi_aligned_frees == before.mi_aligned_frees,
+              "aligned sized operator delete[] routes pre-hook ptr to fallback (fb=%llu->%llu mi=%llu->%llu)",
+              static_cast<unsigned long long>(before.fallback_aligned_frees),
+              static_cast<unsigned long long>(after.fallback_aligned_frees),
+              static_cast<unsigned long long>(before.mi_aligned_frees),
+              static_cast<unsigned long long>(after.mi_aligned_frees));
+    }
+
+    // D. Post-hook mimalloc fast-path sized deletes (all 4 overloads)
+    {
+        void* mi_s1 = prevent_alloc_elision(::operator new(64u));
+        void* mi_s2 = prevent_alloc_elision(::operator new[](128u));
+        void* mi_s3 = prevent_alloc_elision(::operator new(96u, std::align_val_t{64}));
+        void* mi_s4 = prevent_alloc_elision(mi_malloc_aligned(256u, 128u));
+
+        CHECK(mi_s1 && mi_is_in_heap_region(mi_s1), "post-hook ::operator new in mimalloc region");
+        CHECK(mi_s2 && mi_is_in_heap_region(mi_s2), "post-hook ::operator new[] in mimalloc region");
+        CHECK(mi_s3 && (reinterpret_cast<uintptr_t>(mi_s3) & 63u) == 0u && mi_is_in_heap_region(mi_s3),
+              "post-hook aligned ::operator new in mimalloc region");
+        CHECK(mi_s4 && (reinterpret_cast<uintptr_t>(mi_s4) & 127u) == 0u && mi_is_in_heap_region(mi_s4),
+              "post-hook mi_malloc_aligned(128) in mimalloc region");
+
+        static_cast<uint8_t*>(mi_s1)[0] = 0x11u;
+        static_cast<uint8_t*>(mi_s1)[63] = 0x22u;
+        static_cast<uint8_t*>(mi_s2)[0] = 0x33u;
+        static_cast<uint8_t*>(mi_s2)[127] = 0x44u;
+        static_cast<uint8_t*>(mi_s3)[0] = 0x55u;
+        static_cast<uint8_t*>(mi_s3)[95] = 0x66u;
+        static_cast<uint8_t*>(mi_s4)[0] = 0x77u;
+        static_cast<uint8_t*>(mi_s4)[255] = 0x88u;
+
+        auto before = mts::get_opt_allocator_stats();
+        ::operator delete(mi_s1, 64u);
+        auto after = mts::get_opt_allocator_stats();
+        CHECK(after.mi_frees == before.mi_frees + 1u &&
+              after.fallback_frees == before.fallback_frees,
+              "sized operator delete routes mimalloc ptr to mi_free");
+
+        before = after;
+        ::operator delete[](mi_s2, 128u);
+        after = mts::get_opt_allocator_stats();
+        CHECK(after.mi_frees == before.mi_frees + 1u &&
+              after.fallback_frees == before.fallback_frees,
+              "sized operator delete[] routes mimalloc ptr to mi_free");
+
+        before = after;
+        ::operator delete(mi_s3, 96u, std::align_val_t{64});
+        after = mts::get_opt_allocator_stats();
+        CHECK(after.mi_aligned_frees == before.mi_aligned_frees + 1u &&
+              after.fallback_aligned_frees == before.fallback_aligned_frees,
+              "aligned sized operator delete routes mimalloc ptr to mi_free");
+
+        before = after;
+        ::operator delete[](mi_s4, 256u, std::align_val_t{128});
+        after = mts::get_opt_allocator_stats();
+        CHECK(after.mi_aligned_frees == before.mi_aligned_frees + 1u &&
+              after.fallback_aligned_frees == before.fallback_aligned_frees,
+              "aligned sized operator delete[] routes mimalloc ptr to mi_free");
+
+        // E. Nullptr safety for all 4 sized delete overloads
+        before = after;
+        ::operator delete(nullptr, 64u);
+        ::operator delete[](nullptr, 128u);
+        ::operator delete(nullptr, 96u, std::align_val_t{64});
+        ::operator delete[](nullptr, 256u, std::align_val_t{128});
+        after = mts::get_opt_allocator_stats();
+        CHECK(after.mi_frees == before.mi_frees &&
+              after.fallback_frees == before.fallback_frees &&
+              after.mi_aligned_frees == before.mi_aligned_frees &&
+              after.fallback_aligned_frees == before.fallback_aligned_frees,
+              "sized delete nullptr is a no-op");
+    }
+
+    // F. 16-thread slot-isolation & concurrent sized delete stress test
+    {
+        constexpr int kStressThreads = 16;
+        constexpr int kStressIters   = 2000;
+        const auto before = mts::get_opt_allocator_stats();
+        std::vector<std::thread> workers;
+        workers.reserve(kStressThreads);
+        for (int t = 0; t < kStressThreads; ++t) {
+            workers.emplace_back([&]() {
+                for (int i = 0; i < kStressIters; ++i) {
+                    void* p1 = prevent_alloc_elision(::operator new(64u));
+                    void* p2 = prevent_alloc_elision(::operator new[](128u));
+                    void* p3 = prevent_alloc_elision(::operator new(96u, std::align_val_t{64}));
+                    void* p4 = prevent_alloc_elision(mi_malloc_aligned(256u, 128u));
+                    static_cast<uint8_t*>(p1)[0] = 1u;
+                    static_cast<uint8_t*>(p2)[0] = 2u;
+                    static_cast<uint8_t*>(p3)[0] = 3u;
+                    static_cast<uint8_t*>(p4)[0] = 4u;
+                    ::operator delete(p1, 64u);
+                    ::operator delete[](p2, 128u);
+                    ::operator delete(p3, 96u, std::align_val_t{64});
+                    ::operator delete[](p4, 256u, std::align_val_t{128});
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        const auto after = mts::get_opt_allocator_stats();
+        const uint64_t expected = static_cast<uint64_t>(kStressThreads) * kStressIters * 2u;
+        CHECK(after.mi_frees >= before.mi_frees + expected,
+              "16-thread sized delete lost mi_frees (delta=%llu expected>=%llu)",
+              static_cast<unsigned long long>(after.mi_frees - before.mi_frees),
+              static_cast<unsigned long long>(expected));
+        CHECK(after.mi_aligned_frees == before.mi_aligned_frees + expected,
+              "16-thread aligned sized delete lost mi_aligned_frees (delta=%llu expected=%llu)",
+              static_cast<unsigned long long>(after.mi_aligned_frees - before.mi_aligned_frees),
+              static_cast<unsigned long long>(expected));
+    }
+
+    // G. Teardown & env cleanup
+    mts::shutdown_opt_allocator(true);
+    mts::mts_env_unset("MTS_OPT_ALLOCATOR");
+    CHECK(mi_option_get(mi_option_destroy_on_exit) == 2,
+          "shutdown_opt_allocator(true) preserves destroy_on_exit==2");
+#endif // __APPLE__
 #endif
 
     if (g_failures == 0) {

@@ -313,6 +313,16 @@ HookStatus relocate_one_insn(uint32_t insn, uintptr_t pc, uint8_t*& out, uint8_t
     return HookStatus::Ok;
 }
 
+inline void store_code_bytes(uintptr_t addr, const void* bytes, size_t len) noexcept {
+    if (len == 4u && (addr & 3u) == 0u) {
+        uint32_t insn = 0;
+        std::memcpy(&insn, bytes, sizeof(insn));
+        __atomic_store_n(reinterpret_cast<uint32_t*>(addr), insn, __ATOMIC_RELEASE);
+    } else {
+        std::memcpy(reinterpret_cast<void*>(addr), bytes, len);
+    }
+}
+
 // Write code bytes into target address range.
 // Handles MAP_JIT pages (prot==RWX) via JitWriteGuard and __TEXT pages (prot==RX)
 // via 16 KiB-aligned mach_vm_protect(RW|COPY -> RX) + sys_icache_invalidate.
@@ -328,7 +338,7 @@ bool write_code_bytes(uintptr_t addr, const void* bytes, size_t len) noexcept {
     if (g_jit_slab && addr >= reinterpret_cast<uintptr_t>(g_jit_slab) &&
         end_addr <= reinterpret_cast<uintptr_t>(g_jit_slab) + g_jit_size) {
         JitWriteGuard jw;
-        std::memcpy(reinterpret_cast<void*>(addr), bytes, len);
+        store_code_bytes(addr, bytes, len);
         mts_icache_invalidate(reinterpret_cast<void*>(addr), len);
         return true;
     }
@@ -347,7 +357,7 @@ bool write_code_bytes(uintptr_t addr, const void* bytes, size_t len) noexcept {
     if (rkr == KERN_SUCCESS &&
         (rinfo.protection & (VM_PROT_WRITE | VM_PROT_EXECUTE)) == (VM_PROT_WRITE | VM_PROT_EXECUTE)) {
         JitWriteGuard jw;
-        std::memcpy(reinterpret_cast<void*>(addr), bytes, len);
+        store_code_bytes(addr, bytes, len);
         mts_icache_invalidate(reinterpret_cast<void*>(addr), len);
         return true;
     }
@@ -368,7 +378,7 @@ bool write_code_bytes(uintptr_t addr, const void* bytes, size_t len) noexcept {
         return false;
     }
 
-    std::memcpy(reinterpret_cast<void*>(addr), bytes, len);
+    store_code_bytes(addr, bytes, len);
 
     kern_return_t kr2 = mach_vm_protect(
         mach_task_self(),

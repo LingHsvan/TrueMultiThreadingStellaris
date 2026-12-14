@@ -17,7 +17,7 @@
 - `hw.pagesize`: `16384` 字节（16 KiB）
 
 ### 1.2 本地 Steam `stellaris.app` Mach-O 盘点
-- **路径**：`/Users/linghsvan/Library/Application Support/Steam/steamapps/common/Stellaris/stellaris.app/Contents/MacOS/stellaris`
+- **路径**：`~/Library/Application Support/Steam/steamapps/common/Stellaris/stellaris.app/Contents/MacOS/stellaris`
 - **原始备份**：同目录 `stellaris.orig`，SHA-256 = `c621723d9c8e0c1cd153319208d30a9dfbb9e63675be86f9d0ae7debeaa7fe1b`
 - **游戏版本**（`launcher-settings.json`）：**Cygnus v4.5.2 (9776)**
 - **Mach-O 形态**：Universal Binary (`x86_64` + `arm64`)，`arm64` 切片未完全剥离符号表（`nm -arch arm64` 共 `341,307` 条符号）

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <mutex>
 
 namespace {
@@ -37,28 +38,57 @@ void dylib_logf(const char* fmt, ...) {
 }
 
 void open_log_file() {
+    Dl_info dli{};
+    const bool has_dli =
+        (::dladdr(reinterpret_cast<const void*>(&open_log_file), &dli) != 0 && dli.dli_fname != nullptr);
+    const char* dylib_slash = has_dli ? std::strrchr(dli.dli_fname, '/') : nullptr;
+
     char env_path[780] = {};
-    if (mts::mts_env_get("MTS_LOG_PATH", env_path, sizeof(env_path)) && env_path[0] != '\0') {
+    const bool has_env_log =
+        (mts::mts_env_get("MTS_MT_LOG", env_path, sizeof(env_path)) && env_path[0] != '\0') ||
+        (mts::mts_env_get("MTS_LOG_PATH", env_path, sizeof(env_path)) && env_path[0] != '\0');
+    if (has_env_log) {
         g_log_fp = std::fopen(env_path, "w");
         if (g_log_fp) return;
-    }
-
-    Dl_info dli{};
-    if (::dladdr(reinterpret_cast<const void*>(&open_log_file), &dli) != 0 && dli.dli_fname) {
-        const char* slash = std::strrchr(dli.dli_fname, '/');
-        if (slash) {
-            char local_log[780] = {};
-            const size_t dir_len = static_cast<size_t>(slash - dli.dli_fname);
-            if (dir_len + sizeof("/stellaris_mt.log") < sizeof(local_log)) {
-                std::memcpy(local_log, dli.dli_fname, dir_len);
-                std::snprintf(local_log + dir_len, sizeof(local_log) - dir_len, "/stellaris_mt.log");
-                g_log_fp = std::fopen(local_log, "w");
+        if (env_path[0] != '/' && dylib_slash) {
+            char rel_log[780] = {};
+            const size_t dir_len = static_cast<size_t>(dylib_slash - dli.dli_fname);
+            if (dir_len + 1u + std::strlen(env_path) < sizeof(rel_log)) {
+                std::memcpy(rel_log, dli.dli_fname, dir_len);
+                std::snprintf(rel_log + dir_len, sizeof(rel_log) - dir_len, "/%s", env_path);
+                g_log_fp = std::fopen(rel_log, "w");
                 if (g_log_fp) return;
             }
         }
     }
 
+    if (dylib_slash) {
+        char local_log[780] = {};
+        const size_t dir_len = static_cast<size_t>(dylib_slash - dli.dli_fname);
+        if (dir_len + sizeof("/stellaris_mt.log") < sizeof(local_log)) {
+            std::memcpy(local_log, dli.dli_fname, dir_len);
+            std::snprintf(local_log + dir_len, sizeof(local_log) - dir_len, "/stellaris_mt.log");
+            g_log_fp = std::fopen(local_log, "w");
+            if (g_log_fp) return;
+        }
+    }
+
     g_log_fp = std::fopen("/tmp/stellaris_mt.log", "w");
+}
+
+uintptr_t find_main_executable_base() noexcept {
+    const uint32_t count = ::_dyld_image_count();
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct mach_header* hdr = ::_dyld_get_image_header(i);
+        if (!hdr) continue;
+        if (hdr->magic == MH_MAGIC_64) {
+            const auto* hdr64 = reinterpret_cast<const struct mach_header_64*>(hdr);
+            if (hdr64->filetype == MH_EXECUTE) {
+                return reinterpret_cast<uintptr_t>(hdr64);
+            }
+        }
+    }
+    return 0u;
 }
 
 void format_uuid_hex(const uint8_t uuid[16], char out[37]) {
@@ -73,19 +103,26 @@ void format_uuid_hex(const uint8_t uuid[16], char out[37]) {
 
 __attribute__((constructor(65535)))
 void mts_dylib_init() {
+    // Load companion stellaris_mt.ini first (process env vars always win)
+    // so MTS_MT_LOG / MTS_LOG_PATH from INI can take effect on log creation.
+    const mts::IniLoadResult ini = mts::config_load_ini_for_module(
+        reinterpret_cast<MtsModuleHandle>(reinterpret_cast<uintptr_t>(&mts_dylib_init)));
+
     open_log_file();
     mts::mts_set_hook_logger(&dylib_logf);
 
-    const uintptr_t exe_base = reinterpret_cast<uintptr_t>(::_dyld_get_image_header(0));
+    const uintptr_t exe_base = find_main_executable_base();
     dylib_logf("=== libstellaris_mt.dylib (macOS ARM64) initializing | exe_base=0x%llx ===",
                static_cast<unsigned long long>(exe_base));
 
-    // Load companion stellaris_mt.ini (process env vars always win)
-    const mts::IniLoadResult ini = mts::config_load_ini_for_module(
-        reinterpret_cast<MtsModuleHandle>(reinterpret_cast<uintptr_t>(&mts_dylib_init)));
     if (ini.found) {
         dylib_logf("INI loaded: %s (applied=%u skipped_env=%u)",
                    ini.ini_path_utf8, ini.keys_loaded, ini.keys_skipped_env);
+    }
+
+    if (exe_base == 0u) {
+        dylib_logf("Main MH_EXECUTE image not found -> safe pass-through (0 hooks installed)");
+        return;
     }
 
     // Strict Mach-O target detection gate before touching __TEXT or allocating MAP_JIT

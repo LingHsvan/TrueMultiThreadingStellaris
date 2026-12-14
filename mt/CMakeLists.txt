@@ -88,14 +88,33 @@ mts_add_kernel_test(test_s4_ai      test/test_s4_ai.cpp)
 mts_add_kernel_test(test_s5_daily   test/test_s5_daily.cpp)
 mts_add_kernel_test(test_s6_render  test/test_s6_render.cpp)
 
-add_executable(test_allocator test/test_allocator.cpp)
-target_include_directories(test_allocator PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/test
-)
-target_link_libraries(test_allocator PRIVATE stellaris_mimalloc stellaris_mt_pal)
-target_compile_options(test_allocator PRIVATE -O2 -Wall -Wextra -Wno-unused-function -Wno-missing-field-initializers)
-add_test(NAME test_allocator COMMAND test_allocator)
+if(APPLE)
+    add_library(test_allocator_interpose SHARED src/opt_allocator_macos.cpp)
+    target_include_directories(test_allocator_interpose
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+        PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mimalloc/include
+    )
+    target_link_libraries(test_allocator_interpose PRIVATE stellaris_mimalloc stellaris_mt_pal)
+    target_compile_options(test_allocator_interpose PRIVATE -O2 -Wall -Wextra -Wno-missing-field-initializers)
+
+    add_executable(test_allocator test/test_allocator.cpp)
+    target_include_directories(test_allocator PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/test
+    )
+    target_link_libraries(test_allocator PRIVATE test_allocator_interpose stellaris_mt_pal)
+    target_compile_options(test_allocator PRIVATE -O2 -Wall -Wextra -Wno-unused-function -Wno-missing-field-initializers)
+    add_test(NAME test_allocator COMMAND test_allocator)
+else()
+    add_executable(test_allocator test/test_allocator.cpp)
+    target_include_directories(test_allocator PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/test
+    )
+    target_link_libraries(test_allocator PRIVATE stellaris_mimalloc stellaris_mt_pal)
+    target_compile_options(test_allocator PRIVATE -O2 -Wall -Wextra -Wno-unused-function -Wno-missing-field-initializers)
+    add_test(NAME test_allocator COMMAND test_allocator)
+endif()
 
 # ============================================================================
 # Phase 2 ARM64 Hook Engine & Target Detect Tests

@@ -312,12 +312,14 @@ int main() {
 #include "../src/target_detect.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mach-o/dyld.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <mach/machine.h>
+#include <string>
 #include <vector>
 
 static int g_failures = 0;
@@ -419,9 +421,17 @@ int main() {
           "detect_stellaris_target rejects missing BuildHyperlaneDistances signature");
 
     // 6. On-disk Steam stellaris.orig verification (arm64 FAT slice) if installed locally
-    const char* steam_orig =
-        "/Users/linghsvan/Library/Application Support/Steam/steamapps/common/Stellaris/stellaris.app/Contents/MacOS/stellaris.orig";
-    std::ifstream sf(steam_orig, std::ios::binary);
+    std::string steam_orig;
+    if (const char* env_bin = std::getenv("MTS_TEST_STELLARIS_BIN"); env_bin && env_bin[0] != '\0') {
+        steam_orig = env_bin;
+    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        steam_orig = std::string(home) +
+            "/Library/Application Support/Steam/steamapps/common/Stellaris/stellaris.app/Contents/MacOS/stellaris.orig";
+    }
+    std::ifstream sf;
+    if (!steam_orig.empty()) {
+        sf.open(steam_orig, std::ios::binary);
+    }
     if (!sf) {
         std::printf("  [SKIP] stellaris.orig not found on disk\n");
     } else {

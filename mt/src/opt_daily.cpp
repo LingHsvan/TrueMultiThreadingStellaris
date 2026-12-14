@@ -476,49 +476,7 @@ inline uint32_t count_bits64(uint64_t v) noexcept {
 // ============================================================================
 // D1: Sector Hop-Distance O(1) Reject + Generation-Stamped BFS
 // ============================================================================
-struct SectorBfsTlsScratch {
-    std::vector<uint32_t> visit_gen;
-    uint32_t              cur_gen = 0;
-
-    struct QueueItem {
-        const void* sys;
-        uint16_t    dist;
-    };
-    std::vector<QueueItem> queue;
-
-    void prepare(int32_t num_systems) {
-        const size_t need = static_cast<size_t>(num_systems);
-        if (visit_gen.size() < need) {
-            visit_gen.assign(need, 0u);
-            cur_gen = 1u;
-        } else {
-            ++cur_gen;
-            if (cur_gen == 0u) {
-                std::fill(visit_gen.begin(), visit_gen.end(), 0u);
-                cur_gen = 1u;
-            }
-        }
-        queue.clear();
-        if (queue.capacity() < 256u) {
-            queue.reserve(256u);
-        }
-    }
-};
-
-thread_local SectorBfsTlsScratch t_sector_bfs;
-
-inline bool system_passes_sector_pred(
-    const uint8_t* sys,
-    uint32_t       country_id,
-    uint32_t       allowed_sector_id,
-    bool           allow_unassigned) noexcept
-{
-    const uint32_t owner = *reinterpret_cast<const uint32_t*>(sys + daily_rva::kGalObjOwnerHandleOff);
-    if (owner != country_id) return false;
-    const uint32_t sec = *reinterpret_cast<const uint32_t*>(sys + daily_rva::kGalObjSectorOff);
-    if (sec == allowed_sector_id) return true;
-    return allow_unassigned && (sec == 0xFFFFFFFFu);
-}
+// SectorBfsTlsScratch, t_sector_bfs, and system_passes_sector_pred are shared via kernels/daily_kernel.inl
 
 template <bool AllowUnassigned>
 uint16_t __fastcall detour_sector_hop(
@@ -745,17 +703,7 @@ void __fastcall detour_ship_post_flush(void* arr) {
 // ============================================================================
 // D3: AVX2 Dual-ID & Single-ID Modifier Scans + Hull-Regen Early-Out
 // ============================================================================
-inline int64_t clamp_mod_val(int64_t val, int32_t mod_id, const uint8_t* mod_defs_base) noexcept {
-    if (mod_defs_base && mod_id >= 0) {
-        const uint32_t flags = *reinterpret_cast<const uint32_t*>(
-            mod_defs_base + static_cast<size_t>(mod_id) * daily_rva::kModDefStride + daily_rva::kModDefFlagsOff);
-        if ((flags >> 5) & 1u) {
-            if (val < 0) return 0;
-            if (val > daily_rva::kFixedPointOne) return daily_rva::kFixedPointOne;
-        }
-    }
-    return val;
-}
+// clamp_mod_val is shared via kernels/daily_kernel.inl
 
 int64_t* __fastcall detour_mod_dual(void* ship_size, int64_t* out_val, const void* mod, int32_t mod_id) {
     ++get_daily_thread_stats()->mod_dual_calls;
@@ -1518,23 +1466,12 @@ void __fastcall detour_focus_daily(void* focus_mgr) {
     g_daily.orig_focus_daily(focus_mgr);
 }
 
+} // namespace
+
+// ============================================================================
 // Pure Core Exported Implementations (shared with macOS)
 // ============================================================================
-} // namespace
-
 #include "kernels/daily_kernel.inl"
-
-namespace {
-// Reopen anonymous namespace? No, daily_kernel.inl is at mts scope.
-// Provide clean forwarding aliases inside opt_daily.cpp if anonymous code calls them:
-inline bool system_passes_sector_pred(
-    const uint8_t* sys, uint32_t country_id, uint32_t allowed_sector_id, bool allow_unassigned) noexcept {
-    return detail_daily::system_passes_sector_pred(sys, country_id, allowed_sector_id, allow_unassigned);
-}
-inline int64_t clamp_mod_val(int64_t val, int32_t mod_id, const uint8_t* mod_defs_base) noexcept {
-    return detail_daily::clamp_mod_val(val, mod_id, mod_defs_base);
-}
-} // namespace
 
 bool run_daily_worker_pool_selftest(uint32_t num_threads, uint32_t num_batches, uint32_t items_per_batch) {
     DailyWorkerPool test_pool;
