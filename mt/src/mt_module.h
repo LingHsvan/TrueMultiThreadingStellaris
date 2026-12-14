@@ -36,6 +36,16 @@ struct OptModuleResult {
 // can link directly against hook.cpp without pulling in dllmain/probe).
 // ============================================================================
 
+struct HookTxMark {
+    size_t detour_mark     = 0;
+    size_t code_patch_mark = 0;
+};
+
+// Check whether [addr, addr + len) is fully committed, readable (not PAGE_NOACCESS / PAGE_GUARD) across VirtualQuery regions.
+bool   mts_is_readable_range(uintptr_t addr, size_t len) noexcept;
+// Return how many leading bytes in [addr, addr + max_len) are continuously committed & readable.
+size_t mts_readable_prefix_bytes(uintptr_t addr, size_t max_len) noexcept;
+
 // Configure optional logger used by mts_install_detour / mts_apply_code_patch.
 void mts_set_hook_logger(MtLogFn log_fn);
 
@@ -65,6 +75,12 @@ void* mts_alloc_near_exec(uintptr_t near_addr, size_t size);
 
 // Query whether `target` has already been detoured via mts_install_detour.
 bool mts_is_target_detoured(uintptr_t target);
+
+// Uninstall a single managed detour at `target` (installed via mts_install_detour), restoring original bytes.
+bool       mts_uninstall_detour(uintptr_t target) noexcept;
+// Capture current managed detour/code-patch watermarks and roll back everything installed after `mark` in reverse LIFO order.
+HookTxMark mts_hook_tx_begin() noexcept;
+void       mts_hook_tx_rollback(HookTxMark mark) noexcept;
 
 // Restore all detours and code patches installed via mts_install_detour / mts_apply_code_patch.
 // Only call on dynamic unload (never during ExitProcess).

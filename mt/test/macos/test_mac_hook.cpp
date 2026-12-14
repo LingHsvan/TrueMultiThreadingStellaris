@@ -647,6 +647,105 @@ static void test_cross_page_boundary_patch() {
     mach_vm_deallocate(mach_task_self(), two_pages, 2 * kApplePageSize);
 }
 
+static void test_hook_tx_rollback_and_context_compat() {
+    using namespace mts::mac;
+
+    // Verify 5-field legacy aggregate init keeps `uninstall_hook == nullptr` and explicit assignment works.
+    MacContext legacy_ctx{0, {}, nullptr, &mac_install_detour, &mac_apply_patch};
+    TEST_CHECK(legacy_ctx.uninstall_hook == nullptr, "legacy 5-field MacContext aggregate init must default uninstall_hook to nullptr");
+    MacContext full_ctx{0, {}, nullptr, &mac_install_detour, &mac_apply_patch, &mac_uninstall_hook};
+    TEST_CHECK(full_ctx.uninstall_hook == &mac_uninstall_hook, "6-field MacContext aggregate init must set uninstall_hook");
+
+    // Pre-TX baseline detour on `asm_fn_adrp_magic` (must survive TX rollback!)
+    uint8_t sig_adrp[12] = {}, sig_adr[12] = {}, sig_cbz[12] = {};
+    read_sig12(reinterpret_cast<const void*>(&asm_fn_adrp_magic), sig_adrp);
+    read_sig12(reinterpret_cast<const void*>(&asm_fn_adr_const),  sig_adr);
+    read_sig12(reinterpret_cast<const void*>(&asm_fn_cbz),        sig_cbz);
+
+    g_orig_adrp = nullptr;
+    TEST_CHECK(mac_install_detour("tx_pre_adrp",
+                                  reinterpret_cast<uintptr_t>(&asm_fn_adrp_magic),
+                                  sig_adrp,
+                                  reinterpret_cast<void*>(&detour_adrp),
+                                  reinterpret_cast<void**>(&g_orig_adrp)),
+               "pre-TX detour on asm_fn_adrp_magic failed");
+
+    mach_vm_address_t patch_page = 0;
+    const kern_return_t kr = mach_vm_allocate(mach_task_self(), &patch_page, kApplePageSize, VM_FLAGS_ANYWHERE);
+    TEST_CHECK(kr == KERN_SUCCESS && patch_page != 0, "failed to allocate 16 KiB RX test page for TX patch");
+    if (kr != KERN_SUCCESS || patch_page == 0) {
+        mac_uninstall_all_hooks();
+        return;
+    }
+
+    const uint8_t orig_patch[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    const uint8_t new_patch[8]  = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02};
+    std::memcpy(reinterpret_cast<void*>(patch_page), orig_patch, sizeof(orig_patch));
+    TEST_CHECK(mach_vm_protect(mach_task_self(), patch_page, kApplePageSize, FALSE,
+                               VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS,
+               "mach_vm_protect RX on TX patch page failed");
+
+    const MacHookTxMark mark = mac_hook_tx_begin();
+    TEST_CHECK(mark.detour_mark == 1 && mark.patch_mark == 0,
+               "expected TX mark (1, 0), got (%u, %u)", mark.detour_mark, mark.patch_mark);
+
+    g_orig_adr = nullptr;
+    g_orig_cbz = nullptr;
+    TEST_CHECK(mac_install_detour("tx_adr",
+                                  reinterpret_cast<uintptr_t>(&asm_fn_adr_const),
+                                  sig_adr,
+                                  reinterpret_cast<void*>(&detour_adr),
+                                  reinterpret_cast<void**>(&g_orig_adr)) &&
+               mac_apply_patch("tx_patch",
+                               static_cast<uintptr_t>(patch_page),
+                               orig_patch,
+                               new_patch,
+                               sizeof(new_patch)) &&
+               mac_install_detour("tx_cbz",
+                                  reinterpret_cast<uintptr_t>(&asm_fn_cbz),
+                                  sig_cbz,
+                                  reinterpret_cast<void*>(&detour_cbz),
+                                  reinterpret_cast<void**>(&g_orig_cbz)),
+               "installing mixed detours and patch inside TX failed");
+
+    TEST_CHECK(asm_fn_adr_const(0x00ULL) == (0xCAFEBABE12345678ULL ^ 0xFFULL) &&
+               asm_fn_cbz(0) == 10999 &&
+               std::memcmp(reinterpret_cast<const void*>(patch_page), new_patch, sizeof(new_patch)) == 0,
+               "mixed TX detours/patch did not take effect");
+
+    // Roll back only hooks/patches installed after `mark`
+    mac_hook_tx_rollback(mark);
+
+    const MacHookStats post_rb = mac_hook_get_stats();
+    TEST_CHECK(post_rb.detours_active == 1 && post_rb.patches_active == 0,
+               "expected 1 active detour and 0 patches after TX rollback, got (%u, %u)",
+               post_rb.detours_active, post_rb.patches_active);
+    TEST_CHECK(std::memcmp(reinterpret_cast<const void*>(&asm_fn_adr_const), sig_adr, 12) == 0 &&
+               std::memcmp(reinterpret_cast<const void*>(&asm_fn_cbz), sig_cbz, 12) == 0 &&
+               std::memcmp(reinterpret_cast<const void*>(patch_page), orig_patch, sizeof(orig_patch)) == 0,
+               "original bytes not restored by mac_hook_tx_rollback");
+    TEST_CHECK(asm_fn_adr_const(0xFFULL) == (0xCAFEBABE12345678ULL ^ 0xFFULL) &&
+               asm_fn_cbz(0) == 999 &&
+               asm_fn_adrp_magic(5) == 0x112233445566778EULL,
+               "post-rollback execution mismatch (rolled-back or pre-TX hook broken)");
+
+    // Verify rolled-back targets can be re-installed cleanly and uninstalled via `full_ctx.uninstall_hook`
+    g_orig_cbz = nullptr;
+    TEST_CHECK(mac_install_detour("tx_cbz_reinstall",
+                                  reinterpret_cast<uintptr_t>(&asm_fn_cbz),
+                                  sig_cbz,
+                                  reinterpret_cast<void*>(&detour_cbz),
+                                  reinterpret_cast<void**>(&g_orig_cbz)) &&
+               asm_fn_cbz(0) == 10999,
+               "re-installing rolled-back detour failed");
+    TEST_CHECK(full_ctx.uninstall_hook(reinterpret_cast<uintptr_t>(&asm_fn_cbz)) &&
+               asm_fn_cbz(0) == 999,
+               "MacContext::uninstall_hook failed to restore detour");
+
+    mac_uninstall_all_hooks();
+    mach_vm_deallocate(mach_task_self(), patch_page, kApplePageSize);
+}
+
 static void test_macho_uuid_gate() {
     using namespace mts::mac;
 
@@ -828,6 +927,7 @@ int main() {
     std::printf("=== Running Stage M1A macOS arm64 Core & W^X Multi-Hook Suite ===\n");
     test_same_page_multihook_and_relocator();
     test_cross_page_boundary_patch();
+    test_hook_tx_rollback_and_context_compat();
     test_macho_uuid_gate();
     test_topology_and_timer();
     test_ini_env_var_wins_and_logger();

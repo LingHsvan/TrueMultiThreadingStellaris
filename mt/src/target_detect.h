@@ -19,11 +19,15 @@ struct TargetBuildInfo {
 
 namespace target_const {
 
-inline constexpr uint32_t kV314TimeDateStamp   = 0x67e6baf7u;
+inline constexpr uint32_t kV314TimeDateStamp   = 0x67E6BAF7u;
 inline constexpr uint32_t kV314SizeOfImage     = 0x03011000u;
 inline constexpr uint32_t kV314AdvanceTickRva  = 0x00165e10u;
+inline constexpr uint8_t  kV314AdvanceTickSig[12] = {
+    0x48, 0x89, 0x5c, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55
+};
 
-inline constexpr uint32_t kV462MinSizeOfImage  = 0x03500000u; // > 0x03500000u for v4.6.2
+inline constexpr uint32_t kV462TimeDateStamp   = 0x6B12A621u;
+inline constexpr uint32_t kV462SizeOfImage     = 0x03A68000u;
 inline constexpr uint32_t kV462AdvanceTickRva  = 0x002ee290u;
 inline constexpr uint8_t  kV462AdvanceTickSig[12] = {
     0x48, 0x89, 0x5c, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55

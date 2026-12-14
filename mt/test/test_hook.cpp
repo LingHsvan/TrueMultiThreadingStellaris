@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <emmintrin.h>
@@ -97,12 +98,52 @@ __declspec(noinline) uint64_t fn_detour_target(uint64_t a, uint64_t b) {
     return r;
 }
 
+__declspec(noinline) uint64_t fn_tx_base_target(uint64_t x) {
+    volatile uint64_t r = x * 3ULL + 1ULL;
+    g_sink = r;
+    return r;
+}
+
+__declspec(noinline) uint64_t fn_tx_target_a(uint64_t x) {
+    volatile uint64_t r = x * 5ULL + 2ULL;
+    g_sink = r;
+    return r;
+}
+
+__declspec(noinline) uint64_t fn_tx_target_b(uint64_t x) {
+    volatile uint64_t r = x * 11ULL + 4ULL;
+    g_sink = r;
+    return r;
+}
+
 #pragma optimize("", on)
 
 using DetourTargetFn = uint64_t(*)(uint64_t, uint64_t);
 static DetourTargetFn g_orig_detour_target = nullptr;
 static uint64_t hk_detour_target(uint64_t a, uint64_t b) {
     return g_orig_detour_target(a, b) + 1000ULL;
+}
+
+static DetourTargetFn g_orig_page_tail_stub = nullptr;
+static uint64_t hk_page_tail_stub(uint64_t a, uint64_t b) {
+    return g_orig_page_tail_stub(a, b) + 1000ULL;
+}
+
+using TxUnaryFn = uint64_t(*)(uint64_t);
+static TxUnaryFn g_orig_tx_base = nullptr;
+static TxUnaryFn g_orig_tx_a    = nullptr;
+static TxUnaryFn g_orig_tx_b    = nullptr;
+
+static uint64_t hk_tx_base(uint64_t x) { return g_orig_tx_base(x) + 100ULL; }
+static uint64_t hk_tx_a(uint64_t x)    { return g_orig_tx_a(x) + 200ULL; }
+static uint64_t hk_tx_b(uint64_t x)    { return g_orig_tx_b(x) + 300ULL; }
+
+static char g_last_hook_log[512] = {};
+static void capture_hook_logf(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(g_last_hook_log, sizeof(g_last_hook_log), fmt, ap);
+    va_end(ap);
 }
 
 static void fake_opt_modules_json(char* buf, size_t cap, size_t* pos) {
@@ -513,6 +554,316 @@ int main() {
               mts::mts_cap_helper_pool_threads(2u) == 2u,
               "MTS_LOW_MEM_MODE=1 caps default helper pool threads at <= 4");
         SetEnvironmentVariableW(L"MTS_LOW_MEM_MODE", nullptr);
+    }
+
+    // P0: VirtualQuery readability guard (MEM_RESERVE / PAGE_NOACCESS / PAGE_GUARD),
+    //     two-page 4 KiB boundary tail stub & half-instruction safety, and HookTxMark LIFO rollback
+    {
+        CHECK(std::strcmp(mts::hook_status_str(mts::HookStatus::UnmappedTarget), "unmapped_target") == 0,
+              "P0 HookStatus::UnmappedTarget string mapping == 'unmapped_target'");
+        CHECK(!mts::mts_is_readable_range(0, 12) && mts::mts_readable_prefix_bytes(0, 12) == 0,
+              "P0 mts_is_readable_range / mts_readable_prefix_bytes reject nullptr cleanly");
+
+        // 1. Uncommitted MEM_RESERVE page + committed PAGE_NOACCESS page + PAGE_GUARD page
+        void* rsv_region = VirtualAlloc(nullptr, 0x3000, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(rsv_region != nullptr, "P0 VirtualAlloc MEM_RESERVE 3-page test arena");
+        if (rsv_region) {
+            auto* rsv_base = static_cast<uint8_t*>(rsv_region);
+            const uintptr_t unmapped_va = reinterpret_cast<uintptr_t>(rsv_base); // Page 0: MEM_RESERVE
+            void* noaccess_page = VirtualAlloc(rsv_base + 0x1000, 0x1000, MEM_COMMIT, PAGE_NOACCESS);
+            void* guard_page    = VirtualAlloc(rsv_base + 0x2000, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+            CHECK(noaccess_page != nullptr && guard_page != nullptr,
+                  "P0 commit PAGE_NOACCESS and PAGE_GUARD test pages");
+
+            if (guard_page) {
+                std::memset(guard_page, 0x90, 64);
+                DWORD old_p = 0;
+                CHECK(VirtualProtect(guard_page, 0x1000, PAGE_EXECUTE_READWRITE | PAGE_GUARD, &old_p) != 0,
+                      "P0 arm PAGE_GUARD on committed executable page");
+            }
+
+            const uint8_t dummy_sig[12]   = {0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90};
+            const uint8_t dummy_patch[6]  = {0xB8, 1, 0, 0, 0, 0xC3};
+
+            const uintptr_t bad_targets[3] = {
+                unmapped_va,
+                reinterpret_cast<uintptr_t>(rsv_base + 0x1000),
+                reinterpret_cast<uintptr_t>(rsv_base + 0x2000)
+            };
+            const char* bad_labels[3] = {"MEM_RESERVE", "PAGE_NOACCESS", "PAGE_GUARD"};
+
+            mts::mts_set_hook_logger(&capture_hook_logf);
+            for (int k = 0; k < 3; ++k) {
+                const uintptr_t va = bad_targets[k];
+                CHECK(!mts::mts_is_readable_range(va, 12) && mts::mts_readable_prefix_bytes(va, 12) == 0,
+                      "P0 readability helpers reject unreadable target page");
+
+                mts::HookRecord rec_nosig{};
+                mts::HookStatus st_nosig = mts::hook_install_raw(
+                    va, reinterpret_cast<uintptr_t>(&hk_detour_target), nullptr, 0, &rec_nosig);
+                mts::HookRecord rec_sig{};
+                mts::HookStatus st_sig = mts::hook_install_raw(
+                    va, reinterpret_cast<uintptr_t>(&hk_detour_target), dummy_sig, sizeof(dummy_sig), &rec_sig);
+                CHECK(st_nosig == mts::HookStatus::UnmappedTarget &&
+                      st_sig   == mts::HookStatus::UnmappedTarget,
+                      "P0 hook_install_raw returns UnmappedTarget on MEM_RESERVE/PAGE_NOACCESS/PAGE_GUARD");
+
+                void* out_tramp = nullptr;
+                g_last_hook_log[0] = '\0';
+                const bool det_ok = mts::mts_install_detour(
+                    bad_labels[k], va, reinterpret_cast<void*>(&hk_detour_target),
+                    &out_tramp, dummy_sig, sizeof(dummy_sig));
+                CHECK(!det_ok && std::strstr(g_last_hook_log, "reason=unmapped_target") != nullptr,
+                      "P0 mts_install_detour safely fails with reason=unmapped_target");
+
+                g_last_hook_log[0] = '\0';
+                const bool pat_ok = mts::mts_apply_code_patch(
+                    bad_labels[k], va, dummy_patch, dummy_patch, sizeof(dummy_patch));
+                CHECK(!pat_ok && std::strstr(g_last_hook_log, "reason=unmapped_target") != nullptr,
+                      "P0 mts_apply_code_patch safely fails with reason=unmapped_target");
+            }
+            mts::mts_set_hook_logger(&mts::probe_logf);
+
+            // Confirm PAGE_GUARD bit was NEVER tripped/consumed by our failed hook/patch calls!
+            MEMORY_BASIC_INFORMATION guard_mbi{};
+            CHECK(VirtualQuery(guard_page, &guard_mbi, sizeof(guard_mbi)) != 0 &&
+                  (guard_mbi.Protect & PAGE_GUARD) != 0,
+                  "P0 PAGE_GUARD remained intact (zero unauthorized memory reads)");
+
+            VirtualFree(rsv_region, 0, MEM_RELEASE);
+        }
+
+        // 2. Two adjacent 4 KiB pages: page 0 PAGE_EXECUTE_READWRITE, page 1 MEM_RESERVE / PAGE_NOACCESS
+        //    Reserve 64 KiB so page 1 [base+0x1000, base+0x2000) is guaranteed MEM_RESERVE & untouched by near-slab alloc.
+        void* two_page_arena = VirtualAlloc(nullptr, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(two_page_arena != nullptr, "P0 VirtualAlloc 64 KiB arena for 2-page tail boundary test");
+        if (two_page_arena) {
+            auto* page0 = static_cast<uint8_t*>(
+                VirtualAlloc(two_page_arena, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+            CHECK(page0 != nullptr, "P0 commit page 0 (4 KiB RWX) adjacent to unmapped page 1");
+            if (page0) {
+                std::memset(page0, 0xCC, 0x1000);
+                uint8_t* const page0_end = page0 + 0x1000;
+
+                // Case (2a): Complete 12-byte function right at `page0_end - 12`:
+                //   48 8D 04 11   lea rax, [rcx + rdx]  (4B)
+                //   48 83 C0 07   add rax, 7            (4B) -> 8B stolen, zero short branches, zero ret
+                //   C3            ret                   (1B)
+                //   90 90 90      nop * 3               (3B) -> exact 12B ending at page0_end!
+                const uint8_t kTail12Stub[12] = {
+                    0x48, 0x8D, 0x04, 0x11,
+                    0x48, 0x83, 0xC0, 0x07,
+                    0xC3, 0x90, 0x90, 0x90
+                };
+                uint8_t* const stub12_ptr = page0_end - 12;
+                const uintptr_t stub12_va = reinterpret_cast<uintptr_t>(stub12_ptr);
+                std::memcpy(stub12_ptr, kTail12Stub, sizeof(kTail12Stub));
+                FlushInstructionCache(GetCurrentProcess(), stub12_ptr, sizeof(kTail12Stub));
+
+                CHECK(mts::mts_readable_prefix_bytes(stub12_va, 32) == 12 &&
+                      mts::mts_is_readable_range(stub12_va, 12) &&
+                      !mts::mts_is_readable_range(stub12_va, 13),
+                      "P0 page0_end - 12 reports exact 12 readable prefix bytes before unmapped page 1");
+
+                auto tail_fn = reinterpret_cast<DetourTargetFn>(stub12_ptr);
+                CHECK(tail_fn(10, 20) == 37ULL, "P0 page0_end - 12 stub baseline execution returns 37");
+
+                g_orig_page_tail_stub = nullptr;
+                const bool tail_hook_ok = mts::mts_install_detour(
+                    "page0_tail_12b",
+                    stub12_va,
+                    reinterpret_cast<void*>(&hk_page_tail_stub),
+                    reinterpret_cast<void**>(&g_orig_page_tail_stub),
+                    kTail12Stub,
+                    sizeof(kTail12Stub));
+                CHECK(tail_hook_ok && g_orig_page_tail_stub != nullptr,
+                      "P0 page0_end - 12 valid 12B stub detour succeeds without reading unmapped page 1");
+                CHECK(tail_fn(10, 20) == 1037ULL,
+                      "P0 page0_end - 12 detoured stub executes detour + trampoline accurately (1037)");
+
+                CHECK(mts::mts_uninstall_detour(stub12_va) &&
+                      !mts::mts_is_target_detoured(stub12_va) &&
+                      std::memcmp(stub12_ptr, kTail12Stub, sizeof(kTail12Stub)) == 0 &&
+                      tail_fn(10, 20) == 37ULL,
+                      "P0 mts_uninstall_detour restores exact 12B prologue & baseline execution at page0_end - 12");
+
+                // Case (2b): Half-instruction at `page0_end - 3` crossing into unmapped page 1
+                uint8_t* const stub3_ptr = page0_end - 3;
+                const uintptr_t stub3_va = reinterpret_cast<uintptr_t>(stub3_ptr);
+                // First 3 bytes of 4-byte `48 83 C0 07` (`add rax, 7`), truncated by unmapped page 1
+                stub3_ptr[0] = 0x48;
+                stub3_ptr[1] = 0x83;
+                stub3_ptr[2] = 0xC0;
+                FlushInstructionCache(GetCurrentProcess(), stub3_ptr, 3);
+
+                CHECK(mts::mts_readable_prefix_bytes(stub3_va, 32) == 3,
+                      "P0 page0_end - 3 reports exact 3 readable prefix bytes");
+
+                mts::HookRecord rec_half_nosig{};
+                const mts::HookStatus st_half_nosig = mts::hook_install_raw(
+                    stub3_va, reinterpret_cast<uintptr_t>(&hk_page_tail_stub), nullptr, 0, &rec_half_nosig);
+                mts::HookRecord rec_half_sig{};
+                const mts::HookStatus st_half_sig = mts::hook_install_raw(
+                    stub3_va, reinterpret_cast<uintptr_t>(&hk_page_tail_stub), kTail12Stub, 12, &rec_half_sig);
+                void* dummy_orig = nullptr;
+                const bool det_half_ok = mts::mts_install_detour(
+                    "page0_tail_half_3b", stub3_va, reinterpret_cast<void*>(&hk_page_tail_stub),
+                    &dummy_orig, kTail12Stub, 12);
+                const uint8_t cross_patch[6] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+                const bool pat_cross_ok = mts::mts_apply_code_patch(
+                    "page0_tail_cross_patch", stub3_va, nullptr, cross_patch, sizeof(cross_patch));
+
+                CHECK(st_half_nosig == mts::HookStatus::DecodeFailed &&
+                      st_half_sig   == mts::HookStatus::UnmappedTarget &&
+                      !det_half_ok &&
+                      !pat_cross_ok,
+                      "P0 page0_end - 3 truncated instruction & cross-page patch fail safely with 0 crash");
+
+                // Also test 3 valid 1-byte NOPs at `page0_end - 3` (hits avail == 0 at page1 before reaching 5B)
+                stub3_ptr[0] = 0x90;
+                stub3_ptr[1] = 0x90;
+                stub3_ptr[2] = 0x90;
+                mts::HookRecord rec_3nop{};
+                const mts::HookStatus st_3nop = mts::hook_install_raw(
+                    stub3_va, reinterpret_cast<uintptr_t>(&hk_page_tail_stub), nullptr, 0, &rec_3nop);
+                CHECK(st_3nop == mts::HookStatus::UnmappedTarget,
+                      "P0 page0_end - 3 3xNOP (< 5B before unmapped page 1) returns UnmappedTarget safely");
+            }
+            VirtualFree(two_page_arena, 0, MEM_RELEASE);
+        }
+
+        // 3. HookTxMark transaction rollback: mixed detours + code patches restored in strict LIFO order & reinstallable
+        {
+            uint8_t orig_base_bytes[16] = {};
+            uint8_t orig_a_bytes[16]    = {};
+            uint8_t orig_b_bytes[16]    = {};
+            std::memcpy(orig_base_bytes, reinterpret_cast<const void*>(&fn_tx_base_target), sizeof(orig_base_bytes));
+            std::memcpy(orig_a_bytes,    reinterpret_cast<const void*>(&fn_tx_target_a),    sizeof(orig_a_bytes));
+            std::memcpy(orig_b_bytes,    reinterpret_cast<const void*>(&fn_tx_target_b),    sizeof(orig_b_bytes));
+
+            const uint64_t base_v0 = fn_tx_base_target(10); // 31
+            const uint64_t a_v0    = fn_tx_target_a(10);    // 52
+            const uint64_t b_v0    = fn_tx_target_b(10);    // 114
+
+            uint8_t* tx_stubs = static_cast<uint8_t*>(mts::mts_alloc_near_exec(cfg.exe_base, 128));
+            CHECK(tx_stubs != nullptr, "P0 TX test: allocate near exec stubs for code patches");
+            if (tx_stubs) {
+                uint8_t* const patch_pre_ptr = tx_stubs;
+                uint8_t* const patch_tx_ptr  = tx_stubs + 32;
+                const uint8_t code_11[6] = {0xB8, 11, 0, 0, 0, 0xC3};
+                const uint8_t code_22[6] = {0xB8, 22, 0, 0, 0, 0xC3};
+                const uint8_t code_42[6] = {0xB8, 42, 0, 0, 0, 0xC3};
+                const uint8_t code_77[6] = {0xB8, 77, 0, 0, 0, 0xC3};
+                const uint8_t code_99[6] = {0xB8, 99, 0, 0, 0, 0xC3};
+                std::memcpy(patch_pre_ptr, code_11, sizeof(code_11));
+                std::memcpy(patch_tx_ptr,  code_42, sizeof(code_42));
+                FlushInstructionCache(GetCurrentProcess(), tx_stubs, 128);
+
+                using IntStubFn = int(*)();
+                auto fn_patch_pre = reinterpret_cast<IntStubFn>(patch_pre_ptr);
+                auto fn_patch_tx  = reinterpret_cast<IntStubFn>(patch_tx_ptr);
+
+                // Install pre-TX baseline detour & patch (MUST survive TX rollback!)
+                CHECK(mts::mts_install_detour(
+                          "tx_pre_base",
+                          reinterpret_cast<uintptr_t>(&fn_tx_base_target),
+                          reinterpret_cast<void*>(&hk_tx_base),
+                          reinterpret_cast<void**>(&g_orig_tx_base),
+                          orig_base_bytes, 12) &&
+                      mts::mts_apply_code_patch(
+                          "tx_pre_patch",
+                          reinterpret_cast<uintptr_t>(patch_pre_ptr),
+                          code_11, code_22, sizeof(code_22)),
+                      "P0 TX test: install pre-transaction detour & code patch");
+
+                const mts::HookTxMark mark = mts::mts_hook_tx_begin();
+
+                // Interleave detours and overlapping sequential patches inside TX:
+                //   (1) detour fn_tx_target_a
+                //   (2) patch patch_tx_ptr: 42 -> 77
+                //   (3) detour fn_tx_target_b
+                //   (4) patch patch_tx_ptr: 77 -> 99 (proves reverse LIFO: 99 -> 77 -> 42!)
+                const bool tx_ops_ok =
+                    mts::mts_install_detour(
+                        "tx_detour_a",
+                        reinterpret_cast<uintptr_t>(&fn_tx_target_a),
+                        reinterpret_cast<void*>(&hk_tx_a),
+                        reinterpret_cast<void**>(&g_orig_tx_a),
+                        orig_a_bytes, 12) &&
+                    mts::mts_apply_code_patch(
+                        "tx_patch_1",
+                        reinterpret_cast<uintptr_t>(patch_tx_ptr),
+                        code_42, code_77, sizeof(code_77)) &&
+                    mts::mts_install_detour(
+                        "tx_detour_b",
+                        reinterpret_cast<uintptr_t>(&fn_tx_target_b),
+                        reinterpret_cast<void*>(&hk_tx_b),
+                        reinterpret_cast<void**>(&g_orig_tx_b),
+                        orig_b_bytes, 12) &&
+                    mts::mts_apply_code_patch(
+                        "tx_patch_2",
+                        reinterpret_cast<uintptr_t>(patch_tx_ptr),
+                        code_77, code_99, sizeof(code_99));
+
+                CHECK(tx_ops_ok &&
+                      fn_tx_target_a(10) == a_v0 + 200ULL &&
+                      fn_tx_target_b(10) == b_v0 + 300ULL &&
+                      fn_patch_tx() == 99,
+                      "P0 TX test: all interleaved detours and patches active before rollback");
+
+                // Roll back everything after `mark` in reverse LIFO order!
+                mts::mts_hook_tx_rollback(mark);
+
+                CHECK(!mts::mts_is_target_detoured(reinterpret_cast<uintptr_t>(&fn_tx_target_a)) &&
+                      !mts::mts_is_target_detoured(reinterpret_cast<uintptr_t>(&fn_tx_target_b)) &&
+                      std::memcmp(reinterpret_cast<const void*>(&fn_tx_target_a), orig_a_bytes, sizeof(orig_a_bytes)) == 0 &&
+                      std::memcmp(reinterpret_cast<const void*>(&fn_tx_target_b), orig_b_bytes, sizeof(orig_b_bytes)) == 0 &&
+                      std::memcmp(patch_tx_ptr, code_42, sizeof(code_42)) == 0 &&
+                      fn_tx_target_a(10) == a_v0 &&
+                      fn_tx_target_b(10) == b_v0 &&
+                      fn_patch_tx() == 42,
+                      "P0 TX test: mts_hook_tx_rollback restores exact original bytes in reverse LIFO order");
+
+                CHECK(mts::mts_is_target_detoured(reinterpret_cast<uintptr_t>(&fn_tx_base_target)) &&
+                      fn_tx_base_target(10) == base_v0 + 100ULL &&
+                      fn_patch_pre() == 22,
+                      "P0 TX test: pre-transaction detour & patch before HookTxMark remain intact");
+
+                // Verify rolled-back targets can be cleanly re-installed!
+                g_orig_tx_a = nullptr;
+                g_orig_tx_b = nullptr;
+                const bool reinstall_ok =
+                    mts::mts_install_detour(
+                        "tx_detour_a_reinstall",
+                        reinterpret_cast<uintptr_t>(&fn_tx_target_a),
+                        reinterpret_cast<void*>(&hk_tx_a),
+                        reinterpret_cast<void**>(&g_orig_tx_a),
+                        orig_a_bytes, 12) &&
+                    mts::mts_install_detour(
+                        "tx_detour_b_reinstall",
+                        reinterpret_cast<uintptr_t>(&fn_tx_target_b),
+                        reinterpret_cast<void*>(&hk_tx_b),
+                        reinterpret_cast<void**>(&g_orig_tx_b),
+                        orig_b_bytes, 12) &&
+                    mts::mts_apply_code_patch(
+                        "tx_patch_reinstall",
+                        reinterpret_cast<uintptr_t>(patch_tx_ptr),
+                        code_42, code_77, sizeof(code_77));
+                CHECK(reinstall_ok &&
+                      fn_tx_target_a(10) == a_v0 + 200ULL &&
+                      fn_tx_target_b(10) == b_v0 + 300ULL &&
+                      fn_patch_tx() == 77,
+                      "P0 TX test: rolled-back detours and code patches cleanly re-install and execute");
+
+                mts::mts_uninstall_all_detours();
+                CHECK(fn_tx_base_target(10) == base_v0 &&
+                      fn_tx_target_a(10) == a_v0 &&
+                      fn_tx_target_b(10) == b_v0 &&
+                      fn_patch_pre() == 11 &&
+                      fn_patch_tx() == 42,
+                      "P0 TX test: final mts_uninstall_all_detours restores all pre-TX and reinstalled sites");
+            }
+        }
     }
 
     // Live test compiled stellaris_mt.dll version.dll proxy exports (if DLL already built)

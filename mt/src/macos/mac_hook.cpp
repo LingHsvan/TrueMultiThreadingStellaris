@@ -1103,6 +1103,10 @@ bool mac_uninstall_hook(uintptr_t target_addr) noexcept {
             const bool ok = (remap_write_range(d.target_addr, reinterpret_cast<const uint8_t*>(&d.orig_insn), 4) == MacHookStatus::Ok);
             if (ok) {
                 d.active = false;
+                while (g_detour_count > 0 && !g_detours[g_detour_count - 1].active) {
+                    g_detours[g_detour_count - 1] = DetourEntry{};
+                    --g_detour_count;
+                }
             }
             pthread_mutex_unlock(&g_hook_mutex);
             return ok;
@@ -1118,6 +1122,10 @@ bool mac_uninstall_hook(uintptr_t target_addr) noexcept {
                     std::free(p.heap_orig);
                     p.heap_orig = nullptr;
                 }
+                while (g_patch_count > 0 && !g_patches[g_patch_count - 1].active) {
+                    g_patches[g_patch_count - 1] = PatchEntry{};
+                    --g_patch_count;
+                }
             }
             pthread_mutex_unlock(&g_hook_mutex);
             return ok;
@@ -1131,24 +1139,38 @@ bool mac_uninstall_hook(uintptr_t target_addr) noexcept {
 #endif
 }
 
-void mac_uninstall_all_hooks() noexcept {
+MacHookTxMark mac_hook_tx_begin() noexcept {
+    MacHookTxMark mark{};
+#if defined(__APPLE__)
+    pthread_mutex_lock(&g_hook_mutex);
+    mark.detour_mark = static_cast<uint32_t>(g_detour_count);
+    mark.patch_mark  = static_cast<uint32_t>(g_patch_count);
+    pthread_mutex_unlock(&g_hook_mutex);
+#endif
+    return mark;
+}
+
+void mac_hook_tx_rollback(MacHookTxMark mark) noexcept {
 #if defined(__APPLE__)
     pthread_mutex_lock(&g_hook_mutex);
 
-    // Uninstall active patches and detours in strict reverse `install_seq` order.
+    const size_t d_mark = std::min<size_t>(mark.detour_mark, g_detour_count);
+    const size_t p_mark = std::min<size_t>(mark.patch_mark, g_patch_count);
+
+    // Uninstall active patches and detours installed after `mark` in strict reverse `install_seq` order.
     for (;;) {
         uint32_t best_seq = 0;
         bool     is_patch = false;
         size_t   best_idx = 0;
 
-        for (size_t i = 0; i < g_detour_count; ++i) {
+        for (size_t i = d_mark; i < g_detour_count; ++i) {
             if (g_detours[i].active && g_detours[i].install_seq > best_seq) {
                 best_seq = g_detours[i].install_seq;
                 is_patch = false;
                 best_idx = i;
             }
         }
-        for (size_t i = 0; i < g_patch_count; ++i) {
+        for (size_t i = p_mark; i < g_patch_count; ++i) {
             if (g_patches[i].active && g_patches[i].install_seq > best_seq) {
                 best_seq = g_patches[i].install_seq;
                 is_patch = true;
@@ -1175,11 +1197,28 @@ void mac_uninstall_all_hooks() noexcept {
         }
     }
 
-    g_detour_count = 0;
-    g_patch_count  = 0;
+    for (size_t i = d_mark; i < g_detour_count; ++i) {
+        g_detours[i] = DetourEntry{};
+    }
+    for (size_t i = p_mark; i < g_patch_count; ++i) {
+        if (g_patches[i].heap_orig) {
+            std::free(g_patches[i].heap_orig);
+            g_patches[i].heap_orig = nullptr;
+        }
+        g_patches[i] = PatchEntry{};
+    }
+
+    g_detour_count = d_mark;
+    g_patch_count  = p_mark;
 
     pthread_mutex_unlock(&g_hook_mutex);
+#else
+    (void)mark;
 #endif
+}
+
+void mac_uninstall_all_hooks() noexcept {
+    mac_hook_tx_rollback(MacHookTxMark{0u, 0u});
 }
 
 bool mac_extract_macho_uuid(const void* mach_header_64_ptr, uint8_t out_uuid[16]) noexcept {

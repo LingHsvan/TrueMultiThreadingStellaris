@@ -137,6 +137,7 @@ static void mac_orchestrator_startup() noexcept {
     ctx.log_fn         = &mac_log;
     ctx.install_detour = &mac_install_detour;
     ctx.apply_patch    = &mac_apply_patch;
+    ctx.uninstall_hook = &mac_uninstall_hook;
 
 #if defined(MTS_MAC_HAS_SCHEDULER)
     record_and_log_module("opt_mac_scheduler", init_opt_mac_scheduler(ctx));

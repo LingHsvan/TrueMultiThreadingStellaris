@@ -5,7 +5,8 @@ Verifies:
   1. Target PE headers, PE TLS index, probe hook RVAs, 12-byte signatures, and 5-inner/18-outer partition.
   2. Every RVA + expected signature / patch byte pattern declared across all optimization modules for the selected target.
   3. ZERO RVA overlap across optimization modules (and confirms SubmitBatchTask is guarded against double-hook).
-  4. Capstone disassembly safety (no short branches or rets in stolen bytes) for every hooked RVA.
+  4. .pdata function-entry alignment (rva in pdata_starts, or explicitly audited _free_base+5 / frameless leaf allowlist)
+     and Capstone disassembly safety (no short branches or rets in stolen bytes) for every hooked RVA.
   5. Compiled stellaris_mt.dll PE64 headers (AMD64 + PE32+ + IMAGE_FILE_DLL), static .tls (< 8 KiB/thread),
      normal + delay-load + bound import allowlist, and all 17/17 version.dll forwarder exports (exact name,
      exact ordinal @1..@17, and exact case-sensitive forwarder symbol target).
@@ -33,18 +34,62 @@ SYS_VERSION_DLL = r"C:\Windows\System32\version.dll"
 
 V314_TIMESTAMP = 0x67E6BAF7
 V314_SIZE_OF_IMAGE = 0x03011000
+V314_ADVANCE_TICK_RVA = 0x00165E10
+V314_ADVANCE_TICK_SIG = bytes(
+    [0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55]
+)
 V314_TLS_RVA = 0x02AEFD20
 V314_TLS_SIZE = 504
 V314_SUBMIT_BATCH_RVA = 0x01773760
 
 V462_TIMESTAMP = 0x6B12A621
-V462_MIN_SIZE_OF_IMAGE = 0x03500000
+V462_SIZE_OF_IMAGE = 0x03A68000
 V462_ADVANCE_TICK_RVA = 0x002EE290
 V462_ADVANCE_TICK_SIG = bytes(
     [0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55]
 )
 V462_TLS_RVA = 0x0334F560
 V462_SUBMIT_BATCH_RVA = 0x0035C6F0
+
+# Explicitly audited detour sites that do not start on a .pdata RUNTIME_FUNCTION BeginAddress.
+# Every entry maps:
+#   rva -> (expected_site_name, expected_enclosing_pdata_begin_or_None_for_frameless_leaf, audit_rationale)
+# Any new non-.pdata detour not listed here is rejected as a verification error.
+AUDITED_NON_PDATA_DETOURS_V462: Dict[int, Tuple[str, Optional[int], str]] = {
+    0x02220CE1: (
+        "_free_base_nonnull",
+        0x02220CDC,
+        "UCRT _free_base + 5 past 5-byte `test rcx, rcx; je short +0x37` null-check prefix (preserves Win64 entry RSP % 16 == 8)",
+    ),
+    0x01DE8B10: (
+        "S6R1t2_GuiObjUnlink",
+        None,
+        "16B-aligned frameless Win64 leaf function entry (no stack frame/unwind, omitted from .pdata per Microsoft x64 ABI)",
+    ),
+    0x01DE8C40: (
+        "S6R1t5_GuiObjInsertAfter",
+        None,
+        "16B-aligned frameless Win64 leaf function entry (no stack frame/unwind, omitted from .pdata per Microsoft x64 ABI)",
+    ),
+}
+
+AUDITED_NON_PDATA_DETOURS_V314: Dict[int, Tuple[str, Optional[int], str]] = {
+    0x01C83A25: (
+        "_free_base_nonnull",
+        0x01C83A20,
+        "UCRT _free_base + 5 past 5-byte `test rcx, rcx; je short +0x37` null-check prefix (preserves Win64 entry RSP % 16 == 8)",
+    ),
+    0x01822460: (
+        "S6R1t2_GuiObjUnlink",
+        None,
+        "16B-aligned frameless Win64 leaf function entry (no stack frame/unwind, omitted from .pdata per Microsoft x64 ABI)",
+    ),
+    0x01822580: (
+        "S6R1t5_GuiObjInsertAfter",
+        None,
+        "16B-aligned frameless Win64 leaf function entry (no stack frame/unwind, omitted from .pdata per Microsoft x64 ABI)",
+    ),
+}
 
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_FILE_DLL = 0x2000
@@ -216,9 +261,14 @@ def detect_exe_target(pe: pefile.PE) -> str:
     ts = pe.FILE_HEADER.TimeDateStamp
     sz = pe.OPTIONAL_HEADER.SizeOfImage
     if ts == V314_TIMESTAMP and sz == V314_SIZE_OF_IMAGE:
-        return "3.14"
+        try:
+            sig = pe.get_data(V314_ADVANCE_TICK_RVA, len(V314_ADVANCE_TICK_SIG))
+            if sig == V314_ADVANCE_TICK_SIG:
+                return "3.14"
+        except Exception:
+            return "unsupported"
 
-    if ts == V462_TIMESTAMP and sz > V462_MIN_SIZE_OF_IMAGE:
+    if ts == V462_TIMESTAMP and sz == V462_SIZE_OF_IMAGE:
         try:
             sig = pe.get_data(V462_ADVANCE_TICK_RVA, len(V462_ADVANCE_TICK_SIG))
             if sig == V462_ADVANCE_TICK_SIG:
@@ -492,10 +542,19 @@ def verify_stellaris_target(exe_path: str, requested_target: str) -> int:
     pdata_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXCEPTION"]]
     pdata_raw = pe.get_data(pdata_dir.VirtualAddress, pdata_dir.Size)
     pdata = {}
+    pdata_ranges: List[Tuple[int, int]] = []
     for off in range(0, len(pdata_raw) - 11, 12):
         b, e, u = struct.unpack_from("<III", pdata_raw, off)
         if b:
             pdata[b] = (e, u)
+            pdata_ranges.append((b, e))
+    pdata_starts = set(pdata.keys())
+
+    def find_enclosing_pdata_begin(query_rva: int) -> Optional[int]:
+        for b_rva, e_rva in pdata_ranges:
+            if b_rva <= query_rva < e_rva:
+                return b_rva
+        return None
 
     # Core engine invariants
     tls_struct = pe.DIRECTORY_ENTRY_TLS.struct
@@ -510,6 +569,7 @@ def verify_stellaris_target(exe_path: str, requested_target: str) -> int:
             errors += 1
         hook_table_src = V314_DISPATCH_CPP
         submit_batch_rva = V314_SUBMIT_BATCH_RVA
+        audited_non_pdata = AUDITED_NON_PDATA_DETOURS_V314
         opt_files = sorted(
             p
             for p in glob.glob(os.path.join(ROOT, "src", "v314", "*.cpp"))
@@ -523,6 +583,7 @@ def verify_stellaris_target(exe_path: str, requested_target: str) -> int:
             errors += 1
         hook_table_src = DLLMAIN_CPP
         submit_batch_rva = V462_SUBMIT_BATCH_RVA
+        audited_non_pdata = AUDITED_NON_PDATA_DETOURS_V462
         opt_files = sorted(glob.glob(os.path.join(ROOT, "src", "opt_*.cpp")))
 
     md = Cs(CS_ARCH_X86, CS_MODE_64)
@@ -579,6 +640,8 @@ def verify_stellaris_target(exe_path: str, requested_target: str) -> int:
     opt_rva_owners = {}  # rva -> (module_file, name)
     opt_ranges = []      # (start_rva, end_rva, module_file, name)
     total_opt_sites = 0
+    pdata_entry_detours = 0
+    pdata_allowlisted_detours = 0
 
     for src_path in opt_files:
         mod_name = os.path.basename(src_path)
@@ -621,13 +684,43 @@ def verify_stellaris_target(exe_path: str, requested_target: str) -> int:
                         ret_in = True
                     stolen += ins.size
                 site_span = max(5, stolen)
-                ok = sig_ok and (stolen >= 5) and (not short_br) and (not ret_in)
+
+                if rva in pdata_starts:
+                    pdata_ok = True
+                    pdata_tag = "ENTRY"
+                    pdata_entry_detours += 1
+                elif rva in audited_non_pdata:
+                    exp_name, exp_encl, _ = audited_non_pdata[rva]
+                    actual_encl = find_enclosing_pdata_begin(rva)
+                    if exp_encl is not None:
+                        pdata_ok = (name == exp_name) and (actual_encl == exp_encl)
+                        pdata_tag = f"ALLOW(+0x{rva - exp_encl:x})" if pdata_ok else "ALLOW_MISMATCH"
+                    else:
+                        pdata_ok = (name == exp_name) and (actual_encl is None) and ((rva & 0xF) == 0)
+                        pdata_tag = "ALLOW(LEAF)" if pdata_ok else "ALLOW_MISMATCH"
+                    if pdata_ok:
+                        pdata_allowlisted_detours += 1
+                else:
+                    pdata_ok = False
+                    actual_encl = find_enclosing_pdata_begin(rva)
+                    pdata_tag = (
+                        f"UNAUDITED(+0x{rva - actual_encl:x})"
+                        if actual_encl is not None
+                        else "UNAUDITED_NO_PDATA"
+                    )
+
+                ok = pdata_ok and sig_ok and (stolen >= 5) and (not short_br) and (not ret_in)
                 status = "OK" if ok else "FAIL"
                 print(
                     f"    [{status}] {kind:<6} {name:<34} 0x{rva:08x} "
-                    f"sig={'OK' if sig_ok else 'FAIL'} stolen={stolen}B"
+                    f"pdata={pdata_tag:<14} sig={'OK' if sig_ok else 'FAIL'} stolen={stolen}B"
                 )
                 if not ok:
+                    if not pdata_ok:
+                        print(
+                            f"           [FAIL] Detour {mod_name}:{name} @ 0x{rva:08x} is NOT a .pdata "
+                            f"BeginAddress and failed audited non-.pdata allowlist ({pdata_tag})"
+                        )
                     if not sig_ok and sig is not None:
                         print(f"           expected={sig.hex()} actual={actual[:len(sig)].hex()}")
                     errors += 1
@@ -651,7 +744,10 @@ def verify_stellaris_target(exe_path: str, requested_target: str) -> int:
                     errors += 1
             opt_ranges.append((rva, r_end, mod_name, name))
 
-    print(f"  Total opt module hook/patch sites statically checked: {total_opt_sites}")
+    print(
+        f"  Total opt module hook/patch sites statically checked: {total_opt_sites} "
+        f"(detours: {pdata_entry_detours} .pdata ENTRY + {pdata_allowlisted_detours} audited allowlist)"
+    )
     return errors
 
 
@@ -679,6 +775,11 @@ def main() -> int:
         help="Run strict PE64 DLL export/ordinal/forwarder/import/TLS verification without stellaris.exe",
     )
     parser.add_argument(
+        "--exe-only",
+        action="store_true",
+        help="Run target stellaris.exe RVA/signature/.pdata/collision verification without requiring a built DLL",
+    )
+    parser.add_argument(
         "--selftest-negative",
         action="store_true",
         help="Also run negative PE self-tests (non-PE file & 1-byte forwarder corruption must fail)",
@@ -697,7 +798,8 @@ def main() -> int:
             exe_path = STELLARIS_EXE
         errors += verify_stellaris_target(exe_path, args.target)
 
-    errors += verify_built_dll_file(args.dll, run_negative_selftest=args.selftest_negative)
+    if not args.exe_only:
+        errors += verify_built_dll_file(args.dll, run_negative_selftest=args.selftest_negative)
     print(f"\n=== Verification Summary: {errors} error(s) ===")
     return 0 if errors == 0 else 1
 

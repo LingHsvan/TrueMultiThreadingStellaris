@@ -18,7 +18,8 @@ enum class HookStatus : int {
     InvalidArg,
     PoolExhausted,
     SkippedInner,
-    AlreadyHooked
+    AlreadyHooked,
+    UnmappedTarget
 };
 
 const char* hook_status_str(HookStatus s);

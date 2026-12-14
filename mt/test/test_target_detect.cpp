@@ -49,13 +49,22 @@ __declspec(noinline) static void fn_v314_advance_tick(uint8_t* gs) {
 int main() {
     std::printf("=== stellaris_mt Target Detect & v3.14 Dispatch Self-Test ===\n");
 
-    // 1. Null / invalid pointer safety
+    // 1. Null / unmapped / invalid pointer safety
     {
         mts::TargetBuildInfo null_info = mts::detect_stellaris_target(0);
         CHECK(null_info.target == mts::StellarisTarget::Unsupported &&
               null_info.time_date_stamp == 0 &&
               null_info.size_of_image == 0,
               "detect_stellaris_target(0) safely returns Unsupported");
+
+        void* unmapped_hdr = VirtualAlloc(nullptr, 0x2000, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(unmapped_hdr != nullptr, "VirtualAlloc MEM_RESERVE for unmapped header test");
+        if (unmapped_hdr) {
+            mts::TargetBuildInfo unm_info = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(unmapped_hdr));
+            CHECK(unm_info.target == mts::StellarisTarget::Unsupported,
+                  "detect_stellaris_target rejects unmapped MEM_RESERVE base safely");
+            VirtualFree(unmapped_hdr, 0, MEM_RELEASE);
+        }
 
         std::vector<uint8_t> junk(4096, 0xCC);
         mts::TargetBuildInfo junk_info = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(junk.data()));
@@ -72,59 +81,137 @@ int main() {
               "detect_stellaris_target classifies test_target_detect.exe as Unsupported");
     }
 
-    // 3. Synthetic v3.14 PE header
+    // 3. Synthetic v3.14.1592653 (b9c5) virtual image: symmetric 3-factor gate
+    //    (TimeDateStamp == 0x67E6BAF7, SizeOfImage == 0x03011000, AdvanceTick @ 0x00165e10)
     {
-        std::vector<uint8_t> pe_buf(4096, 0);
-        write_synthetic_pe64(pe_buf.data(), 0x67e6baf7u, 0x03011000u);
-        mts::TargetBuildInfo v314 = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(pe_buf.data()));
-        CHECK(v314.target == mts::StellarisTarget::V314_B9C5 &&
-              v314.time_date_stamp == 0x67e6baf7u &&
-              v314.size_of_image == 0x03011000u &&
-              std::strcmp(v314.label, "Circinus v3.14.1592653 (b9c5)") == 0,
-              "detect_stellaris_target identifies synthetic Circinus v3.14.1592653 (b9c5)");
+        constexpr size_t kV314ReserveBytes = mts::target_const::kV314SizeOfImage + 0x2000u;
+        void* mem = VirtualAlloc(nullptr, kV314ReserveBytes, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(mem != nullptr, "VirtualAlloc MEM_RESERVE for synthetic v3.14 image");
+        if (mem) {
+            void* hdr_page = VirtualAlloc(mem, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+            CHECK(hdr_page != nullptr, "VirtualAlloc commit v3.14 PE header page");
 
-        // Mismatched SizeOfImage with v3.14 timestamp must be Unsupported
-        write_synthetic_pe64(pe_buf.data(), 0x67e6baf7u, 0x03012000u);
-        mts::TargetBuildInfo bad_sz = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(pe_buf.data()));
-        CHECK(bad_sz.target == mts::StellarisTarget::Unsupported,
-              "detect_stellaris_target rejects v3.14 timestamp with wrong SizeOfImage");
+            auto* base = static_cast<uint8_t*>(mem);
+            write_synthetic_pe64(base, mts::target_const::kV314TimeDateStamp, mts::target_const::kV314SizeOfImage);
+
+            // (a) Unmapped AdvanceTick page (0x00165e10) -> safely returns Unsupported
+            mts::TargetBuildInfo unmapped = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+            CHECK(unmapped.target == mts::StellarisTarget::Unsupported,
+                  "detect_stellaris_target safely rejects v3.14 image when 0x00165e10 page is unmapped");
+
+            void* sig_page = VirtualAlloc(base + (mts::target_const::kV314AdvanceTickRva & ~0xFFFull),
+                                          0x1000, MEM_COMMIT, PAGE_READWRITE);
+            CHECK(sig_page != nullptr, "VirtualAlloc commit v3.14 AdvanceTick signature page");
+            if (sig_page) {
+                // (b) Wrong AdvanceTick prologue -> Unsupported
+                std::memset(base + mts::target_const::kV314AdvanceTickRva, 0x90, 12);
+                mts::TargetBuildInfo wrong_sig = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+                CHECK(wrong_sig.target == mts::StellarisTarget::Unsupported,
+                      "detect_stellaris_target rejects wrong v3.14 AdvanceTick prologue");
+
+                // Write exact v3.14 12-byte prologue
+                std::memcpy(base + mts::target_const::kV314AdvanceTickRva,
+                            mts::target_const::kV314AdvanceTickSig,
+                            sizeof(mts::target_const::kV314AdvanceTickSig));
+
+                // (c) PAGE_GUARD on AdvanceTick page -> safely rejected without triggering guard exception
+                DWORD old_prot = 0;
+                if (VirtualProtect(sig_page, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old_prot)) {
+                    mts::TargetBuildInfo guarded = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+                    CHECK(guarded.target == mts::StellarisTarget::Unsupported,
+                          "detect_stellaris_target safely rejects PAGE_GUARD v3.14 AdvanceTick page");
+                    VirtualProtect(sig_page, 0x1000, PAGE_READWRITE, &old_prot);
+                }
+
+                // (d) Exact (TimeDateStamp, SizeOfImage, AdvanceTickSig) -> V314_B9C5
+                mts::TargetBuildInfo v314 = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+                CHECK(v314.target == mts::StellarisTarget::V314_B9C5 &&
+                      v314.time_date_stamp == mts::target_const::kV314TimeDateStamp &&
+                      v314.size_of_image == mts::target_const::kV314SizeOfImage &&
+                      std::strcmp(v314.label, "Circinus v3.14.1592653 (b9c5)") == 0,
+                      "detect_stellaris_target identifies exact Circinus v3.14.1592653 (b9c5)");
+
+                // (e) Drifted TimeDateStamp with valid SizeOfImage + prologue -> Unsupported
+                write_synthetic_pe64(base, mts::target_const::kV314TimeDateStamp + 1u, mts::target_const::kV314SizeOfImage);
+                mts::TargetBuildInfo bad_ts = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+                CHECK(bad_ts.target == mts::StellarisTarget::Unsupported,
+                      "detect_stellaris_target rejects v3.14 image with drifted TimeDateStamp");
+
+                // (f) Drifted SizeOfImage with valid TimeDateStamp + prologue -> Unsupported
+                write_synthetic_pe64(base, mts::target_const::kV314TimeDateStamp, mts::target_const::kV314SizeOfImage + 0x1000u);
+                mts::TargetBuildInfo bad_sz = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+                CHECK(bad_sz.target == mts::StellarisTarget::Unsupported,
+                      "detect_stellaris_target rejects v3.14 image with drifted SizeOfImage");
+            }
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
     }
 
-    // 4. Synthetic v4.6.2 virtual image (with AdvanceTick prologue at RVA 0x002ee290)
+    // 4. Synthetic v4.6.2 (9281) virtual image: symmetric 3-factor gate
+    //    (TimeDateStamp == 0x6B12A621, SizeOfImage == 0x03A68000, AdvanceTick @ 0x002ee290)
     {
-        constexpr size_t kV462SimSize = 0x03600000u;
-        void* mem = VirtualAlloc(nullptr, kV462SimSize, MEM_RESERVE, PAGE_NOACCESS);
+        constexpr size_t kV462ReserveBytes = mts::target_const::kV462SizeOfImage + 0x2000u;
+        void* mem = VirtualAlloc(nullptr, kV462ReserveBytes, MEM_RESERVE, PAGE_NOACCESS);
         CHECK(mem != nullptr, "VirtualAlloc MEM_RESERVE for synthetic v4.6.2 image");
         if (mem) {
             void* hdr_page = VirtualAlloc(mem, 0x1000, MEM_COMMIT, PAGE_READWRITE);
-            CHECK(hdr_page != nullptr, "VirtualAlloc commit PE header page");
+            CHECK(hdr_page != nullptr, "VirtualAlloc commit v4.6.2 PE header page");
 
             auto* base = static_cast<uint8_t*>(mem);
-            write_synthetic_pe64(base, 0x69999999u, static_cast<uint32_t>(kV462SimSize));
+            write_synthetic_pe64(base, mts::target_const::kV462TimeDateStamp, mts::target_const::kV462SizeOfImage);
 
-            // Before committing 0x002ee290, VirtualQuery guard MUST prevent AV and return Unsupported
+            // (a) Before committing 0x002ee290, VirtualQuery guard MUST prevent AV and return Unsupported
             mts::TargetBuildInfo unmapped = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
             CHECK(unmapped.target == mts::StellarisTarget::Unsupported,
                   "detect_stellaris_target safely avoids unmapped 0x002ee290 page");
 
-            // Commit page containing 0x002ee290 and write wrong bytes -> Unsupported
+            // Commit page containing 0x002ee290
             void* sig_page = VirtualAlloc(base + (mts::target_const::kV462AdvanceTickRva & ~0xFFFull),
                                           0x1000, MEM_COMMIT, PAGE_READWRITE);
-            CHECK(sig_page != nullptr, "VirtualAlloc commit AdvanceTick signature page");
+            CHECK(sig_page != nullptr, "VirtualAlloc commit v4.6.2 AdvanceTick signature page");
             if (sig_page) {
+                // (b) Wrong AdvanceTick prologue bytes -> Unsupported
                 std::memset(base + mts::target_const::kV462AdvanceTickRva, 0x90, 12);
                 mts::TargetBuildInfo wrong_sig = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
                 CHECK(wrong_sig.target == mts::StellarisTarget::Unsupported,
                       "detect_stellaris_target rejects wrong v4.6.2 AdvanceTick prologue");
 
-                // Write exact v4.6.2 12-byte prologue -> V462_9281
+                // Write exact v4.6.2 12-byte prologue
                 std::memcpy(base + mts::target_const::kV462AdvanceTickRva,
                             mts::target_const::kV462AdvanceTickSig,
                             sizeof(mts::target_const::kV462AdvanceTickSig));
+
+                // (c) PAGE_GUARD on AdvanceTick page -> safely rejected without guard fault
+                DWORD old_prot = 0;
+                if (VirtualProtect(sig_page, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old_prot)) {
+                    mts::TargetBuildInfo guarded = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+                    CHECK(guarded.target == mts::StellarisTarget::Unsupported,
+                          "detect_stellaris_target safely rejects PAGE_GUARD v4.6.2 AdvanceTick page");
+                    VirtualProtect(sig_page, 0x1000, PAGE_READWRITE, &old_prot);
+                }
+
+                // (d) Exact (TimeDateStamp, SizeOfImage, AdvanceTickSig) -> V462_9281
                 mts::TargetBuildInfo v462 = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
                 CHECK(v462.target == mts::StellarisTarget::V462_9281 &&
+                      v462.time_date_stamp == mts::target_const::kV462TimeDateStamp &&
+                      v462.size_of_image == mts::target_const::kV462SizeOfImage &&
                       std::strcmp(v462.label, "Corona Borealis v4.6.2 (9281)") == 0,
-                      "detect_stellaris_target identifies synthetic Corona Borealis v4.6.2 (9281)");
+                      "detect_stellaris_target identifies exact Corona Borealis v4.6.2 (9281)");
+
+                // (e) Drifted / bogus TimeDateStamp (e.g. 0x69999999u) with exact SizeOfImage + prologue -> Unsupported
+                write_synthetic_pe64(base, 0x69999999u, mts::target_const::kV462SizeOfImage);
+                mts::TargetBuildInfo bad_ts = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+                CHECK(bad_ts.target == mts::StellarisTarget::Unsupported,
+                      "detect_stellaris_target rejects v4.6.2 image with drifted TimeDateStamp (0x69999999)");
+
+                // (f) Drifted SizeOfImage (> 0x03500000u, e.g. 0x03600000u and +0x1000u) with exact TimeDateStamp + prologue -> Unsupported
+                write_synthetic_pe64(base, mts::target_const::kV462TimeDateStamp, 0x03600000u);
+                mts::TargetBuildInfo bad_sz_old = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+                write_synthetic_pe64(base, mts::target_const::kV462TimeDateStamp, mts::target_const::kV462SizeOfImage + 0x1000u);
+                mts::TargetBuildInfo bad_sz_plus = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+                CHECK(bad_sz_old.target == mts::StellarisTarget::Unsupported &&
+                      bad_sz_plus.target == mts::StellarisTarget::Unsupported,
+                      "detect_stellaris_target rejects v4.6.2 image with non-exact SizeOfImage");
             }
             VirtualFree(mem, 0, MEM_RELEASE);
         }
@@ -214,9 +301,9 @@ int main() {
         mts::probe_core_shutdown(false);
     }
 
-    // 7. Optional live read-only PE check against installed Stellaris v3.14 (Stellaris_3.14 first, CI skip-safe)
+    // 7. Optional live read-only PE checks against installed Stellaris v3.14 & v4.6.2 (CI skip-safe)
     {
-        auto is_v314_pe_on_disk = [](const char* path) -> bool {
+        auto is_matching_pe_on_disk = [](const char* path, uint32_t expected_ts) -> bool {
             if (!path || !path[0]) return false;
             std::ifstream f(path, std::ios::binary);
             if (!f) return false;
@@ -229,48 +316,89 @@ int main() {
             return static_cast<bool>(f) &&
                    nt.Signature == IMAGE_NT_SIGNATURE &&
                    nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
-                   nt.FileHeader.TimeDateStamp == 0x67e6baf7u;
+                   nt.FileHeader.TimeDateStamp == expected_ts;
         };
 
-        auto resolve_v314_exe = [&](std::string* out_path) -> bool {
+        auto resolve_live_exe = [&](const char* env_var,
+                                    uint32_t expected_ts,
+                                    const char* cand1,
+                                    const char* cand2,
+                                    std::string* out_path) -> bool {
             char env_buf[1024]{};
-            const DWORD env_len = GetEnvironmentVariableA("STELLARIS_V314_EXE", env_buf, sizeof(env_buf));
+            const DWORD env_len = GetEnvironmentVariableA(env_var, env_buf, sizeof(env_buf));
             if (env_len > 0 && env_len < sizeof(env_buf)) {
                 if (_stricmp(env_buf, "NONE") == 0 || _stricmp(env_buf, "0") == 0 || _stricmp(env_buf, "SKIP") == 0) {
                     return false;
                 }
-                if (is_v314_pe_on_disk(env_buf)) {
+                if (is_matching_pe_on_disk(env_buf, expected_ts)) {
                     *out_path = env_buf;
                     return true;
                 }
                 return false;
             }
-            constexpr const char* kV314DirExe = "D:\\SteamLibrary\\steamapps\\common\\Stellaris_3.14\\stellaris.exe";
-            constexpr const char* kDefDirExe  = "D:\\SteamLibrary\\steamapps\\common\\Stellaris\\stellaris.exe";
-            if (is_v314_pe_on_disk(kV314DirExe)) {
-                *out_path = kV314DirExe;
+            if (is_matching_pe_on_disk(cand1, expected_ts)) {
+                *out_path = cand1;
                 return true;
             }
-            if (is_v314_pe_on_disk(kDefDirExe)) {
-                *out_path = kDefDirExe;
+            if (is_matching_pe_on_disk(cand2, expected_ts)) {
+                *out_path = cand2;
                 return true;
             }
             return false;
         };
 
+        auto detect_sparse_on_disk_pe = [](std::ifstream& f,
+                                           const std::vector<uint8_t>& hdr,
+                                           uint32_t adv_rva) -> mts::TargetBuildInfo {
+            mts::TargetBuildInfo res{};
+            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hdr.data());
+            const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(hdr.data() + dos->e_lfanew);
+            const uint32_t img_sz = nt->OptionalHeader.SizeOfImage;
+            if (img_sz < adv_rva + 16u) return res;
+
+            void* mem = VirtualAlloc(nullptr, static_cast<size_t>(img_sz) + 0x2000u, MEM_RESERVE, PAGE_NOACCESS);
+            if (!mem) return res;
+            auto* base = static_cast<uint8_t*>(mem);
+            if (VirtualAlloc(base, 0x1000, MEM_COMMIT, PAGE_READWRITE)) {
+                std::memcpy(base, hdr.data(), 0x1000);
+                const uint32_t page_rva = adv_rva & ~0xFFFu;
+                if (VirtualAlloc(base + page_rva, 0x2000, MEM_COMMIT, PAGE_READWRITE)) {
+                    const auto* secs = IMAGE_FIRST_SECTION(nt);
+                    const uint16_t nsec = nt->FileHeader.NumberOfSections;
+                    for (uint16_t s = 0; s < nsec; ++s) {
+                        const uint32_t va = secs[s].VirtualAddress;
+                        const uint32_t sz = secs[s].SizeOfRawData;
+                        if (adv_rva >= va && adv_rva + 12u <= va + sz) {
+                            f.clear();
+                            f.seekg(secs[s].PointerToRawData + (adv_rva - va), std::ios::beg);
+                            f.read(reinterpret_cast<char*>(base + adv_rva), 12);
+                            break;
+                        }
+                    }
+                }
+                res = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(base));
+            }
+            VirtualFree(mem, 0, MEM_RELEASE);
+            return res;
+        };
+
         std::string v314_path;
-        if (!resolve_v314_exe(&v314_path)) {
-            std::printf("  [SKIP] v3.14 stellaris.exe not found; skipping live PE check\n");
+        if (!resolve_live_exe("STELLARIS_V314_EXE",
+                              mts::target_const::kV314TimeDateStamp,
+                              "D:\\SteamLibrary\\steamapps\\common\\Stellaris_3.14\\stellaris.exe",
+                              "D:\\SteamLibrary\\steamapps\\common\\Stellaris\\stellaris.exe",
+                              &v314_path)) {
+            std::printf("  [SKIP] v3.14 stellaris.exe not found; skipping live v3.14 PE check\n");
         } else {
             std::ifstream f(v314_path.c_str(), std::ios::binary);
             std::vector<uint8_t> hdr(4096, 0);
             f.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
             const mts::TargetBuildInfo live_v314 =
-                mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(hdr.data()));
+                detect_sparse_on_disk_pe(f, hdr, mts::target_const::kV314AdvanceTickRva);
             CHECK(live_v314.target == mts::StellarisTarget::V314_B9C5 &&
-                  live_v314.time_date_stamp == 0x67e6baf7u &&
-                  live_v314.size_of_image == 0x03011000u,
-                  "detect_stellaris_target identifies live on-disk Stellaris v3.14 PE header");
+                  live_v314.time_date_stamp == mts::target_const::kV314TimeDateStamp &&
+                  live_v314.size_of_image == mts::target_const::kV314SizeOfImage,
+                  "detect_stellaris_target identifies live on-disk Stellaris v3.14 PE + AdvanceTick prologue");
 
             const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hdr.data());
             const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(hdr.data() + dos->e_lfanew);
@@ -298,6 +426,25 @@ int main() {
                 if (!matched) all_sigs_match = false;
             }
             CHECK(all_sigs_match, "All 23 kStellarisHooksV314 12B signatures match live on-disk v3.14 stellaris.exe");
+        }
+
+        std::string v462_path;
+        if (!resolve_live_exe("STELLARIS_V462_EXE",
+                              mts::target_const::kV462TimeDateStamp,
+                              "D:\\SteamLibrary\\steamapps\\common\\Stellaris_4.6.2\\stellaris.exe",
+                              "D:\\SteamLibrary\\steamapps\\common\\Stellaris\\stellaris.exe",
+                              &v462_path)) {
+            std::printf("  [SKIP] v4.6.2 stellaris.exe not found; skipping live v4.6.2 PE check\n");
+        } else {
+            std::ifstream f(v462_path.c_str(), std::ios::binary);
+            std::vector<uint8_t> hdr(4096, 0);
+            f.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+            const mts::TargetBuildInfo live_v462 =
+                detect_sparse_on_disk_pe(f, hdr, mts::target_const::kV462AdvanceTickRva);
+            CHECK(live_v462.target == mts::StellarisTarget::V462_9281 &&
+                  live_v462.time_date_stamp == mts::target_const::kV462TimeDateStamp &&
+                  live_v462.size_of_image == mts::target_const::kV462SizeOfImage,
+                  "detect_stellaris_target identifies live on-disk Stellaris v4.6.2 PE + AdvanceTick prologue");
         }
     }
 

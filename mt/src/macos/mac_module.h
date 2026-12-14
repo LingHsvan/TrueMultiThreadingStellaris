@@ -27,6 +27,8 @@ using MacApplyPatchFn = bool (*)(
     const uint8_t* patch_bytes,
     size_t byte_len);
 
+using MacUninstallHookFn = bool (*)(uintptr_t target_addr);
+
 struct MacCpuTopology {
     uint32_t total_cores;
     uint32_t p_cores;
@@ -41,6 +43,7 @@ struct MacContext {
     MacLogFn            log_fn;
     MacInstallDetourFn  install_detour;
     MacApplyPatchFn     apply_patch;
+    MacUninstallHookFn  uninstall_hook = nullptr;
 };
 
 struct MacModuleStatus {

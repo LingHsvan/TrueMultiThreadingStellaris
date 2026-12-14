@@ -84,6 +84,15 @@ MacHookStats mac_hook_get_stats() noexcept;
 // Uninstall a single active detour or patch at exact `target_addr`.
 bool mac_uninstall_hook(uintptr_t target_addr) noexcept;
 
+struct MacHookTxMark {
+    uint32_t detour_mark = 0;
+    uint32_t patch_mark  = 0;
+};
+
+// Capture current active detour/patch watermarks and roll back everything installed after `mark` in reverse LIFO order.
+MacHookTxMark mac_hook_tx_begin() noexcept;
+void          mac_hook_tx_rollback(MacHookTxMark mark) noexcept;
+
 // Restore original bytes for all active detours and patches in reverse order.
 void mac_uninstall_all_hooks() noexcept;
 

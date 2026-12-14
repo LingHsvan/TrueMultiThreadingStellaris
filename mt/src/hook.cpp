@@ -24,8 +24,70 @@ const char* hook_status_str(HookStatus s) {
         case HookStatus::PoolExhausted:         return "pool_exhausted";
         case HookStatus::SkippedInner:          return "skipped_inner_hook";
         case HookStatus::AlreadyHooked:         return "already_hooked";
+        case HookStatus::UnmappedTarget:        return "unmapped_target";
         default:                                return "unknown";
     }
+}
+
+size_t mts_readable_prefix_bytes(uintptr_t addr, size_t max_len) noexcept {
+    if (addr == 0 || max_len == 0) {
+        return 0;
+    }
+    const size_t max_before_wrap = (std::numeric_limits<uintptr_t>::max)() - addr;
+    const size_t limit = (max_len <= max_before_wrap) ? max_len : max_before_wrap;
+
+    uintptr_t cur = addr;
+    size_t total_ok = 0;
+    while (total_ok < limit) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0) {
+            break;
+        }
+        if (mbi.State != MEM_COMMIT) {
+            break;
+        }
+        const DWORD prot = mbi.Protect & 0xFFu;
+        if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD) != 0) {
+            break;
+        }
+        const bool readable =
+            prot == PAGE_READONLY ||
+            prot == PAGE_READWRITE ||
+            prot == PAGE_WRITECOPY ||
+            prot == PAGE_EXECUTE_READ ||
+            prot == PAGE_EXECUTE_READWRITE ||
+            prot == PAGE_EXECUTE_WRITECOPY;
+        if (!readable) {
+            break;
+        }
+        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (cur < region_base || mbi.RegionSize == 0 ||
+            region_base > (std::numeric_limits<uintptr_t>::max)() - mbi.RegionSize) {
+            break;
+        }
+        const uintptr_t region_end = region_base + mbi.RegionSize;
+        if (region_end <= cur) {
+            break;
+        }
+        const size_t avail = static_cast<size_t>(region_end - cur);
+        const size_t rem = limit - total_ok;
+        if (avail >= rem) {
+            return limit;
+        }
+        total_ok += avail;
+        cur += avail;
+    }
+    return total_ok;
+}
+
+bool mts_is_readable_range(uintptr_t addr, size_t len) noexcept {
+    if (addr == 0 || len == 0) {
+        return false;
+    }
+    if (addr > (std::numeric_limits<uintptr_t>::max)() - len) {
+        return false;
+    }
+    return mts_readable_prefix_bytes(addr, len) == len;
 }
 
 namespace {
@@ -33,8 +95,8 @@ namespace {
 constexpr size_t kSlabSize       = 64 * 1024; // 64 KiB per executable trampoline slab
 constexpr size_t kSlotSize       = 128;       // 32B entry stub + 96B trampoline per hook
 constexpr size_t kMaxSlabs       = 16;
-constexpr size_t kMaxDetours     = 256;
-constexpr size_t kMaxCodePatches = 128;
+constexpr size_t kMaxDetours     = 512;
+constexpr size_t kMaxCodePatches = 256;
 constexpr size_t kMaxPatchBytes  = 64;
 
 struct TrampolineSlab {
@@ -44,8 +106,9 @@ struct TrampolineSlab {
 };
 
 struct ManagedDetour {
-    char       name[64] = {};
-    HookRecord record   = {};
+    char       name[64]    = {};
+    HookRecord record      = {};
+    uint64_t   install_seq = 0;
 };
 
 struct ManagedCodePatch {
@@ -53,6 +116,7 @@ struct ManagedCodePatch {
     uintptr_t target_addr                 = 0;
     size_t    len                         = 0;
     uint8_t   orig_bytes[kMaxPatchBytes]  = {};
+    uint64_t  install_seq                 = 0;
     bool      installed                   = false;
 };
 
@@ -62,6 +126,7 @@ ManagedDetour    g_detours[kMaxDetours]       = {};
 size_t           g_detour_count               = 0;
 ManagedCodePatch g_code_patches[kMaxCodePatches] = {};
 size_t           g_code_patch_count           = 0;
+uint64_t         g_install_seq_counter        = 0;
 MtLogFn          g_hook_log_fn                = nullptr;
 SRWLOCK          g_hook_lock                  = SRWLOCK_INIT;
 
@@ -270,10 +335,17 @@ static HookStatus hook_install_impl(
     const uint8_t* target = reinterpret_cast<const uint8_t*>(target_addr);
 
     if (expected_sig && expected_sig_len > 0) {
+        if (!mts_is_readable_range(target_addr, expected_sig_len)) {
+            out_record->status = HookStatus::UnmappedTarget;
+            return HookStatus::UnmappedTarget;
+        }
         if (std::memcmp(target, expected_sig, expected_sig_len) != 0) {
             out_record->status = HookStatus::SignatureMismatch;
             return HookStatus::SignatureMismatch;
         }
+    } else if (mts_readable_prefix_bytes(target_addr, 1) == 0) {
+        out_record->status = HookStatus::UnmappedTarget;
+        return HookStatus::UnmappedTarget;
     }
 
     AcquireSRWLockExclusive(&g_hook_lock);
@@ -303,8 +375,14 @@ static HookStatus hook_install_impl(
             out_record->status = HookStatus::DecodeFailed;
             return HookStatus::DecodeFailed;
         }
-        DecodedInsn d = decode_x64_insn(target + stolen, 32 - stolen);
-        if (!d.valid || d.len == 0) {
+        const size_t avail = mts_readable_prefix_bytes(target_addr + stolen, 32 - stolen);
+        if (avail == 0) {
+            ReleaseSRWLockExclusive(&g_hook_lock);
+            out_record->status = HookStatus::UnmappedTarget;
+            return HookStatus::UnmappedTarget;
+        }
+        DecodedInsn d = decode_x64_insn(target + stolen, avail);
+        if (!d.valid || d.len == 0 || d.len > avail) {
             ReleaseSRWLockExclusive(&g_hook_lock);
             out_record->status = HookStatus::DecodeFailed;
             return HookStatus::DecodeFailed;
@@ -422,7 +500,10 @@ static HookStatus hook_install_impl(
         std::memcpy(patch + 6, &entry_stub_addr, 8);
     }
 
-    const bool use_qword_write = (stolen <= 8) && ((target_addr & 0xFFFULL) <= (0x1000ULL - 8ULL));
+    const bool use_qword_write =
+        (stolen <= 8) &&
+        ((target_addr & 0xFFFULL) <= (0x1000ULL - 8ULL)) &&
+        mts_is_readable_range(target_addr, 8);
     const size_t prot_len = use_qword_write ? 8u : static_cast<size_t>(stolen);
 
     DWORD old_prot = 0;
@@ -452,6 +533,59 @@ static HookStatus hook_install_impl(
 
     ReleaseSRWLockExclusive(&g_hook_lock);
     return HookStatus::Ok;
+}
+
+static bool hook_uninstall_locked(HookRecord* record) noexcept {
+    if (!record || !record->installed || !record->target_addr || record->stolen_len == 0) {
+        return false;
+    }
+    if (!mts_is_readable_range(record->target_addr, record->stolen_len)) {
+        return false;
+    }
+    const bool use_qword_write =
+        (record->stolen_len <= 8) &&
+        ((record->target_addr & 0xFFFULL) <= (0x1000ULL - 8ULL)) &&
+        mts_is_readable_range(record->target_addr, 8);
+    const size_t prot_len = use_qword_write ? 8u : static_cast<size_t>(record->stolen_len);
+
+    DWORD old_prot = 0;
+    bool ok = false;
+    if (VirtualProtect(reinterpret_cast<void*>(record->target_addr), prot_len,
+                       PAGE_EXECUTE_READWRITE, &old_prot)) {
+        if (use_qword_write) {
+            uint64_t qword = 0;
+            std::memcpy(&qword, reinterpret_cast<void*>(record->target_addr), 8);
+            std::memcpy(&qword, record->orig_bytes, record->stolen_len);
+            *reinterpret_cast<volatile uint64_t*>(record->target_addr) = qword;
+        } else {
+            std::memcpy(reinterpret_cast<void*>(record->target_addr), record->orig_bytes, record->stolen_len);
+        }
+        DWORD dummy = 0;
+        VirtualProtect(reinterpret_cast<void*>(record->target_addr), prot_len, old_prot, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(record->target_addr), prot_len);
+        record->installed = false;
+        ok = true;
+    }
+    return ok;
+}
+
+static bool code_patch_uninstall_locked(ManagedCodePatch& p) noexcept {
+    if (!p.installed || !p.target_addr || p.len == 0) {
+        return false;
+    }
+    if (!mts_is_readable_range(p.target_addr, p.len)) {
+        return false;
+    }
+    DWORD old_prot = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(p.target_addr), p.len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(p.target_addr), p.orig_bytes, p.len);
+    DWORD dummy = 0;
+    VirtualProtect(reinterpret_cast<void*>(p.target_addr), p.len, old_prot, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(p.target_addr), p.len);
+    p.installed = false;
+    return true;
 }
 
 } // namespace
@@ -760,28 +894,7 @@ bool hook_uninstall(HookRecord* record) {
         return false;
     }
     AcquireSRWLockExclusive(&g_hook_lock);
-    const bool use_qword_write = (record->stolen_len <= 8) &&
-                                 ((record->target_addr & 0xFFFULL) <= (0x1000ULL - 8ULL));
-    const size_t prot_len = use_qword_write ? 8u : static_cast<size_t>(record->stolen_len);
-
-    DWORD old_prot = 0;
-    bool ok = false;
-    if (VirtualProtect(reinterpret_cast<void*>(record->target_addr), prot_len,
-                       PAGE_EXECUTE_READWRITE, &old_prot)) {
-        if (use_qword_write) {
-            uint64_t qword = 0;
-            std::memcpy(&qword, reinterpret_cast<void*>(record->target_addr), 8);
-            std::memcpy(&qword, record->orig_bytes, record->stolen_len);
-            *reinterpret_cast<volatile uint64_t*>(record->target_addr) = qword;
-        } else {
-            std::memcpy(reinterpret_cast<void*>(record->target_addr), record->orig_bytes, record->stolen_len);
-        }
-        DWORD dummy = 0;
-        VirtualProtect(reinterpret_cast<void*>(record->target_addr), prot_len, old_prot, &dummy);
-        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(record->target_addr), prot_len);
-        record->installed = false;
-        ok = true;
-    }
+    const bool ok = hook_uninstall_locked(record);
     ReleaseSRWLockExclusive(&g_hook_lock);
     return ok;
 }
@@ -909,7 +1022,8 @@ bool mts_install_detour(
     if (g_detour_count < kMaxDetours) {
         ManagedDetour& d = g_detours[g_detour_count++];
         strncpy_s(d.name, sizeof(d.name), label, _TRUNCATE);
-        d.record = rec;
+        d.record      = rec;
+        d.install_seq = ++g_install_seq_counter;
     }
     ReleaseSRWLockExclusive(&g_hook_lock);
 
@@ -935,6 +1049,12 @@ bool mts_apply_code_patch(
         return false;
     }
 
+    if (!mts_is_readable_range(target, len)) {
+        hook_logf("PATCH  FAIL %-32s target=0x%llx reason=unmapped_target",
+                  label, static_cast<unsigned long long>(target));
+        return false;
+    }
+
     auto* dst = reinterpret_cast<uint8_t*>(target);
     if (expected_bytes && std::memcmp(dst, expected_bytes, len) != 0) {
         hook_logf("PATCH  FAIL %-32s target=0x%llx reason=signature_mismatch",
@@ -943,6 +1063,13 @@ bool mts_apply_code_patch(
     }
 
     AcquireSRWLockExclusive(&g_hook_lock);
+
+    if (!mts_is_readable_range(target, len)) {
+        ReleaseSRWLockExclusive(&g_hook_lock);
+        hook_logf("PATCH  FAIL %-32s target=0x%llx reason=unmapped_target",
+                  label, static_cast<unsigned long long>(target));
+        return false;
+    }
 
     uint8_t saved[kMaxPatchBytes] = {};
     if (len <= kMaxPatchBytes) {
@@ -969,6 +1096,7 @@ bool mts_apply_code_patch(
         p.target_addr = target;
         p.len         = len;
         std::memcpy(p.orig_bytes, saved, len);
+        p.install_seq = ++g_install_seq_counter;
         p.installed   = true;
     }
 
@@ -986,29 +1114,71 @@ void* mts_alloc_near_exec(uintptr_t near_addr, size_t size) {
     return p;
 }
 
-void mts_uninstall_all_detours() {
-    for (size_t i = g_detour_count; i > 0; --i) {
-        if (g_detours[i - 1].record.installed) {
-            hook_uninstall(&g_detours[i - 1].record);
-        }
+bool mts_uninstall_detour(uintptr_t target) noexcept {
+    if (!target) {
+        return false;
     }
-    g_detour_count = 0;
-
     AcquireSRWLockExclusive(&g_hook_lock);
-    for (size_t i = g_code_patch_count; i > 0; --i) {
-        ManagedCodePatch& p = g_code_patches[i - 1];
-        if (!p.installed || !p.target_addr || p.len == 0) continue;
-        DWORD old_prot = 0;
-        if (VirtualProtect(reinterpret_cast<void*>(p.target_addr), p.len, PAGE_EXECUTE_READWRITE, &old_prot)) {
-            std::memcpy(reinterpret_cast<void*>(p.target_addr), p.orig_bytes, p.len);
-            DWORD dummy = 0;
-            VirtualProtect(reinterpret_cast<void*>(p.target_addr), p.len, old_prot, &dummy);
-            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(p.target_addr), p.len);
-            p.installed = false;
+    bool ok = false;
+    for (size_t i = g_detour_count; i > 0; --i) {
+        ManagedDetour& d = g_detours[i - 1];
+        if (d.record.installed && d.record.target_addr == target) {
+            ok = hook_uninstall_locked(&d.record);
+            while (g_detour_count > 0 && !g_detours[g_detour_count - 1].record.installed) {
+                g_detours[g_detour_count - 1] = ManagedDetour{};
+                --g_detour_count;
+            }
+            break;
         }
     }
-    g_code_patch_count = 0;
     ReleaseSRWLockExclusive(&g_hook_lock);
+    return ok;
+}
+
+HookTxMark mts_hook_tx_begin() noexcept {
+    AcquireSRWLockShared(&g_hook_lock);
+    HookTxMark mark{};
+    mark.detour_mark     = g_detour_count;
+    mark.code_patch_mark = g_code_patch_count;
+    ReleaseSRWLockShared(&g_hook_lock);
+    return mark;
+}
+
+void mts_hook_tx_rollback(HookTxMark mark) noexcept {
+    AcquireSRWLockExclusive(&g_hook_lock);
+    const size_t d_mark = (mark.detour_mark < g_detour_count) ? mark.detour_mark : g_detour_count;
+    const size_t p_mark = (mark.code_patch_mark < g_code_patch_count) ? mark.code_patch_mark : g_code_patch_count;
+
+    while (g_detour_count > d_mark || g_code_patch_count > p_mark) {
+        const bool has_d = (g_detour_count > d_mark);
+        const bool has_p = (g_code_patch_count > p_mark);
+        bool pop_detour = false;
+        if (has_d && has_p) {
+            pop_detour = (g_detours[g_detour_count - 1].install_seq >=
+                          g_code_patches[g_code_patch_count - 1].install_seq);
+        } else {
+            pop_detour = has_d;
+        }
+
+        if (pop_detour) {
+            ManagedDetour& d = g_detours[--g_detour_count];
+            if (d.record.installed) {
+                hook_uninstall_locked(&d.record);
+            }
+            d = ManagedDetour{};
+        } else {
+            ManagedCodePatch& p = g_code_patches[--g_code_patch_count];
+            if (p.installed) {
+                code_patch_uninstall_locked(p);
+            }
+            p = ManagedCodePatch{};
+        }
+    }
+    ReleaseSRWLockExclusive(&g_hook_lock);
+}
+
+void mts_uninstall_all_detours() {
+    mts_hook_tx_rollback(HookTxMark{0, 0});
 }
 
 bool mts_env_bool(const wchar_t* name, bool default_val) {
