@@ -1,8 +1,24 @@
 #pragma once
 #include "mac_module.h"
+#include <cstddef>
 #include <cstdint>
 
 namespace mts::mac {
+
+struct MacPerfLevelDesc {
+    const char* name;
+    uint32_t    physical_cores;
+    uint64_t    l2_bytes;
+};
+
+// Classify Apple Silicon perflevel clusters (2-tier M1-M4/M5 base and 3-tier
+// M5 Pro/Max Super + Performance + Efficiency) into P-core vs E-core totals.
+MacCpuTopology mac_classify_perflevels(
+    const MacPerfLevelDesc* levels,
+    size_t                  level_count,
+    uint64_t                total_phys_fallback,
+    uint64_t                fallback_l2_bytes,
+    uint64_t                cntfrq_hz) noexcept;
 
 // Query Apple Silicon physical core counts (total, P-cores, E-cores),
 // P-cluster L2 cache size, and ARM generic timer frequency (`cntfrq_el0`).

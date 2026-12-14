@@ -718,6 +718,51 @@ static void test_topology_and_timer() {
                "cntvct_el0 failed monotonic advance (%llu -> %llu)",
                static_cast<unsigned long long>(t0),
                static_cast<unsigned long long>(t1));
+
+    // Verify multi-tier Apple Silicon cluster classification (M1-M4, M5 base, M5 Pro/Max 3-tier, VM)
+    {
+        const MacPerfLevelDesc m1_pro[2] = {
+            {"Performance", 8u, 24ULL * 1024ULL * 1024ULL},
+            {"Efficiency",  2u,  4ULL * 1024ULL * 1024ULL},
+        };
+        const MacCpuTopology t_m1 = mac_classify_perflevels(m1_pro, 2u, 10u, 0u, 24000000ULL);
+        TEST_CHECK(t_m1.p_cores == 8u && t_m1.e_cores == 2u && t_m1.total_cores == 10u &&
+                   t_m1.p_l2_bytes == 24ULL * 1024ULL * 1024ULL,
+                   "M1 Pro 2-tier classification mismatch");
+
+        const MacPerfLevelDesc m5_base[2] = {
+            {"Super",      4u, 16ULL * 1024ULL * 1024ULL},
+            {"Efficiency", 6u,  4ULL * 1024ULL * 1024ULL},
+        };
+        const MacCpuTopology t_m5 = mac_classify_perflevels(m5_base, 2u, 10u, 0u, 24000000ULL);
+        TEST_CHECK(t_m5.p_cores == 4u && t_m5.e_cores == 6u && t_m5.total_cores == 10u &&
+                   t_m5.p_l2_bytes == 16ULL * 1024ULL * 1024ULL,
+                   "M5 base 2-tier classification mismatch");
+
+        const MacPerfLevelDesc m5_max[3] = {
+            {"Super",       6u, 32ULL * 1024ULL * 1024ULL},
+            {"Performance", 8u, 16ULL * 1024ULL * 1024ULL},
+            {"Efficiency",  4u,  4ULL * 1024ULL * 1024ULL},
+        };
+        const MacCpuTopology t_m5max = mac_classify_perflevels(m5_max, 3u, 18u, 0u, 24000000ULL);
+        TEST_CHECK(t_m5max.p_cores == 14u && t_m5max.e_cores == 4u && t_m5max.total_cores == 18u &&
+                   t_m5max.p_l2_bytes == 32ULL * 1024ULL * 1024ULL,
+                   "M5 Pro/Max 3-tier classification mismatch (got p=%u e=%u total=%u)",
+                   t_m5max.p_cores, t_m5max.e_cores, t_m5max.total_cores);
+
+        const MacPerfLevelDesc nameless[2] = {
+            {"", 8u, 12ULL * 1024ULL * 1024ULL},
+            {"", 2u,  4ULL * 1024ULL * 1024ULL},
+        };
+        const MacCpuTopology t_nl = mac_classify_perflevels(nameless, 2u, 10u, 0u, 24000000ULL);
+        TEST_CHECK(t_nl.p_cores == 8u && t_nl.e_cores == 2u && t_nl.total_cores == 10u,
+                   "nameless 2-tier fallback mismatch");
+
+        const MacCpuTopology t_vm = mac_classify_perflevels(nullptr, 0u, 4u, 0u, 24000000ULL);
+        TEST_CHECK(t_vm.p_cores == 4u && t_vm.e_cores == 0u && t_vm.total_cores == 4u &&
+                   t_vm.p_l2_bytes == 4ULL * 1024ULL * 1024ULL,
+                   "VM fallback classification mismatch");
+    }
 }
 
 static void test_ini_env_var_wins_and_logger() {
