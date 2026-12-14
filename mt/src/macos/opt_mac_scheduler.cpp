@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/vm_map.h>
 #include <mutex>
 #include <pthread.h>
@@ -1714,45 +1715,41 @@ void clear_mac_sched_trampolines() noexcept {
     g_sched.orig_get_cpu_count     = nullptr;
 }
 
-bool is_readable_vm_range(uintptr_t addr, size_t len) noexcept {
-    if (addr == 0 || len == 0) {
+bool safe_vm_read(uintptr_t addr, void* dst, size_t len) noexcept {
+    if (addr == 0 || !dst || len == 0) {
         return false;
     }
-    vm_address_t region_addr = static_cast<vm_address_t>(addr);
-    vm_size_t    region_size = 0;
-    vm_region_basic_info_data_64_t info{};
-    mach_msg_type_number_t info_cnt = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t obj_name = MACH_PORT_NULL;
-    const kern_return_t kr = ::vm_region_64(
+    mach_vm_size_t out_size = 0;
+    const kern_return_t kr = ::mach_vm_read_overwrite(
         ::mach_task_self(),
-        &region_addr,
-        &region_size,
-        VM_REGION_BASIC_INFO_64,
-        reinterpret_cast<vm_region_info_t>(&info),
-        &info_cnt,
-        &obj_name);
-    if (kr != KERN_SUCCESS) {
-        return false;
-    }
-    if (region_addr > addr || (addr + len) > (region_addr + region_size)) {
-        return false;
-    }
-    return (info.protection & VM_PROT_READ) != 0;
+        static_cast<mach_vm_address_t>(addr),
+        static_cast<mach_vm_size_t>(len),
+        reinterpret_cast<mach_vm_address_t>(dst),
+        &out_size);
+    return (kr == KERN_SUCCESS) && (out_size == static_cast<mach_vm_size_t>(len));
 }
 
 bool is_real_macho_exe_base(uintptr_t exe_base) noexcept {
-    if ((exe_base & (kApplePageSize - 1u)) != 0u || !is_readable_vm_range(exe_base, 32u)) {
+    if ((exe_base & (kApplePageSize - 1u)) != 0u) {
+        return false;
+    }
+    uint32_t magic = 0;
+    if (!safe_vm_read(exe_base, &magic, sizeof(magic))) {
         return false;
     }
     constexpr uint32_t kMhMagic64 = 0xFEEDFACFu;
-    return *reinterpret_cast<const uint32_t*>(exe_base) == kMhMagic64;
+    return magic == kMhMagic64;
 }
 
 bool verify_internal_helper(uintptr_t rva, const uint8_t* expected, size_t len) noexcept {
-    if (!g_sched.exe_base || !is_readable_vm_range(g_sched.exe_base + rva, len)) {
+    if (!g_sched.exe_base || !expected || len == 0 || len > 64u) {
         return false;
     }
-    return std::memcmp(reinterpret_cast<const void*>(g_sched.exe_base + rva), expected, len) == 0;
+    uint8_t actual[64]{};
+    if (!safe_vm_read(g_sched.exe_base + rva, actual, len)) {
+        return false;
+    }
+    return std::memcmp(actual, expected, len) == 0;
 }
 
 } // namespace
