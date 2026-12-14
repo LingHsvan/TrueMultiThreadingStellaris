@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       candidate_run_id:
-        description: "Completed Build & Test (ci.yml) workflow run ID that produced the live-verified candidate artifact"
+        description: "Completed Build & Test (ci.yml) workflow run ID that produced the live-verified & security-scanned candidate"
         required: true
         type: string
       live_evidence_json:
@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   verify-candidate:
-    name: Verify Tag, Candidate Artifact & Live Game Evidence (Read-Only)
+    name: Verify Tag, Candidate Artifacts, Supply-Chain Security Reports & Live Evidence (Read-Only)
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
@@ -37,9 +37,13 @@ jobs:
       zip_sha256: ${{ steps.gate.outputs.zip_sha256 }}
       macos_dylib_sha256: ${{ steps.gate.outputs.macos_dylib_sha256 }}
       macos_zip_sha256: ${{ steps.gate.outputs.macos_zip_sha256 }}
+      sbom_win64_sha256: ${{ steps.gate.outputs.sbom_win64_sha256 }}
+      sbom_macos_sha256: ${{ steps.gate.outputs.sbom_macos_sha256 }}
+      report_win64_sha256: ${{ steps.gate.outputs.report_win64_sha256 }}
+      report_macos_sha256: ${{ steps.gate.outputs.report_macos_sha256 }}
 
     steps:
-      - name: Validate tag syntax, peel remote tag SHA & verify release does not exist
+      - name: Validate tag syntax, peel remote tag SHA, verify CI run provenance & confirm release does not exist
         id: resolve
         shell: pwsh
         env:
@@ -57,7 +61,7 @@ jobs:
             throw "Invalid SemVer release tag '$tag'."
           }
           $runId = $env:RAW_RUN_ID.Trim()
-          if ($runId -notmatch '^[0-9]+$') {
+          if ($runId -notmatch '^[1-9][0-9]*$') {
             throw "Invalid numeric candidate_run_id '$runId'."
           }
 
@@ -93,7 +97,7 @@ jobs:
             throw "Failed to resolve commit SHA for tag '$tag'."
           }
 
-          # Verify candidate CI run metadata (workflow, status, conclusion, head_sha)
+          # Fetch full candidate CI run, jobs & artifacts metadata for fail-closed provenance verification
           $runJson = (gh api "repos/$($env:GH_REPO)/actions/runs/$runId" | Out-String) | ConvertFrom-Json
           if ($runJson.status -ne 'completed' -or $runJson.conclusion -ne 'success') {
             throw "Candidate workflow run $runId is not completed/success (status=$($runJson.status), conclusion=$($runJson.conclusion))."
@@ -101,16 +105,67 @@ jobs:
           if ($runJson.path -ne '.github/workflows/ci.yml') {
             throw "Candidate workflow run $runId belongs to '$($runJson.path)', expected '.github/workflows/ci.yml'."
           }
+          if (@('push', 'workflow_dispatch') -notcontains "$($runJson.event)") {
+            throw "Candidate workflow run $runId was triggered by '$($runJson.event)'; pull_request or untrusted runs cannot be released!"
+          }
+          if (@('main', 'master') -notcontains "$($runJson.head_branch)") {
+            throw "Candidate workflow run $runId ran on branch '$($runJson.head_branch)', expected protected main/master."
+          }
+          $headRepoFull = if ($runJson.head_repository) { "$($runJson.head_repository.full_name)" } else { "$($env:GH_REPO)" }
+          if ($headRepoFull.ToLowerInvariant() -ne $env:GH_REPO.ToLowerInvariant()) {
+            throw "Candidate workflow run $runId originated from fork '$headRepoFull', expected '$($env:GH_REPO)'."
+          }
           $candRunSha = "$($runJson.head_sha)".ToLowerInvariant()
           if ($candRunSha -ne $tagSha) {
             throw "Candidate run $runId head_sha ($candRunSha) != tag '$tag' commit SHA ($tagSha)."
           }
 
+          $jobsJson = (gh api "repos/$($env:GH_REPO)/actions/runs/$runId/jobs?per_page=100" | Out-String) | ConvertFrom-Json
+          $artsJson = (gh api "repos/$($env:GH_REPO)/actions/runs/$runId/artifacts?per_page=100" | Out-String) | ConvertFrom-Json
+
+          $ciMeta = [ordered]@{
+            id                        = [int64]$runJson.id
+            run_attempt               = [int]$runJson.run_attempt
+            status                    = "$($runJson.status)"
+            conclusion                = "$($runJson.conclusion)"
+            path                      = "$($runJson.path)"
+            event                     = "$($runJson.event)"
+            head_branch               = "$($runJson.head_branch)"
+            head_sha                  = $candRunSha
+            repository_full_name      = "$($env:GH_REPO)"
+            head_repository_full_name = $headRepoFull
+            jobs                      = @(
+              $jobsJson.jobs | ForEach-Object {
+                [ordered]@{
+                  id          = [int64]$_.id
+                  name        = "$($_.name)"
+                  status      = "$($_.status)"
+                  conclusion  = "$($_.conclusion)"
+                  run_attempt = [int]$_.run_attempt
+                }
+              }
+            )
+            artifacts                 = @(
+              $artsJson.artifacts | ForEach-Object {
+                [ordered]@{
+                  id      = [int64]$_.id
+                  name    = "$($_.name)"
+                  expired = [bool]$_.expired
+                  digest  = "$($_.digest)"
+                }
+              }
+            )
+          }
+
+          $metaPath = Join-Path $env:RUNNER_TEMP "ci_run_metadata.json"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($metaPath, (($ciMeta | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
+
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag_commit_sha=$tagSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "candidate_run_id=$runId" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "candidate_run_sha=$candRunSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "[PASS] Resolved tag '$tag' -> commit $tagSha (matched CI run $runId)"
+          Write-Host "[PASS] Resolved tag '$tag' -> commit $tagSha (matched protected CI run $runId, attempt $($runJson.run_attempt))"
 
       - name: Checkout exact tag commit SHA (read-only, no persisted credentials)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -118,7 +173,7 @@ jobs:
           ref: ${{ steps.resolve.outputs.tag_commit_sha }}
           persist-credentials: false
 
-      - name: Download pre-built Windows x64 & macOS arm64 candidate artifacts from CI run
+      - name: Download pre-built candidate artifacts & supply-chain security reports from exact CI run
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -128,10 +183,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $dlDir = Join-Path $env:RUNNER_TEMP "verified_candidate"
           $dlMac = Join-Path $env:RUNNER_TEMP "verified_candidate_macos"
-          if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
-          if (Test-Path $dlMac) { Remove-Item -Recurse -Force $dlMac }
-          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $dlMac | Out-Null
+          $dlSec = Join-Path $env:RUNNER_TEMP "verified_security_reports"
+          foreach ($d in @($dlDir, $dlMac, $dlSec)) {
+            if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+          }
 
           gh run download $env:RUN_ID `
             --repo $env:GH_REPO `
@@ -149,10 +205,20 @@ jobs:
             throw "Failed to download stellaris-mt-candidate-macos-arm64 from run $($env:RUN_ID)"
           }
 
-      - name: Verify PE64 contract, version_info.h, live-game evidence & render release notes
+          gh run download $env:RUN_ID `
+            --repo $env:GH_REPO `
+            --name stellaris-mt-security-reports `
+            --dir $dlSec
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download stellaris-mt-security-reports from run $($env:RUN_ID)"
+          }
+
+      - name: Verify dependency lock, PE64 contract, SBOMs, security reports, live evidence & render release notes
         id: gate
         shell: pwsh
         env:
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ steps.resolve.outputs.candidate_run_id }}
           TAG: ${{ steps.resolve.outputs.tag }}
           TAG_SHA: ${{ steps.resolve.outputs.tag_commit_sha }}
           CAND_RUN_SHA: ${{ steps.resolve.outputs.candidate_run_sha }}
@@ -160,90 +226,114 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $checkedOutSha = (git rev-parse HEAD | Out-String).Trim().ToLowerInvariant()
-          $dlDir = Join-Path $env:RUNNER_TEMP "verified_candidate"
-          $zipPath = Join-Path $dlDir "stellaris_mt_universal_win64.zip"
-          $dllPath = Join-Path $dlDir "version.dll"
-          $sumsPath = Join-Path $dlDir "SHA256SUMS.txt"
 
-          # 1. Strict PE64 export/ordinal/forwarder/import/TLS verification on exact candidate DLL
+          # 1. Verify read-only third-party dependency lockfile on checked-out tag commit
+          python .github\Scripts\verify_dependencies_lock.py
+          if ($LASTEXITCODE -ne 0) { throw "Third-party dependency lock verification failed!" }
+
+          $dlDir    = Join-Path $env:RUNNER_TEMP "verified_candidate"
+          $dlMac    = Join-Path $env:RUNNER_TEMP "verified_candidate_macos"
+          $dlSec    = Join-Path $env:RUNNER_TEMP "verified_security_reports"
+          $metaPath = Join-Path $env:RUNNER_TEMP "ci_run_metadata.json"
+
+          $zipPath     = Join-Path $dlDir "stellaris_mt_universal_win64.zip"
+          $dllPath     = Join-Path $dlDir "version.dll"
+          $sumsPath    = Join-Path $dlDir "SHA256SUMS.txt"
+          $macZipPath  = Join-Path $dlMac "stellaris_mt_v462_macos_arm64.zip"
+          $macDylib    = Join-Path $dlMac "libstellaris_mt.dylib"
+          $macManPath  = Join-Path $dlMac "CANDIDATE_MANIFEST_MACOS.json"
+          $sbomWinPath = Join-Path $dlSec "sbom-win64.cdx.json"
+          $sbomMacPath = Join-Path $dlSec "sbom-macos-arm64.cdx.json"
+          $repWinPath  = Join-Path $dlSec "security-report-win64.json"
+          $repMacPath  = Join-Path $dlSec "security-report-macos-arm64.json"
+
+          # 2. Safe quarantine extraction & manifest parity verification for both platforms
+          python .github\Scripts\extract_and_verify_candidate.py `
+            --platform win64 `
+            --candidate-dir $dlDir `
+            --extract-dir (Join-Path $env:RUNNER_TEMP "gate_extract_win64") `
+            --expected-commit-sha $env:TAG_SHA
+          if ($LASTEXITCODE -ne 0) { throw "Windows candidate safe extraction failed!" }
+
+          python .github\Scripts\extract_and_verify_candidate.py `
+            --platform macos-arm64 `
+            --candidate-dir $dlMac `
+            --extract-dir (Join-Path $env:RUNNER_TEMP "gate_extract_macos") `
+            --expected-commit-sha $env:TAG_SHA
+          if ($LASTEXITCODE -ne 0) { throw "macOS candidate safe extraction failed!" }
+
+          # 3. Strict PE64 export/ordinal/forwarder/import/TLS verification on exact candidate DLL
           python -m pip install --quiet --require-hashes --no-deps -r .github\requirements-ci.txt
           python mt\verify_all.py --dll-only --dll $dllPath --selftest-negative
           if ($LASTEXITCODE -ne 0) { throw "PE64 verification failed on candidate DLL!" }
 
-          # 2. Write evidence JSON to temp file (avoids command-line quoting issues) and run P0-01/P0-02 gate
+          # 4. Run unified P0-01 + P0-02 + Supply-Chain Provenance/SBOM/Security-Report Gate
           $evFile = Join-Path $env:RUNNER_TEMP "live_evidence.json"
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [System.IO.File]::WriteAllText($evFile, $env:EVIDENCE_RAW, $utf8NoBom)
 
           python .github\Scripts\verify_release_gate.py `
+            --repository $env:GH_REPO `
+            --candidate-run-id $env:RUN_ID `
+            --ci-run-metadata-file $metaPath `
             --tag $env:TAG `
             --tag-commit-sha $env:TAG_SHA `
             --checked-out-sha $checkedOutSha `
             --candidate-run-sha $env:CAND_RUN_SHA `
             --version-header "mt\src\version_info.h" `
             --zip-path $zipPath `
+            --standalone-dll-path $dllPath `
+            --macos-zip-path $macZipPath `
+            --standalone-dylib-path $macDylib `
+            --sbom-win64 $sbomWinPath `
+            --sbom-macos $sbomMacPath `
+            --security-report-win64 $repWinPath `
+            --security-report-macos $repMacPath `
             --release-exists "false" `
             --evidence-file $evFile
-          if ($LASTEXITCODE -ne 0) { throw "Pre-release verification gate rejected candidate!" }
+          if ($LASTEXITCODE -ne 0) { throw "Pre-release & supply-chain verification gate rejected candidate!" }
 
-          # 3. Verify Windows outer SHA256SUMS.txt & macOS arm64 flat 9-entry archive contract
-          $dllHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dllPath).Hash.ToLowerInvariant()
-          $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          # 5. Verify outer SHA256SUMS.txt & macOS manifest plugin_version parity
+          $dllHash     = (Get-FileHash -Algorithm SHA256 -LiteralPath $dllPath).Hash.ToLowerInvariant()
+          $zipHash     = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
           $expectedSums = "$dllHash  version.dll`n$zipHash  stellaris_mt_universal_win64.zip"
           $actualSums = ([System.IO.File]::ReadAllText($sumsPath, [System.Text.Encoding]::UTF8) -replace "`r`n", "`n").Trim()
           if ($actualSums -ne $expectedSums) {
             throw "Outer SHA256SUMS.txt mismatch! Expected:`n$expectedSums`nActual:`n$actualSums"
           }
 
-          $dlMac      = Join-Path $env:RUNNER_TEMP "verified_candidate_macos"
-          $macZipPath = Join-Path $dlMac "stellaris_mt_v462_macos_arm64.zip"
-          $macDylib   = Join-Path $dlMac "libstellaris_mt.dylib"
-          $macManPath = Join-Path $dlMac "CANDIDATE_MANIFEST_MACOS.json"
-          $macMan     = (Get-Content -LiteralPath $macManPath -Raw | ConvertFrom-Json)
-          if ("$($macMan.commit_sha)".ToLowerInvariant() -ne $env:TAG_SHA) {
-            throw "macOS candidate commit_sha ($($macMan.commit_sha)) != tag commit_sha ($($env:TAG_SHA))"
-          }
+          $macMan = (Get-Content -LiteralPath $macManPath -Raw | ConvertFrom-Json)
           if ("$($macMan.plugin_version)" -ne $env:TAG) {
             throw "macOS candidate plugin_version ($($macMan.plugin_version)) != tag ($($env:TAG))"
           }
           $macDylibHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $macDylib).Hash.ToLowerInvariant()
           $macZipHash   = (Get-FileHash -Algorithm SHA256 -LiteralPath $macZipPath).Hash.ToLowerInvariant()
-          if ($macDylibHash -ne "$($macMan.dylib_sha256)".ToLowerInvariant() -or $macZipHash -ne "$($macMan.zip_sha256)".ToLowerInvariant()) {
-            throw "macOS candidate SHA-256 mismatch against CANDIDATE_MANIFEST_MACOS.json!"
-          }
+          $sbomWinHash  = (Get-FileHash -Algorithm SHA256 -LiteralPath $sbomWinPath).Hash.ToLowerInvariant()
+          $sbomMacHash  = (Get-FileHash -Algorithm SHA256 -LiteralPath $sbomMacPath).Hash.ToLowerInvariant()
+          $repWinHash   = (Get-FileHash -Algorithm SHA256 -LiteralPath $repWinPath).Hash.ToLowerInvariant()
+          $repMacHash   = (Get-FileHash -Algorithm SHA256 -LiteralPath $repMacPath).Hash.ToLowerInvariant()
 
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $mzf = [System.IO.Compression.ZipFile]::OpenRead($macZipPath)
-          try {
-            $mEntries = @($mzf.Entries | ForEach-Object { $_.FullName })
-          } finally {
-            $mzf.Dispose()
-          }
-          $expectedMac = @(
-            "libstellaris_mt.dylib",
-            "stellaris_mt.ini",
-            "stellaris_mt_macos.ini.example",
-            "install_macos.sh",
-            "run_stellaris_mt_macos.command",
-            "INSTALL_MACOS.md",
-            "LICENSE",
-            "THIRD_PARTY_NOTICES.md",
-            "SHA256SUMS.txt"
-          )
-          if ($mEntries.Count -ne $expectedMac.Count) {
-            throw "Unexpected macOS ZIP entry count ($($mEntries.Count)): $($mEntries -join ', ')"
-          }
-          foreach ($me in $expectedMac) {
-            if ($mEntries -notcontains $me) {
-              throw "Missing expected flat entry '$me' in stellaris_mt_v462_macos_arm64.zip"
-            }
-          }
+          # Stage standalone binaries (for provenance attestation) + SBOMs + security reports alongside unmodified game ZIPs
+          Copy-Item -LiteralPath $macZipPath  -Destination (Join-Path $dlDir "stellaris_mt_v462_macos_arm64.zip") -Force
+          Copy-Item -LiteralPath $macDylib    -Destination (Join-Path $dlDir "libstellaris_mt.dylib") -Force
+          Copy-Item -LiteralPath $sbomWinPath -Destination (Join-Path $dlDir "sbom-win64.cdx.json") -Force
+          Copy-Item -LiteralPath $sbomMacPath -Destination (Join-Path $dlDir "sbom-macos-arm64.cdx.json") -Force
+          Copy-Item -LiteralPath $repWinPath  -Destination (Join-Path $dlDir "security-report-win64.json") -Force
+          Copy-Item -LiteralPath $repMacPath  -Destination (Join-Path $dlDir "security-report-macos-arm64.json") -Force
 
-          Copy-Item -LiteralPath $macZipPath -Destination (Join-Path $dlDir "stellaris_mt_v462_macos_arm64.zip") -Force
-          $combinedSums = "$dllHash  version.dll`n$zipHash  stellaris_mt_universal_win64.zip`n$macDylibHash  libstellaris_mt.dylib`n$macZipHash  stellaris_mt_v462_macos_arm64.zip`n"
-          [System.IO.File]::WriteAllText($sumsPath, $combinedSums, $utf8NoBom)
+          $combinedSums = @(
+            "$dllHash  version.dll",
+            "$zipHash  stellaris_mt_universal_win64.zip",
+            "$macDylibHash  libstellaris_mt.dylib",
+            "$macZipHash  stellaris_mt_v462_macos_arm64.zip",
+            "$sbomWinHash  sbom-win64.cdx.json",
+            "$sbomMacHash  sbom-macos-arm64.cdx.json",
+            "$repWinHash  security-report-win64.json",
+            "$repMacHash  security-report-macos-arm64.json"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText($sumsPath, ($combinedSums + "`n"), $utf8NoBom)
 
-          # 4. Render versioned RELEASE_NOTES.md from mt/dist/release_notes/<tag>.md
+          # 6. Render versioned RELEASE_NOTES.md from mt/dist/release_notes/<tag>.md
           $notesSrc = Join-Path $PWD "mt\dist\release_notes\$($env:TAG).md"
           if (-not (Test-Path -LiteralPath $notesSrc -PathType Leaf)) {
             throw "Missing versioned release notes file: $notesSrc"
@@ -258,10 +348,14 @@ jobs:
             Replace("__MACOS_ZIP_SHA256__", $macZipHash).TrimEnd() + "`n"
           [System.IO.File]::WriteAllText((Join-Path $dlDir "RELEASE_NOTES.md"), $rendered, $utf8NoBom)
 
-          "dll_sha256=$dllHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "zip_sha256=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "dll_sha256=$dllHash"             | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_sha256=$zipHash"             | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "macos_dylib_sha256=$macDylibHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "macos_zip_sha256=$macZipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "macos_zip_sha256=$macZipHash"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sbom_win64_sha256=$sbomWinHash"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sbom_macos_sha256=$sbomMacHash"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "report_win64_sha256=$repWinHash"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "report_macos_sha256=$repMacHash"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload verified publish staging bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -270,6 +364,12 @@ jobs:
           path: |
             ${{ runner.temp }}/verified_candidate/stellaris_mt_universal_win64.zip
             ${{ runner.temp }}/verified_candidate/stellaris_mt_v462_macos_arm64.zip
+            ${{ runner.temp }}/verified_candidate/version.dll
+            ${{ runner.temp }}/verified_candidate/libstellaris_mt.dylib
+            ${{ runner.temp }}/verified_candidate/sbom-win64.cdx.json
+            ${{ runner.temp }}/verified_candidate/sbom-macos-arm64.cdx.json
+            ${{ runner.temp }}/verified_candidate/security-report-win64.json
+            ${{ runner.temp }}/verified_candidate/security-report-macos-arm64.json
             ${{ runner.temp }}/verified_candidate/SHA256SUMS.txt
             ${{ runner.temp }}/verified_candidate/RELEASE_NOTES.md
           if-no-files-found: error
@@ -293,7 +393,7 @@ jobs:
           name: verified-release-bundle-${{ needs.verify-candidate.outputs.tag }}
           path: ${{ runner.temp }}/publish_bundle
 
-      - name: Re-verify bundle hashes, confirm tag did not move & release does not exist
+      - name: Re-verify ZIPs, inner binaries, SBOMs & security reports, confirm tag did not move & release does not exist
         id: preflight
         shell: pwsh
         env:
@@ -303,43 +403,84 @@ jobs:
           EXPECTED_TAG_SHA: ${{ needs.verify-candidate.outputs.tag_commit_sha }}
           EXPECTED_DLL_SHA: ${{ needs.verify-candidate.outputs.dll_sha256 }}
           EXPECTED_ZIP_SHA: ${{ needs.verify-candidate.outputs.zip_sha256 }}
+          EXPECTED_MAC_DYLIB_SHA: ${{ needs.verify-candidate.outputs.macos_dylib_sha256 }}
           EXPECTED_MAC_ZIP_SHA: ${{ needs.verify-candidate.outputs.macos_zip_sha256 }}
+          EXPECTED_SBOM_WIN_SHA: ${{ needs.verify-candidate.outputs.sbom_win64_sha256 }}
+          EXPECTED_SBOM_MAC_SHA: ${{ needs.verify-candidate.outputs.sbom_macos_sha256 }}
+          EXPECTED_REP_WIN_SHA: ${{ needs.verify-candidate.outputs.report_win64_sha256 }}
+          EXPECTED_REP_MAC_SHA: ${{ needs.verify-candidate.outputs.report_macos_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $bDir = Join-Path $env:RUNNER_TEMP "publish_bundle"
-          $zipPath = Join-Path $bDir "stellaris_mt_universal_win64.zip"
-          $macZipPath = Join-Path $bDir "stellaris_mt_v462_macos_arm64.zip"
-          $sumsPath = Join-Path $bDir "SHA256SUMS.txt"
+          $bDir        = Join-Path $env:RUNNER_TEMP "publish_bundle"
+          $zipPath     = Join-Path $bDir "stellaris_mt_universal_win64.zip"
+          $macZipPath  = Join-Path $bDir "stellaris_mt_v462_macos_arm64.zip"
+          $dllPath     = Join-Path $bDir "version.dll"
+          $macDylib    = Join-Path $bDir "libstellaris_mt.dylib"
+          $sbomWinPath = Join-Path $bDir "sbom-win64.cdx.json"
+          $sbomMacPath = Join-Path $bDir "sbom-macos-arm64.cdx.json"
+          $repWinPath  = Join-Path $bDir "security-report-win64.json"
+          $repMacPath  = Join-Path $bDir "security-report-macos-arm64.json"
 
-          $actualZipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
-          if ($actualZipSha -ne $env:EXPECTED_ZIP_SHA) {
-            throw "Publish bundle ZIP SHA-256 mismatch ($actualZipSha != $($env:EXPECTED_ZIP_SHA))!"
-          }
-          $actualMacZipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $macZipPath).Hash.ToLowerInvariant()
-          if ($actualMacZipSha -ne $env:EXPECTED_MAC_ZIP_SHA) {
-            throw "Publish bundle macOS ZIP SHA-256 mismatch ($actualMacZipSha != $($env:EXPECTED_MAC_ZIP_SHA))!"
+          # 1. Re-hash every artifact after production approval wait
+          foreach ($check in @(
+            @{ Label = "Windows ZIP";          Path = $zipPath;     Exp = $env:EXPECTED_ZIP_SHA },
+            @{ Label = "macOS ZIP";            Path = $macZipPath;  Exp = $env:EXPECTED_MAC_ZIP_SHA },
+            @{ Label = "standalone DLL";       Path = $dllPath;     Exp = $env:EXPECTED_DLL_SHA },
+            @{ Label = "standalone dylib";     Path = $macDylib;    Exp = $env:EXPECTED_MAC_DYLIB_SHA },
+            @{ Label = "sbom-win64.cdx.json";  Path = $sbomWinPath; Exp = $env:EXPECTED_SBOM_WIN_SHA },
+            @{ Label = "sbom-macos-arm64";     Path = $sbomMacPath; Exp = $env:EXPECTED_SBOM_MAC_SHA },
+            @{ Label = "security-report-win64";Path = $repWinPath;  Exp = $env:EXPECTED_REP_WIN_SHA },
+            @{ Label = "security-report-macos";Path = $repMacPath;  Exp = $env:EXPECTED_REP_MAC_SHA }
+          )) {
+            $act = (Get-FileHash -Algorithm SHA256 -LiteralPath $check.Path).Hash.ToLowerInvariant()
+            if ($act -ne $check.Exp) {
+              throw "Publish bundle $($check.Label) SHA-256 mismatch ($act != $($check.Exp))!"
+            }
           }
 
+          # 2. Re-compute inner binary SHA-256 directly from BOTH ZIPs and compare against security reports
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zf = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
-          try {
-            $dllEntry = $zf.GetEntry("version.dll")
-            if (-not $dllEntry) { throw "version.dll missing inside release ZIP!" }
-            $ms = New-Object System.IO.MemoryStream
-            $s = $dllEntry.Open()
-            $s.CopyTo($ms)
-            $s.Dispose()
-            $sha256Alg = [System.Security.Cryptography.SHA256]::Create()
-            $actualDllSha = ([System.BitConverter]::ToString($sha256Alg.ComputeHash($ms.ToArray())) -replace '-', '').ToLowerInvariant()
-            $ms.Dispose()
-          } finally {
-            $zf.Dispose()
-          }
-          if ($actualDllSha -ne $env:EXPECTED_DLL_SHA) {
-            throw "Inner version.dll SHA-256 mismatch ($actualDllSha != $($env:EXPECTED_DLL_SHA))!"
+          function Get-ZipEntrySha256([string]$ArchivePath, [string]$EntryName) {
+            $zf = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+            try {
+              $entry = $zf.GetEntry($EntryName)
+              if (-not $entry) { throw "$EntryName missing inside $ArchivePath!" }
+              $ms = New-Object System.IO.MemoryStream
+              $s = $entry.Open()
+              $s.CopyTo($ms)
+              $s.Dispose()
+              $sha256Alg = [System.Security.Cryptography.SHA256]::Create()
+              $hash = ([System.BitConverter]::ToString($sha256Alg.ComputeHash($ms.ToArray())) -replace '-', '').ToLowerInvariant()
+              $ms.Dispose()
+              return $hash
+            } finally {
+              $zf.Dispose()
+            }
           }
 
-          # Re-check remote tag has NOT moved while waiting for production environment approval
+          $innerDllSha   = Get-ZipEntrySha256 $zipPath "version.dll"
+          $innerDylibSha = Get-ZipEntrySha256 $macZipPath "libstellaris_mt.dylib"
+          if ($innerDllSha -ne $env:EXPECTED_DLL_SHA) {
+            throw "Inner version.dll SHA-256 mismatch ($innerDllSha != $($env:EXPECTED_DLL_SHA))!"
+          }
+          if ($innerDylibSha -ne $env:EXPECTED_MAC_DYLIB_SHA) {
+            throw "Inner libstellaris_mt.dylib SHA-256 mismatch ($innerDylibSha != $($env:EXPECTED_MAC_DYLIB_SHA))!"
+          }
+
+          $repWin = Get-Content -LiteralPath $repWinPath -Raw | ConvertFrom-Json
+          $repMac = Get-Content -LiteralPath $repMacPath -Raw | ConvertFrom-Json
+          if ("$($repWin.subject.zip_sha256)".ToLowerInvariant() -ne $env:EXPECTED_ZIP_SHA -or
+              "$($repWin.subject.binary_sha256)".ToLowerInvariant() -ne $innerDllSha -or
+              "$($repWin.subject.sbom_sha256)".ToLowerInvariant() -ne $env:EXPECTED_SBOM_WIN_SHA) {
+            throw "Windows security report subject hashes do not match publish bundle!"
+          }
+          if ("$($repMac.subject.zip_sha256)".ToLowerInvariant() -ne $env:EXPECTED_MAC_ZIP_SHA -or
+              "$($repMac.subject.binary_sha256)".ToLowerInvariant() -ne $innerDylibSha -or
+              "$($repMac.subject.sbom_sha256)".ToLowerInvariant() -ne $env:EXPECTED_SBOM_MAC_SHA) {
+            throw "macOS security report subject hashes do not match publish bundle!"
+          }
+
+          # 3. Re-check remote tag has NOT moved while waiting for production environment approval
           $repoUrl = "https://github.com/$($env:GH_REPO).git"
           $lsOut = (git ls-remote --tags $repoUrl "refs/tags/$($env:TAG)" "refs/tags/$($env:TAG)^{}" | Out-String)
           $peeledSha = $null
@@ -357,7 +498,7 @@ jobs:
             throw "ABORT: Tag '$($env:TAG)' moved before publish! Expected $($env:EXPECTED_TAG_SHA), remote now points to '$currentTagSha'."
           }
 
-          # Re-check release still does not exist (zero clobber)
+          # 4. Re-check release still does not exist (zero clobber)
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
           gh release view "$($env:TAG)" --repo "$env:GH_REPO" *> $null
@@ -367,7 +508,7 @@ jobs:
             throw "ABORT: Release '$($env:TAG)' already exists! Refusing to modify or overwrite."
           }
 
-          # Compute SemVer --latest flag safely (never set Latest for prereleases or older SemVer patches)
+          # 5. Compute SemVer --latest flag safely (never set Latest for prereleases or older SemVer patches)
           $existingTags = @(gh release list --repo "$env:GH_REPO" --limit 100 --json tagName | ConvertFrom-Json | ForEach-Object { $_.tagName })
           $isPre = ($env:TAG -match '-')
           $isLatest = -not $isPre
@@ -388,15 +529,21 @@ jobs:
           "is_latest=$latestFlag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "is_prerelease=$preFlag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Attest build provenance for Windows & macOS release ZIPs and SHA256SUMS.txt
+      - name: Attest build provenance for release ZIPs, extracted version.dll & libstellaris_mt.dylib, SBOMs, security reports & SHA256SUMS.txt
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             ${{ runner.temp }}/publish_bundle/stellaris_mt_universal_win64.zip
             ${{ runner.temp }}/publish_bundle/stellaris_mt_v462_macos_arm64.zip
+            ${{ runner.temp }}/publish_bundle/version.dll
+            ${{ runner.temp }}/publish_bundle/libstellaris_mt.dylib
+            ${{ runner.temp }}/publish_bundle/sbom-win64.cdx.json
+            ${{ runner.temp }}/publish_bundle/sbom-macos-arm64.cdx.json
+            ${{ runner.temp }}/publish_bundle/security-report-win64.json
+            ${{ runner.temp }}/publish_bundle/security-report-macos-arm64.json
             ${{ runner.temp }}/publish_bundle/SHA256SUMS.txt
 
-      - name: Create immutable GitHub Release (--verify-tag, zero --clobber) & re-verify downloaded assets
+      - name: Create immutable GitHub Release (--verify-tag, zero --clobber) & re-verify downloaded assets and provenance attestations
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -404,15 +551,25 @@ jobs:
           TAG: ${{ needs.verify-candidate.outputs.tag }}
           IS_LATEST: ${{ steps.preflight.outputs.is_latest }}
           IS_PRERELEASE: ${{ steps.preflight.outputs.is_prerelease }}
+          EXPECTED_DLL_SHA: ${{ needs.verify-candidate.outputs.dll_sha256 }}
           EXPECTED_ZIP_SHA: ${{ needs.verify-candidate.outputs.zip_sha256 }}
+          EXPECTED_MAC_DYLIB_SHA: ${{ needs.verify-candidate.outputs.macos_dylib_sha256 }}
           EXPECTED_MAC_ZIP_SHA: ${{ needs.verify-candidate.outputs.macos_zip_sha256 }}
+          EXPECTED_SBOM_WIN_SHA: ${{ needs.verify-candidate.outputs.sbom_win64_sha256 }}
+          EXPECTED_SBOM_MAC_SHA: ${{ needs.verify-candidate.outputs.sbom_macos_sha256 }}
+          EXPECTED_REP_WIN_SHA: ${{ needs.verify-candidate.outputs.report_win64_sha256 }}
+          EXPECTED_REP_MAC_SHA: ${{ needs.verify-candidate.outputs.report_macos_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $bDir = Join-Path $env:RUNNER_TEMP "publish_bundle"
-          $zipPath    = Join-Path $bDir "stellaris_mt_universal_win64.zip"
-          $macZipPath = Join-Path $bDir "stellaris_mt_v462_macos_arm64.zip"
-          $sumsPath   = Join-Path $bDir "SHA256SUMS.txt"
-          $notesPath  = Join-Path $bDir "RELEASE_NOTES.md"
+          $bDir        = Join-Path $env:RUNNER_TEMP "publish_bundle"
+          $zipPath     = Join-Path $bDir "stellaris_mt_universal_win64.zip"
+          $macZipPath  = Join-Path $bDir "stellaris_mt_v462_macos_arm64.zip"
+          $sumsPath    = Join-Path $bDir "SHA256SUMS.txt"
+          $sbomWinPath = Join-Path $bDir "sbom-win64.cdx.json"
+          $sbomMacPath = Join-Path $bDir "sbom-macos-arm64.cdx.json"
+          $repWinPath  = Join-Path $bDir "security-report-win64.json"
+          $repMacPath  = Join-Path $bDir "security-report-macos-arm64.json"
+          $notesPath   = Join-Path $bDir "RELEASE_NOTES.md"
           $expectedSumsSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $sumsPath).Hash.ToLowerInvariant()
 
           $title = "Stellaris Multi-Thread Optimizer $($env:TAG) (Win64: v4.6.2 & v3.14.1592653 | macOS arm64: v4.6.2 Only)"
@@ -421,6 +578,10 @@ jobs:
             $zipPath,
             $macZipPath,
             $sumsPath,
+            $sbomWinPath,
+            $sbomMacPath,
+            $repWinPath,
+            $repMacPath,
             '--repo', $env:GH_REPO,
             '--verify-tag',
             '--title', $title,
@@ -436,7 +597,7 @@ jobs:
             throw "gh release create failed with exit code $LASTEXITCODE"
           }
 
-          # Post-publish verification: download published assets from GitHub Release and verify SHA-256
+          # Post-publish verification: download all 7 published assets from GitHub Release and verify SHA-256 + attestations
           $verifyDl = Join-Path $env:RUNNER_TEMP "post_publish_verify"
           if (Test-Path $verifyDl) { Remove-Item -Recurse -Force $verifyDl }
           New-Item -ItemType Directory -Force -Path $verifyDl | Out-Null
@@ -446,21 +607,69 @@ jobs:
             --dir $verifyDl `
             --pattern "stellaris_mt_universal_win64.zip" `
             --pattern "stellaris_mt_v462_macos_arm64.zip" `
-            --pattern "SHA256SUMS.txt"
+            --pattern "SHA256SUMS.txt" `
+            --pattern "sbom-win64.cdx.json" `
+            --pattern "sbom-macos-arm64.cdx.json" `
+            --pattern "security-report-win64.json" `
+            --pattern "security-report-macos-arm64.json"
           if ($LASTEXITCODE -ne 0) {
             throw "Post-publish gh release download failed!"
           }
 
-          $dlZipSha    = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $verifyDl "stellaris_mt_universal_win64.zip")).Hash.ToLowerInvariant()
-          $dlMacZipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $verifyDl "stellaris_mt_v462_macos_arm64.zip")).Hash.ToLowerInvariant()
-          $dlSumsSha   = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $verifyDl "SHA256SUMS.txt")).Hash.ToLowerInvariant()
-          if ($dlZipSha -ne $env:EXPECTED_ZIP_SHA) {
-            throw "POST-PUBLISH HASH MISMATCH on Windows ZIP: expected $($env:EXPECTED_ZIP_SHA), downloaded $dlZipSha"
+          foreach ($dlCheck in @(
+            @{ File = "stellaris_mt_universal_win64.zip"; Exp = $env:EXPECTED_ZIP_SHA },
+            @{ File = "stellaris_mt_v462_macos_arm64.zip"; Exp = $env:EXPECTED_MAC_ZIP_SHA },
+            @{ File = "SHA256SUMS.txt";                   Exp = $expectedSumsSha },
+            @{ File = "sbom-win64.cdx.json";              Exp = $env:EXPECTED_SBOM_WIN_SHA },
+            @{ File = "sbom-macos-arm64.cdx.json";        Exp = $env:EXPECTED_SBOM_MAC_SHA },
+            @{ File = "security-report-win64.json";       Exp = $env:EXPECTED_REP_WIN_SHA },
+            @{ File = "security-report-macos-arm64.json"; Exp = $env:EXPECTED_REP_MAC_SHA }
+          )) {
+            $p = Join-Path $verifyDl $dlCheck.File
+            $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant()
+            if ($sha -ne $dlCheck.Exp) {
+              throw "POST-PUBLISH HASH MISMATCH on $($dlCheck.File): expected $($dlCheck.Exp), downloaded $sha"
+            }
           }
-          if ($dlMacZipSha -ne $env:EXPECTED_MAC_ZIP_SHA) {
-            throw "POST-PUBLISH HASH MISMATCH on macOS ZIP: expected $($env:EXPECTED_MAC_ZIP_SHA), downloaded $dlMacZipSha"
+
+          # Extract version.dll and libstellaris_mt.dylib directly from downloaded ZIPs and verify both SHA-256 AND SLSA provenance attestations
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $extVerifyDir = Join-Path $verifyDl "extracted_binaries"
+          New-Item -ItemType Directory -Force -Path $extVerifyDir | Out-Null
+
+          $wz = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $verifyDl "stellaris_mt_universal_win64.zip"))
+          try {
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($wz.GetEntry("version.dll"), (Join-Path $extVerifyDir "version.dll"), $true)
+          } finally { $wz.Dispose() }
+
+          $mz = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $verifyDl "stellaris_mt_v462_macos_arm64.zip"))
+          try {
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($mz.GetEntry("libstellaris_mt.dylib"), (Join-Path $extVerifyDir "libstellaris_mt.dylib"), $true)
+          } finally { $mz.Dispose() }
+
+          $dlDllSha   = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $extVerifyDir "version.dll")).Hash.ToLowerInvariant()
+          $dlDylibSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $extVerifyDir "libstellaris_mt.dylib")).Hash.ToLowerInvariant()
+          if ($dlDllSha -ne $env:EXPECTED_DLL_SHA) {
+            throw "POST-PUBLISH INNER DLL HASH MISMATCH: expected $($env:EXPECTED_DLL_SHA), got $dlDllSha"
           }
-          if ($dlSumsSha -ne $expectedSumsSha) {
-            throw "POST-PUBLISH HASH MISMATCH on SHA256SUMS.txt: expected $expectedSumsSha, downloaded $dlSumsSha"
+          if ($dlDylibSha -ne $env:EXPECTED_MAC_DYLIB_SHA) {
+            throw "POST-PUBLISH INNER DYLIB HASH MISMATCH: expected $($env:EXPECTED_MAC_DYLIB_SHA), got $dlDylibSha"
           }
-          Write-Host "[PASS] Post-publish download verification succeeded for $($env:TAG) (Win64=$dlZipSha, macOS=$dlMacZipSha)"
+
+          foreach ($attSubject in @(
+            (Join-Path $verifyDl "stellaris_mt_universal_win64.zip"),
+            (Join-Path $verifyDl "stellaris_mt_v462_macos_arm64.zip"),
+            (Join-Path $extVerifyDir "version.dll"),
+            (Join-Path $extVerifyDir "libstellaris_mt.dylib"),
+            (Join-Path $verifyDl "sbom-win64.cdx.json"),
+            (Join-Path $verifyDl "sbom-macos-arm64.cdx.json"),
+            (Join-Path $verifyDl "security-report-win64.json"),
+            (Join-Path $verifyDl "security-report-macos-arm64.json")
+          )) {
+            gh attestation verify $attSubject --repo $env:GH_REPO
+            if ($LASTEXITCODE -ne 0) {
+              throw "Post-publish attestation verification failed for $([System.IO.Path]::GetFileName($attSubject))!"
+            }
+          }
+
+          Write-Host "[PASS] Post-publish download & provenance attestation verification succeeded for $($env:TAG) (Win64=$dlDllSha, macOS=$dlDylibSha)"
