@@ -28,11 +28,10 @@ mt/third_party/mimalloc/test/
 *.orig.ovl
 *.bak
 
-# Local benchmark harness, video capture pipeline, saves & runtime logs (NEVER commit)
+# Local benchmark harness, internal audit/proposal docs, video pipeline, saves & runtime logs (NEVER commit)
 /bench/
+/local_docs/
 /video/
-/CI_CD_AUDIT*.md
-/CMAKE_MIGRATION*.md
 /run_overnight_ab_video.bat
 /run_overnight_ab_video.ps1
 *.sav
