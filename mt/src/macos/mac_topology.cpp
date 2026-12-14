@@ -79,6 +79,14 @@ MacCpuTopology mac_classify_perflevels(
 
     if (levels && level_count > 0) {
         const size_t n = (level_count > kMaxPerfLevels) ? kMaxPerfLevels : level_count;
+        size_t active_count = 0;
+        size_t last_active_idx = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (levels[i].physical_cores > 0) {
+                ++active_count;
+                last_active_idx = i;
+            }
+        }
         for (size_t i = 0; i < n; ++i) {
             const uint32_t cores = levels[i].physical_cores;
             if (cores == 0) {
@@ -92,8 +100,8 @@ MacCpuTopology mac_classify_perflevels(
                 // only classify "Efficiency" clusters as e_cores.
                 is_efficiency = ascii_ieq(name, "Efficiency");
             } else {
-                // Legacy nameless fallback: treat the last level as E-cores when >= 2 levels exist.
-                is_efficiency = (n >= 2u && (i + 1u) == n);
+                // Legacy nameless fallback: treat the last active level as E-cores when >= 2 active levels exist.
+                is_efficiency = (active_count >= 2u && i == last_active_idx);
             }
 
             if (is_efficiency) {
@@ -111,8 +119,9 @@ MacCpuTopology mac_classify_perflevels(
         topo.p_cores = static_cast<uint32_t>(p_sum);
         topo.e_cores = static_cast<uint32_t>(e_sum);
     } else {
-        // Fallback for virtualized Apple Silicon VMs without perflevel sysctl nodes
-        topo.p_cores = (total_phys_fallback > 0) ? static_cast<uint32_t>(total_phys_fallback) : 1u;
+        // Fallback for virtualized Apple Silicon VMs or Efficiency-only descriptors
+        const uint64_t fb = (total_phys_fallback > 0) ? total_phys_fallback : e_sum;
+        topo.p_cores = (fb > 0) ? static_cast<uint32_t>(fb) : 1u;
         topo.e_cores = 0u;
     }
 

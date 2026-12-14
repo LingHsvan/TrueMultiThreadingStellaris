@@ -1192,13 +1192,15 @@ bool mac_extract_macho_uuid(const void* mach_header_64_ptr, uint8_t out_uuid[16]
     if (hdr->magic != MH_MAGIC_64) {
         return false;
     }
-    // Hard gate: only accept native arm64 slices; reject x86_64 and arm64e (PAC) slices.
+    // Hard gate: allowlist only native non-PAC arm64 slices (ARM64_ALL / ARM64_V8);
+    // reject x86_64, arm64e, and all extended PAC subtypes (e.g. arm64e.x1).
     if (hdr->cputype != CPU_TYPE_ARM64) {
         return false;
     }
     const uint32_t subtype_raw =
         static_cast<uint32_t>(hdr->cpusubtype) & ~static_cast<uint32_t>(CPU_SUBTYPE_MASK);
-    if (subtype_raw == static_cast<uint32_t>(CPU_SUBTYPE_ARM64E)) {
+    if (subtype_raw != static_cast<uint32_t>(CPU_SUBTYPE_ARM64_ALL) &&
+        subtype_raw != static_cast<uint32_t>(CPU_SUBTYPE_ARM64_V8)) {
         return false;
     }
     if (hdr->ncmds == 0 || hdr->sizeofcmds == 0 || hdr->sizeofcmds > (16u * 1024u * 1024u)) {
@@ -1257,13 +1259,19 @@ bool mac_find_main_executable(
         if (hdr64->filetype != MH_EXECUTE) {
             continue;
         }
-        if (out_exe_base) {
-            *out_exe_base = reinterpret_cast<uintptr_t>(hdr64);
-        }
         if (out_image_path) {
             *out_image_path = _dyld_get_image_name(i);
         }
-        return mac_extract_macho_uuid(hdr64, out_uuid);
+        if (!mac_extract_macho_uuid(hdr64, out_uuid)) {
+            if (out_exe_base) {
+                *out_exe_base = 0;
+            }
+            return false;
+        }
+        if (out_exe_base) {
+            *out_exe_base = reinterpret_cast<uintptr_t>(hdr64);
+        }
+        return true;
     }
     return false;
 #else

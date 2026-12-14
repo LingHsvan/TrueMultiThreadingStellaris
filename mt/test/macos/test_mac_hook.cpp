@@ -693,7 +693,13 @@ static void test_macho_uuid_gate() {
     TEST_CHECK(!mac_extract_macho_uuid(&bad_cputype, extracted),
                "non-arm64 cputype must be rejected");
 
-    // arm64e (pointer-authenticated ABI) slice must be rejected both with and without capability flags
+    // arm64_v8 non-PAC slice must be accepted
+    FakeMachO good_v8 = good;
+    good_v8.hdr.cpusubtype = CPU_SUBTYPE_ARM64_V8;
+    TEST_CHECK(mac_extract_macho_uuid(&good_v8, extracted),
+               "arm64_v8 cpusubtype must be accepted");
+
+    // arm64e (pointer-authenticated ABI) and extended PAC subtypes must be rejected
     FakeMachO bad_arm64e = good;
     bad_arm64e.hdr.cpusubtype = CPU_SUBTYPE_ARM64E;
     TEST_CHECK(!mac_extract_macho_uuid(&bad_arm64e, extracted),
@@ -704,6 +710,11 @@ static void test_macho_uuid_gate() {
         static_cast<cpu_subtype_t>(static_cast<uint32_t>(CPU_SUBTYPE_ARM64E) | 0x80000000u);
     TEST_CHECK(!mac_extract_macho_uuid(&bad_arm64e_pac, extracted),
                "arm64e ptrauth cpusubtype must be rejected");
+
+    FakeMachO bad_arm64e_x1 = good;
+    bad_arm64e_x1.hdr.cpusubtype = static_cast<cpu_subtype_t>(12); // CPU_SUBTYPE_ARM64E_X1
+    TEST_CHECK(!mac_extract_macho_uuid(&bad_arm64e_x1, extracted),
+               "extended arm64e.x1 cpusubtype must be rejected");
 }
 
 static void test_topology_and_timer() {
@@ -775,6 +786,30 @@ static void test_topology_and_timer() {
         const MacCpuTopology t_nl = mac_classify_perflevels(nameless, 2u, 10u, 0u, 24000000ULL);
         TEST_CHECK(t_nl.p_cores == 8u && t_nl.e_cores == 2u && t_nl.total_cores == 10u,
                    "nameless 2-tier fallback mismatch");
+
+        const MacPerfLevelDesc super_perf[2] = {
+            {"Super",       4u, 16ULL * 1024ULL * 1024ULL},
+            {"Performance", 8u, 16ULL * 1024ULL * 1024ULL},
+        };
+        const MacCpuTopology t_sp = mac_classify_perflevels(super_perf, 2u, 12u, 0u, 24000000ULL);
+        TEST_CHECK(t_sp.p_cores == 12u && t_sp.e_cores == 0u && t_sp.total_cores == 12u,
+                   "2-tier Super+Performance classification mismatch");
+
+        const MacPerfLevelDesc nameless_trailing_zero[3] = {
+            {"", 8u, 12ULL * 1024ULL * 1024ULL},
+            {"", 2u,  4ULL * 1024ULL * 1024ULL},
+            {"", 0u,  0ULL},
+        };
+        const MacCpuTopology t_ntz = mac_classify_perflevels(nameless_trailing_zero, 3u, 10u, 0u, 24000000ULL);
+        TEST_CHECK(t_ntz.p_cores == 8u && t_ntz.e_cores == 2u && t_ntz.total_cores == 10u,
+                   "nameless trailing-zero classification mismatch");
+
+        const MacPerfLevelDesc eff_only[1] = {
+            {"Efficiency", 4u, 4ULL * 1024ULL * 1024ULL},
+        };
+        const MacCpuTopology t_eo = mac_classify_perflevels(eff_only, 1u, 0u, 0u, 24000000ULL);
+        TEST_CHECK(t_eo.p_cores == 4u && t_eo.e_cores == 0u && t_eo.total_cores == 4u,
+                   "Efficiency-only fallback classification mismatch");
 
         const MacCpuTopology t_vm = mac_classify_perflevels(nullptr, 0u, 4u, 0u, 24000000ULL);
         TEST_CHECK(t_vm.p_cores == 4u && t_vm.e_cores == 0u && t_vm.total_cores == 4u &&

@@ -98,7 +98,7 @@ bool mac_relocate_arm64_insn(
     uint32_t* out_insns,
     size_t* out_word_count) noexcept;
 
-// Bounds-checked Mach-O 64-bit `LC_UUID` extractor.
+// Bounds-checked Mach-O 64-bit `LC_UUID` extractor (strictly allows non-PAC arm64 slices only).
 bool mac_extract_macho_uuid(const void* mach_header_64_ptr, uint8_t out_uuid[16]) noexcept;
 
 // Scan `_dyld_image_count()` for the `MH_MAGIC_64` + `MH_EXECUTE` main executable image
