@@ -310,6 +310,8 @@ gh attestation verify version.dll --repo tom63001/TrueMultiThreadingStellaris
 gh attestation verify libstellaris_mt.dylib --repo tom63001/TrueMultiThreadingStellaris
 ```
 
+5. **代码签名与隐私策略（Code Signing & Privacy Policy）**：详见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)，说明 Windows Authenticode 代码签名治理（由 [SignPath.io](https://signpath.io/) 提供免费代码签名服务、由 [SignPath Foundation](https://signpath.org/) 颁发证书，并经 `verify_authenticode_equivalence.py` 强制签名后 PE64 逐字节等价校验）以及纯离线零联网、零遥测的严格隐私承诺。
+
 ---
 
 ## 开源协议与第三方声明

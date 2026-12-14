@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath Foundation Artifact Configuration for TrueMultiThreadingStellaris (stellaris_mt)
+  Target bundle: stellaris_mt_universal_win64.zip (7 flat-root entries, zero subdirectories)
+    - Authenticode SHA-256 + RFC 3161 timestamping (via SignPath Signing Policy): version.dll
+    - Preserved unsigned plain-text companion files: stellaris_mt.ini, stellaris_mt.ini.example,
+      INSTALL.md, LICENSE, THIRD_PARTY_NOTICES.md, and optional pre-sign SHA256SUMS.txt
+      (refreshed in release.yml after verify_authenticode_equivalence.py passes).
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1"
+                        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                        xsi:schemaLocation="http://signpath.io/artifact-configuration/v1 https://app.signpath.io/Web/artifact-configuration/v1.xsd">
+  <zip-file>
+    <pe-file path="version.dll">
+      <authenticode-sign hash-algorithm="sha256"
+                         description="TrueMultiThreadingStellaris (stellaris_mt) Runtime Optimizer"
+                         description-url="https://github.com/tom63001/TrueMultiThreadingStellaris" />
+    </pe-file>
+    <file path="stellaris_mt.ini" />
+    <file path="stellaris_mt.ini.example" />
+    <file path="INSTALL.md" />
+    <file path="LICENSE" />
+    <file path="THIRD_PARTY_NOTICES.md" />
+    <file path="SHA256SUMS.txt" min-matches="0" max-matches="1" />
+  </zip-file>
+</artifact-configuration>

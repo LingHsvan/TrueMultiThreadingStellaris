@@ -26,20 +26,20 @@ jobs:
   verify-candidate:
     name: Verify Tag, Candidate Artifacts, Supply-Chain Security Reports & Live Evidence (Read-Only)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       tag_commit_sha: ${{ steps.resolve.outputs.tag_commit_sha }}
-      dll_sha256: ${{ steps.gate.outputs.dll_sha256 }}
-      zip_sha256: ${{ steps.gate.outputs.zip_sha256 }}
+      dll_sha256: ${{ steps.finalize_signed.outputs.dll_sha256 || steps.gate.outputs.dll_sha256 }}
+      zip_sha256: ${{ steps.finalize_signed.outputs.zip_sha256 || steps.gate.outputs.zip_sha256 }}
       macos_dylib_sha256: ${{ steps.gate.outputs.macos_dylib_sha256 }}
       macos_zip_sha256: ${{ steps.gate.outputs.macos_zip_sha256 }}
-      sbom_win64_sha256: ${{ steps.gate.outputs.sbom_win64_sha256 }}
+      sbom_win64_sha256: ${{ steps.finalize_signed.outputs.sbom_win64_sha256 || steps.gate.outputs.sbom_win64_sha256 }}
       sbom_macos_sha256: ${{ steps.gate.outputs.sbom_macos_sha256 }}
-      report_win64_sha256: ${{ steps.gate.outputs.report_win64_sha256 }}
+      report_win64_sha256: ${{ steps.finalize_signed.outputs.report_win64_sha256 || steps.gate.outputs.report_win64_sha256 }}
       report_macos_sha256: ${{ steps.gate.outputs.report_macos_sha256 }}
 
     steps:
@@ -356,6 +356,279 @@ jobs:
           "sbom_macos_sha256=$sbomMacHash"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "report_win64_sha256=$repWinHash"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "report_macos_sha256=$repMacHash"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Stage verified unsigned Windows bundle for SignPath Foundation (optional, gated on SIGNPATH_ORGANIZATION_ID)
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        id: stage_signpath_unsigned
+        shell: pwsh
+        env:
+          SIGNPATH_TOKEN_CONFIGURED: ${{ secrets.SIGNPATH_API_TOKEN != '' && 'true' || 'false' }}
+          EXPECTED_UNSIGNED_DLL_SHA: ${{ steps.gate.outputs.dll_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SIGNPATH_TOKEN_CONFIGURED -ne 'true') {
+            throw "vars.SIGNPATH_ORGANIZATION_ID is set, but secrets.SIGNPATH_API_TOKEN is empty! Configure SIGNPATH_API_TOKEN in repository secrets."
+          }
+
+          $gateExtDir = Join-Path $env:RUNNER_TEMP "gate_extract_win64"
+          $preSignDir = Join-Path $env:RUNNER_TEMP "signpath_pre_sign"
+          $uploadDir  = Join-Path $env:RUNNER_TEMP "signpath_unsigned"
+          $signedDir  = Join-Path $env:RUNNER_TEMP "signpath_signed"
+          foreach ($d in @($preSignDir, $uploadDir, $signedDir)) {
+            if (Test-Path -LiteralPath $d) { Remove-Item -Recurse -Force -LiteralPath $d }
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+          }
+
+          $origDll = Join-Path $gateExtDir "version.dll"
+          $actUnsignedSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $origDll).Hash.ToLowerInvariant()
+          if ($actUnsignedSha -ne $env:EXPECTED_UNSIGNED_DLL_SHA) {
+            throw "Pre-sign version.dll SHA-256 mismatch ($actUnsignedSha != $($env:EXPECTED_UNSIGNED_DLL_SHA))!"
+          }
+          Copy-Item -LiteralPath $origDll -Destination (Join-Path $preSignDir "version.dll") -Force
+
+          foreach ($fname in @(
+            "version.dll",
+            "stellaris_mt.ini",
+            "stellaris_mt.ini.example",
+            "INSTALL.md",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md",
+            "SHA256SUMS.txt"
+          )) {
+            $src = Join-Path $gateExtDir $fname
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+              throw "Missing quarantine-extracted file before SignPath upload: $fname"
+            }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $uploadDir $fname) -Force
+          }
+
+      - name: Upload verified unsigned Windows bundle for SignPath Foundation
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        id: upload_signpath_unsigned
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signpath-unsigned-win64-${{ steps.resolve.outputs.tag }}
+          path: ${{ runner.temp }}/signpath_unsigned/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Submit Authenticode signing request to SignPath Foundation
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        id: signpath_submit
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'truemultithreadingstellaris' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.upload_signpath_unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 900
+          output-artifact-directory: ${{ runner.temp }}/signpath_signed
+
+      - name: Verify Authenticode PE64 byte-equivalence & signature, repackage signed ZIP, refresh SBOM & re-scan with Defender
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        id: finalize_signed
+        shell: pwsh
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          TAG_SHA: ${{ steps.resolve.outputs.tag_commit_sha }}
+          UNSIGNED_DLL_SHA: ${{ steps.gate.outputs.dll_sha256 }}
+          UNSIGNED_ZIP_SHA: ${{ steps.gate.outputs.zip_sha256 }}
+          MAC_DYLIB_SHA: ${{ steps.gate.outputs.macos_dylib_sha256 }}
+          MAC_ZIP_SHA: ${{ steps.gate.outputs.macos_zip_sha256 }}
+          SBOM_MAC_SHA: ${{ steps.gate.outputs.sbom_macos_sha256 }}
+          REP_MAC_SHA: ${{ steps.gate.outputs.report_macos_sha256 }}
+          SIGNING_REQ_ID: ${{ steps.signpath_submit.outputs.signing-request-id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dlDir          = Join-Path $env:RUNNER_TEMP "verified_candidate"
+          $dlSec          = Join-Path $env:RUNNER_TEMP "verified_security_reports"
+          $gateExtDir     = Join-Path $env:RUNNER_TEMP "gate_extract_win64"
+          $origDllPath    = Join-Path $env:RUNNER_TEMP "signpath_pre_sign\version.dll"
+          $signedDir      = Join-Path $env:RUNNER_TEMP "signpath_signed"
+          $signedDllPath  = Join-Path $signedDir "version.dll"
+          $equivJsonPath  = Join-Path $env:RUNNER_TEMP "authenticode_equivalence.json"
+
+          if (-not (Test-Path -LiteralPath $signedDllPath -PathType Leaf)) {
+            throw "SignPath output directory is missing signed version.dll: $signedDllPath"
+          }
+
+          # 1. Cryptographic PE64 Authenticode byte-equivalence check (100.000% bit-identity outside CheckSum/DataDirectory[4]/pad/WIN_CERTIFICATE)
+          python .github\Scripts\verify_authenticode_equivalence.py `
+            --unsigned $origDllPath `
+            --signed $signedDllPath `
+            --json-out $equivJsonPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "CRITICAL: Signed version.dll failed PE64 Authenticode byte-equivalence verification!"
+          }
+
+          # 2. Windows OS Authenticode signature chain & timestamp validation
+          $sig = Get-AuthenticodeSignature -LiteralPath $signedDllPath
+          if ($null -eq $sig -or $sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+            $sigStatus = if ($null -ne $sig) { "$($sig.Status) ($($sig.StatusMessage))" } else { "null" }
+            throw "Signed version.dll failed Get-AuthenticodeSignature validation: Status=$sigStatus"
+          }
+          if ($null -eq $sig.SignerCertificate) {
+            throw "Signed version.dll is missing SignerCertificate!"
+          }
+          Write-Host "[PASS] Valid Authenticode signature verified on version.dll (Subject=$($sig.SignerCertificate.Subject), Thumbprint=$($sig.SignerCertificate.Thumbprint))"
+
+          # 3. Re-verify PE64 proxy exports, forwarders, imports & TLS contract on signed DLL
+          python mt\verify_all.py --dll-only --dll $signedDllPath --selftest-negative
+          if ($LASTEXITCODE -ne 0) {
+            throw "PE64 contract verification failed on signed version.dll!"
+          }
+
+          # 4. Deterministically repackage stellaris_mt_universal_win64.zip with signed version.dll & updated SHA256SUMS.txt
+          $signedCandDir = Join-Path $env:RUNNER_TEMP "signed_candidate_win64"
+          $signedExtDir  = Join-Path $env:RUNNER_TEMP "signed_extract_win64"
+          if (Test-Path -LiteralPath $signedCandDir) { Remove-Item -Recurse -Force -LiteralPath $signedCandDir }
+          & "$PWD\.github\Scripts\package_release.ps1" `
+            -RepoRoot $PWD `
+            -DllPath $signedDllPath `
+            -OutDir $signedCandDir `
+            -CommitSha $env:TAG_SHA
+          if ($LASTEXITCODE -ne 0) {
+            throw "package_release.ps1 failed for signed Windows bundle!"
+          }
+
+          python .github\Scripts\extract_and_verify_candidate.py `
+            --platform win64 `
+            --candidate-dir $signedCandDir `
+            --extract-dir $signedExtDir `
+            --expected-commit-sha $env:TAG_SHA
+          if ($LASTEXITCODE -ne 0) {
+            throw "Quarantine extraction failed on signed Windows bundle!"
+          }
+
+          # Confirm all 5 plain-text companion files remained 100% bit-identical to pre-signing candidate
+          foreach ($companion in @(
+            "stellaris_mt.ini",
+            "stellaris_mt.ini.example",
+            "INSTALL.md",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md"
+          )) {
+            $preCompHash  = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $gateExtDir $companion)).Hash.ToLowerInvariant()
+            $postCompHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $signedExtDir $companion)).Hash.ToLowerInvariant()
+            if ($preCompHash -ne $postCompHash) {
+              throw "Companion file '$companion' changed during post-signing repackage ($preCompHash != $postCompHash)!"
+            }
+          }
+
+          # 5. Regenerate & validate CycloneDX 1.5 sbom-win64.cdx.json for signed Windows bundle
+          $origSbomWinPath = Join-Path $dlSec "sbom-win64.cdx.json"
+          $signedSbomPath  = Join-Path $signedCandDir "sbom-win64.cdx.json"
+          $signedBuildRec  = Join-Path $signedCandDir "build-record-win64.json"
+          python .github\Scripts\generate_sbom.py `
+            --platform win64 `
+            --candidate-dir $signedCandDir `
+            --extract-dir (Join-Path $env:RUNNER_TEMP "signed_sbom_extract_win64") `
+            --syft-raw $origSbomWinPath `
+            --sbom-out $signedSbomPath `
+            --build-record-out $signedBuildRec
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to regenerate & validate sbom-win64.cdx.json for signed Windows bundle!"
+          }
+
+          # 6. Run live Microsoft Defender scan on signed ZIP, standalone signed version.dll & extracted signed version.dll
+          $signedDefRepPath = Join-Path $env:RUNNER_TEMP "defender_signed_win64.json"
+          & "$PWD\.github\Scripts\scan_defender.ps1" `
+            -CandidateDir $signedCandDir `
+            -ExtractedDir $signedExtDir `
+            -ReportOut $signedDefRepPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "Microsoft Defender scan failed on signed Windows bundle!"
+          }
+
+          # 7. Promote signed artifacts into publish staging folder & refresh security-report-win64.json, SHA256SUMS.txt & RELEASE_NOTES.md
+          $finalZipPath  = Join-Path $dlDir "stellaris_mt_universal_win64.zip"
+          $finalDllPath  = Join-Path $dlDir "version.dll"
+          $finalSbomPath = Join-Path $dlDir "sbom-win64.cdx.json"
+          $finalRepPath  = Join-Path $dlDir "security-report-win64.json"
+          $sumsPath      = Join-Path $dlDir "SHA256SUMS.txt"
+          $signedManPath = Join-Path $signedCandDir "CANDIDATE_MANIFEST.json"
+
+          Copy-Item -LiteralPath (Join-Path $signedCandDir "stellaris_mt_universal_win64.zip") -Destination $finalZipPath -Force
+          Copy-Item -LiteralPath (Join-Path $signedCandDir "version.dll") -Destination $finalDllPath -Force
+          Copy-Item -LiteralPath $signedSbomPath -Destination $finalSbomPath -Force
+
+          $dllHash     = (Get-FileHash -Algorithm SHA256 -LiteralPath $finalDllPath).Hash.ToLowerInvariant()
+          $zipHash     = (Get-FileHash -Algorithm SHA256 -LiteralPath $finalZipPath).Hash.ToLowerInvariant()
+          $sbomWinHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $finalSbomPath).Hash.ToLowerInvariant()
+          $manWinHash  = (Get-FileHash -Algorithm SHA256 -LiteralPath $signedManPath).Hash.ToLowerInvariant()
+
+          $pyUpdateRep = @(
+            "import json, sys",
+            "sys.path.insert(0, '.github/Scripts')",
+            "from generate_sbom import assert_no_sensitive_leaks",
+            "rep_path, def_path, zip_sha, dll_sha, man_sha, sbom_sha, pre_dll, pre_zip, req_id = sys.argv[1:10]",
+            "rep = json.load(open(rep_path, 'r', encoding='utf-8'))",
+            "drep = json.load(open(def_path, 'r', encoding='utf-8'))",
+            "if drep.get('overall_status') != 'passed': raise SystemExit('Signed Defender report did not pass')",
+            "rep['subject']['zip_sha256'] = zip_sha",
+            "rep['subject']['binary_sha256'] = dll_sha",
+            "rep['subject']['manifest_sha256'] = man_sha",
+            "rep['subject']['sbom_sha256'] = sbom_sha",
+            "eng = drep.get('engine', {})",
+            "rep['scanners']['defender'] = {",
+            "    'status': 'passed',",
+            "    'product_version': eng.get('product_version', ''),",
+            "    'engine_version': eng.get('engine_version', ''),",
+            "    'signature_version': eng.get('signature_version', ''),",
+            "    'signature_last_updated_utc': eng.get('signature_last_updated_utc', ''),",
+            "    'files_scanned': drep.get('files_scanned', 3),",
+            "}",
+            "rep['authenticode_signing'] = {",
+            "    'provider': 'SignPath Foundation',",
+            "    'authenticode_status': 'Valid',",
+            "    'byte_equivalence_verified': True,",
+            "    'unsigned_binary_sha256': pre_dll,",
+            "    'unsigned_zip_sha256': pre_zip,",
+            "    'signing_request_id': req_id,",
+            "}",
+            "assert_no_sensitive_leaks(rep, 'security-report-win64.json')",
+            "with open(rep_path, 'w', encoding='utf-8', newline='\n') as f:",
+            "    json.dump(rep, f, indent=2)",
+            "    f.write('\n')"
+          ) -join "`n"
+          python -c $pyUpdateRep $finalRepPath $signedDefRepPath $zipHash $dllHash $manWinHash $sbomWinHash $env:UNSIGNED_DLL_SHA $env:UNSIGNED_ZIP_SHA "$($env:SIGNING_REQ_ID)"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to update security-report-win64.json for signed Windows bundle!"
+          }
+
+          $repWinHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $finalRepPath).Hash.ToLowerInvariant()
+          $utf8NoBom  = [System.Text.UTF8Encoding]::new($false)
+          $combinedSums = @(
+            "$dllHash  version.dll",
+            "$zipHash  stellaris_mt_universal_win64.zip",
+            "$($env:MAC_DYLIB_SHA)  libstellaris_mt.dylib",
+            "$($env:MAC_ZIP_SHA)  stellaris_mt_v462_macos_arm64.zip",
+            "$sbomWinHash  sbom-win64.cdx.json",
+            "$($env:SBOM_MAC_SHA)  sbom-macos-arm64.cdx.json",
+            "$repWinHash  security-report-win64.json",
+            "$($env:REP_MAC_SHA)  security-report-macos-arm64.json"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText($sumsPath, ($combinedSums + "`n"), $utf8NoBom)
+
+          $notesSrc = Join-Path $PWD "mt\dist\release_notes\$($env:TAG).md"
+          $rawNotes = [System.IO.File]::ReadAllText($notesSrc, [System.Text.Encoding]::UTF8)
+          $rendered = ($rawNotes -replace "`r`n", "`n").
+            Replace("__TAG__", $env:TAG).
+            Replace("__COMMIT_SHA__", $env:TAG_SHA).
+            Replace("__DLL_SHA256__", $dllHash).
+            Replace("__ZIP_SHA256__", $zipHash).
+            Replace("__MACOS_DYLIB_SHA256__", $env:MAC_DYLIB_SHA).
+            Replace("__MACOS_ZIP_SHA256__", $env:MAC_ZIP_SHA).TrimEnd() + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $dlDir "RELEASE_NOTES.md"), $rendered, $utf8NoBom)
+
+          "dll_sha256=$dllHash"            | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_sha256=$zipHash"            | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sbom_win64_sha256=$sbomWinHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "report_win64_sha256=$repWinHash"| Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "[PASS] Finalized SignPath-signed Windows bundle (version.dll=$dllHash, zip=$zipHash)"
 
       - name: Upload verified publish staging bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -8,6 +8,8 @@
 /.github/dependabot.yml             @tom63001
 /.github/requirements-ci.txt        @tom63001
 /.github/requirements-security.txt  @tom63001
+/.github/signpath/                  @tom63001
 /security/                          @tom63001
 /mt/third_party/                    @tom63001
+/CODE_SIGNING_POLICY.md             @tom63001
 /THIRD_PARTY_NOTICES.md             @tom63001

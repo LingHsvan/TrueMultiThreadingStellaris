@@ -257,7 +257,7 @@ def create_synthetic_candidates(
 
 
 def test_1_lockfile_and_sbom_integrity(tmp_root: str) -> None:
-    print("=== [1/5] Testing Third-Party Source Lockfile & CycloneDX 1.5 SBOM Integrity ===")
+    print("=== [1/6] Testing Third-Party Source Lockfile & CycloneDX 1.5 SBOM Integrity ===")
 
     # 1a. Baseline lockfile check against live repo
     res = _run_py_script("verify_dependencies_lock.py", [])
@@ -420,7 +420,7 @@ def test_1_lockfile_and_sbom_integrity(tmp_root: str) -> None:
 
 
 def test_2_vulnerability_evaluation_and_exceptions(tmp_root: str) -> None:
-    print("=== [2/5] Testing Vulnerability Scanning Gate & Time-Bounded Exceptions ===")
+    print("=== [2/6] Testing Vulnerability Scanning Gate & Time-Bounded Exceptions ===")
     vdir = os.path.join(tmp_root, "vuln_tests")
     win_dir, mac_dir, _ = create_synthetic_candidates(vdir)
 
@@ -601,7 +601,7 @@ def test_2_vulnerability_evaluation_and_exceptions(tmp_root: str) -> None:
 
 
 def test_3_candidate_extraction_and_malware_scans(tmp_root: str) -> None:
-    print("=== [3/5] Testing Safe Candidate ZIP Extractor, Defender Pitfalls & ClamAV Gate ===")
+    print("=== [3/6] Testing Safe Candidate ZIP Extractor, Defender Pitfalls & ClamAV Gate ===")
     mdir = os.path.join(tmp_root, "malware_tests")
     win_dir, mac_dir, hashes = create_synthetic_candidates(mdir)
 
@@ -920,7 +920,7 @@ def test_3_candidate_extraction_and_malware_scans(tmp_root: str) -> None:
 
 
 def test_4_release_gate_provenance_and_tamper_rejection(tmp_root: str) -> None:
-    print("=== [4/5] Testing Release Gate Provenance Binding & 1-Byte Tamper Rejection ===")
+    print("=== [4/6] Testing Release Gate Provenance Binding & 1-Byte Tamper Rejection ===")
     rdir = os.path.join(tmp_root, "release_gate_e2e")
     tag = "v1.2.0"
     sha_a = "a" * 40
@@ -1222,7 +1222,7 @@ def _audit_yaml_structure_and_actions(yaml_path: str, is_workflow: bool = True) 
 
 
 def test_5_workflows_sha_pinning_and_leak_audit() -> None:
-    print("=== [5/5] Auditing Workflow YAML Syntax, 100% SHA Pinning & Sensitive Path Leaks ===")
+    print("=== [5/6] Auditing Workflow YAML Syntax, 100% SHA Pinning & Sensitive Path Leaks ===")
     workflows = [
         os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
         os.path.join(REPO_ROOT, ".github", "workflows", "release.yml"),
@@ -1244,8 +1244,11 @@ def test_5_workflows_sha_pinning_and_leak_audit() -> None:
 
     # Audit every owned supply-chain file for leaked personal paths, tokens, or LF/CRLF violations
     owned_files = [
+        "CODE_SIGNING_POLICY.md",
         "security/dependencies.lock.json",
         "security/vuln-exceptions.json",
+        ".github/signpath/artifact-configuration.xml",
+        ".github/Scripts/verify_authenticode_equivalence.py",
         ".github/Scripts/verify_dependencies_lock.py",
         ".github/Scripts/extract_and_verify_candidate.py",
         ".github/Scripts/generate_sbom.py",
@@ -1286,6 +1289,241 @@ def test_5_workflows_sha_pinning_and_leak_audit() -> None:
     print(f"  [PASS] Audited all {len(owned_files)} supply-chain deliverables: 0 personal paths, 0 tokens")
 
 
+def _build_synthetic_signed_pe64(
+    unsigned_pe: bytes,
+    *,
+    pkcs7_der: bytes = b"\x30\x82\x00\x14" + b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02" + b"\x00" * 9,
+    w_revision: int = 0x0200,
+    w_cert_type: int = 0x0002,
+    dw_length_override: Optional[int] = None,
+    pad_byte: int = 0x00,
+    checksum_val: int = 0x00123456,
+    trailing_extra: bytes = b"",
+) -> bytes:
+    """Append a synthetic Authenticode WIN_CERTIFICATE table to a PE32+ image."""
+    buf = bytearray(unsigned_pe)
+    e_lfanew = struct.unpack_from("<I", buf, 0x3C)[0]
+    opt_off = e_lfanew + 24
+
+    pre_len = len(buf)
+    align8_len = (pre_len + 7) & ~7
+    pad_len = align8_len - pre_len
+    if pad_len > 0:
+        buf.extend(bytes([pad_byte]) * pad_len)
+
+    raw_cert_len = 8 + len(pkcs7_der)
+    aligned_cert_len = (raw_cert_len + 7) & ~7
+    cert_pad = b"\x00" * (aligned_cert_len - raw_cert_len)
+    sec_off = align8_len
+    sec_size = aligned_cert_len
+    dw_len = dw_length_override if dw_length_override is not None else sec_size
+
+    struct.pack_into("<I", buf, opt_off + 64, checksum_val)
+    struct.pack_into("<II", buf, opt_off + 144, sec_off, sec_size)
+    buf.extend(struct.pack("<IHH", dw_len, w_revision, w_cert_type))
+    buf.extend(pkcs7_der)
+    buf.extend(cert_pad)
+    if trailing_extra:
+        buf.extend(trailing_extra)
+    return bytes(buf)
+
+
+def test_6_authenticode_equivalence_and_signpath_policy(tmp_root: str) -> None:
+    print("=== [6/6] Testing PE64 Authenticode Byte-Equivalence Verifier & SignPath Policy ===")
+    import xml.etree.ElementTree as ET
+
+    adir = os.path.join(tmp_root, "authenticode_tests")
+    os.makedirs(adir, exist_ok=True)
+
+    # 6a. Valid aligned PE32+ Authenticode signature passes
+    unsigned_aligned = build_minimal_valid_pe64_dll()
+    signed_aligned = _build_synthetic_signed_pe64(unsigned_aligned)
+    u_path = os.path.join(adir, "unsigned_aligned.dll")
+    s_path = os.path.join(adir, "signed_aligned.dll")
+    eq_json = os.path.join(adir, "equiv_summary.json")
+    open(u_path, "wb").write(unsigned_aligned)
+    open(s_path, "wb").write(signed_aligned)
+
+    res_ok = _run_py_script(
+        "verify_authenticode_equivalence.py",
+        ["--unsigned", u_path, "--signed", s_path, "--json-out", eq_json],
+    )
+    _assert_rc(res_ok, True, "Valid aligned Authenticode-signed PE32+")
+    eq_doc = json.load(open(eq_json, "r", encoding="utf-8"))
+    assert eq_doc["status"] == "passed" and eq_doc["alignment_pad_bytes"] == 0
+
+    # 6b. Valid unaligned PE32+ (requiring 5 zero-padding bytes up to 8-byte boundary) passes
+    unsigned_unaligned = unsigned_aligned + b"\x11\x22\x33"
+    signed_unaligned = _build_synthetic_signed_pe64(unsigned_unaligned)
+    u_un_path = os.path.join(adir, "unsigned_unaligned.dll")
+    s_un_path = os.path.join(adir, "signed_unaligned.dll")
+    eq_un_json = os.path.join(adir, "equiv_unaligned.json")
+    open(u_un_path, "wb").write(unsigned_unaligned)
+    open(s_un_path, "wb").write(signed_unaligned)
+    _assert_rc(
+        _run_py_script(
+            "verify_authenticode_equivalence.py",
+            ["--unsigned", u_un_path, "--signed", s_un_path, "--json-out", eq_un_json],
+        ),
+        True,
+        "Valid 8-byte zero-padded unaligned Authenticode-signed PE32+",
+    )
+    assert json.load(open(eq_un_json, "r", encoding="utf-8"))["alignment_pad_bytes"] == 5
+    print("  [PASS] Aligned and 8-byte zero-padded PE32+ Authenticode signatures both pass bit-identity check")
+
+    # 6c. 1-byte code/section tamper outside CheckSum & DataDirectory[4] -> BLOCKED
+    tampered_sec = bytearray(signed_aligned)
+    tampered_sec[0x285] ^= 0x01
+    t_sec_path = os.path.join(adir, "tampered_section.dll")
+    open(t_sec_path, "wb").write(tampered_sec)
+    _assert_rc(
+        _run_py_script("verify_authenticode_equivalence.py", ["--unsigned", u_path, "--signed", t_sec_path]),
+        False,
+        "1-byte section tamper in signed PE32+",
+    )
+
+    # 6d. 1-byte COFF header tamper (TimeDateStamp) -> BLOCKED
+    tampered_hdr = bytearray(signed_aligned)
+    e_lfanew = struct.unpack_from("<I", tampered_hdr, 0x3C)[0]
+    tampered_hdr[e_lfanew + 8] ^= 0xFF
+    t_hdr_path = os.path.join(adir, "tampered_header.dll")
+    open(t_hdr_path, "wb").write(tampered_hdr)
+    _assert_rc(
+        _run_py_script("verify_authenticode_equivalence.py", ["--unsigned", u_path, "--signed", t_hdr_path]),
+        False,
+        "1-byte COFF TimeDateStamp tamper in signed PE32+",
+    )
+
+    # 6e. Non-zero byte in 8-byte alignment padding -> BLOCKED
+    bad_pad = _build_synthetic_signed_pe64(unsigned_unaligned, pad_byte=0x90)
+    bad_pad_path = os.path.join(adir, "bad_pad.dll")
+    open(bad_pad_path, "wb").write(bad_pad)
+    _assert_rc(
+        _run_py_script("verify_authenticode_equivalence.py", ["--unsigned", u_un_path, "--signed", bad_pad_path]),
+        False,
+        "Non-zero byte in 8-byte alignment padding",
+    )
+
+    # 6f. Bad WIN_CERTIFICATE wCertificateType, wRevision, dwLength & trailing extra byte -> ALL BLOCKED
+    bad_cases = [
+        ("bad_cert_type", _build_synthetic_signed_pe64(unsigned_aligned, w_cert_type=0x0001)),
+        ("bad_cert_rev", _build_synthetic_signed_pe64(unsigned_aligned, w_revision=0x0100)),
+        ("bad_dw_length", _build_synthetic_signed_pe64(unsigned_aligned, dw_length_override=16)),
+        ("trailing_extra_byte", _build_synthetic_signed_pe64(unsigned_aligned, trailing_extra=b"\x00")),
+    ]
+    for cname, cbytes in bad_cases:
+        cp = os.path.join(adir, f"{cname}.dll")
+        open(cp, "wb").write(cbytes)
+        _assert_rc(
+            _run_py_script("verify_authenticode_equivalence.py", ["--unsigned", u_path, "--signed", cp]),
+            False,
+            f"Malformed signed PE32+ ({cname})",
+        )
+
+    # Pre-signed "--unsigned" binary rejected
+    _assert_rc(
+        _run_py_script("verify_authenticode_equivalence.py", ["--unsigned", s_path, "--signed", s_path]),
+        False,
+        "Already-signed binary passed as --unsigned",
+    )
+    print(
+        "  [PASS] 1-byte section/header tamper, non-zero pad byte, bad WIN_CERTIFICATE & trailing bytes all fail closed"
+    )
+
+    # 6g. Post-sign SBOM regeneration with --syft-raw <pre_sign_sbom> passes validate_sbom
+    win_cdir, _, _ = create_synthetic_candidates(os.path.join(adir, "post_sign_sbom"))
+    pre_sbom = os.path.join(adir, "pre_sbom.cdx.json")
+    _assert_rc(
+        _run_py_script(
+            "generate_sbom.py",
+            [
+                "--platform", "win64",
+                "--candidate-dir", win_cdir,
+                "--extract-dir", os.path.join(adir, "pre_ext"),
+                "--sbom-out", pre_sbom,
+            ],
+        ),
+        True,
+        "Pre-sign SBOM generation",
+    )
+    # Replace candidate version.dll & zip with signed_aligned
+    signed_dll_sha = _sha256_bytes(signed_aligned)
+    signed_zip_path = os.path.join(win_cdir, "stellaris_mt_universal_win64.zip")
+    with zipfile.ZipFile(signed_zip_path, "r") as zf_in:
+        orig_entries = {i.filename: zf_in.read(i.filename) for i in zf_in.infolist()}
+    orig_entries["version.dll"] = signed_aligned
+    orig_entries["SHA256SUMS.txt"] = f"{signed_dll_sha}  version.dll\n".encode("utf-8")
+    with zipfile.ZipFile(signed_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf_out:
+        for k, v in orig_entries.items():
+            zi = zipfile.ZipInfo(k, date_time=(2026, 12, 14, 0, 0, 0))
+            zi.external_attr = (stat.S_IFREG | 0o644) << 16
+            zf_out.writestr(zi, v)
+    signed_zip_sha = _sha256_file(signed_zip_path)
+    open(os.path.join(win_cdir, "version.dll"), "wb").write(signed_aligned)
+    open(os.path.join(win_cdir, "SHA256SUMS.txt"), "w", encoding="utf-8", newline="\n").write(
+        f"{signed_dll_sha}  version.dll\n{signed_zip_sha}  stellaris_mt_universal_win64.zip\n"
+    )
+    man_p = os.path.join(win_cdir, "CANDIDATE_MANIFEST.json")
+    man_doc = json.load(open(man_p, "r", encoding="utf-8"))
+    man_doc["dll_sha256"] = signed_dll_sha
+    man_doc["zip_sha256"] = signed_zip_sha
+    json.dump(man_doc, open(man_p, "w", encoding="utf-8"), indent=2)
+
+    post_sbom = os.path.join(adir, "post_sbom.cdx.json")
+    _assert_rc(
+        _run_py_script(
+            "generate_sbom.py",
+            [
+                "--platform", "win64",
+                "--candidate-dir", win_cdir,
+                "--extract-dir", os.path.join(adir, "post_ext"),
+                "--syft-raw", pre_sbom,
+                "--sbom-out", post_sbom,
+            ],
+        ),
+        True,
+        "Post-sign SBOM regeneration with --syft-raw pre_sbom",
+    )
+    post_sbom_doc = json.load(open(post_sbom, "r", encoding="utf-8"))
+    assert post_sbom_doc["metadata"]["component"]["hashes"][0]["content"] == signed_dll_sha
+    print("  [PASS] Post-signing CycloneDX 1.5 SBOM refresh updates signed DLL/ZIP digests cleanly")
+
+    # 6h. Verify CODE_SIGNING_POLICY.md SignPath Foundation disclosure + verbatim privacy statement & XML config
+    policy_path = os.path.join(REPO_ROOT, "CODE_SIGNING_POLICY.md")
+    policy_text = open(policy_path, "r", encoding="utf-8").read()
+    req_disclosure = (
+        "Free code signing provided by [SignPath.io](https://signpath.io/), "
+        "certificate by [SignPath Foundation](https://signpath.org/)."
+    )
+    req_privacy = (
+        "This program will not transfer any information to other networked systems unless specifically "
+        "requested by the user or the person installing or operating it."
+    )
+    if req_disclosure not in policy_text:
+        raise AcceptanceTestFailure("CODE_SIGNING_POLICY.md is missing mandatory SignPath Foundation disclosure sentence.")
+    if req_privacy not in policy_text:
+        raise AcceptanceTestFailure("CODE_SIGNING_POLICY.md is missing verbatim SignPath Foundation privacy statement.")
+
+    xml_path = os.path.join(REPO_ROOT, ".github", "signpath", "artifact-configuration.xml")
+    ns = "{http://signpath.io/artifact-configuration/v1}"
+    root_el = ET.parse(xml_path).getroot()
+    if root_el.tag != f"{ns}artifact-configuration":
+        raise AcceptanceTestFailure(f"Unexpected root element in artifact-configuration.xml: {root_el.tag}")
+    zip_el = root_el.find(f"{ns}zip-file")
+    if zip_el is None:
+        raise AcceptanceTestFailure("artifact-configuration.xml missing <zip-file> element.")
+    pe_el = zip_el.find(f"{ns}pe-file")
+    if pe_el is None or pe_el.attrib.get("path") != "version.dll":
+        raise AcceptanceTestFailure("artifact-configuration.xml missing <pe-file path='version.dll'>.")
+    if pe_el.find(f"{ns}authenticode-sign") is None:
+        raise AcceptanceTestFailure("artifact-configuration.xml <pe-file> missing <authenticode-sign>.")
+    allowed_companions = {el.attrib.get("path", "") for el in zip_el.findall(f"{ns}file")}
+    for req_file in ("stellaris_mt.ini", "stellaris_mt.ini.example", "INSTALL.md", "LICENSE", "THIRD_PARTY_NOTICES.md"):
+        if req_file not in allowed_companions:
+            raise AcceptanceTestFailure(f"artifact-configuration.xml missing companion <file path='{req_file}'/>.")
+    print("  [PASS] CODE_SIGNING_POLICY.md disclosures & .github/signpath/artifact-configuration.xml verified")
+
+
 def main() -> int:
     tmp_root = tempfile.mkdtemp(prefix="mts_supply_chain_acceptance_")
     try:
@@ -1294,7 +1532,8 @@ def main() -> int:
         test_3_candidate_extraction_and_malware_scans(tmp_root)
         test_4_release_gate_provenance_and_tamper_rejection(tmp_root)
         test_5_workflows_sha_pinning_and_leak_audit()
-        print("\n=== ALL 5 SUPPLY-CHAIN SECURITY ACCEPTANCE SUITES PASSED (0 failures) ===")
+        test_6_authenticode_equivalence_and_signpath_policy(tmp_root)
+        print("\n=== ALL 6 SUPPLY-CHAIN SECURITY ACCEPTANCE SUITES PASSED (0 failures) ===")
         return 0
     except AcceptanceTestFailure as exc:
         print(f"\n[ACCEPTANCE SUITE FAILED] {exc}", file=sys.stderr)
