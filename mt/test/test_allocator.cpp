@@ -988,8 +988,8 @@ int main() {
     mts::mts_env_unset("MTS_ALLOC_PURGE_DELAY");
     mts::mts_env_set("MTS_ALLOCATOR_PURGE_MS", "1500");
     mts::OptModuleResult r1 = mts::init_opt_allocator(ctx);
-    CHECK(r1.enabled && r1.installed && r1.hooks_ok == 20u,
-          "init_opt_allocator reports 20/20 interposes (got %u)", r1.hooks_ok);
+    CHECK(r1.enabled && r1.installed && r1.hooks_ok == 26u,
+          "init_opt_allocator reports 26/26 interposes (got %u)", r1.hooks_ok);
     CHECK(mts::get_opt_allocator_stats().purge_delay_ms == 1500L,
           "fallback MTS_ALLOCATOR_PURGE_MS=1500 honored when MTS_ALLOC_PURGE_DELAY unset");
 
@@ -1003,8 +1003,8 @@ int main() {
     mts::OptModuleResult r3 = mts::init_opt_allocator(ctx);
     CHECK(r3.installed &&
           mts::get_opt_allocator_stats().purge_delay_ms == 2000L &&
-          mts::get_opt_allocator_stats().hooks_installed == 20u,
-          "default purge_delay_ms==2000 and hooks_installed==20");
+          mts::get_opt_allocator_stats().hooks_installed == 26u,
+          "default purge_delay_ms==2000 and hooks_installed==26");
 
     // C. Pre-hook fallback sized deletes (all 4 overloads)
     // Note: libc++abi's sized/unsized delete implementations delegate to unsized
@@ -1061,14 +1061,17 @@ int main() {
         void* mi_s1 = prevent_alloc_elision(::operator new(64u));
         void* mi_s2 = prevent_alloc_elision(::operator new[](128u));
         void* mi_s3 = prevent_alloc_elision(::operator new(96u, std::align_val_t{64}));
-        void* mi_s4 = prevent_alloc_elision(mi_malloc_aligned(256u, 128u));
+        void* mi_s4 = prevent_alloc_elision(::operator new[](256u, std::align_val_t{128}));
+        void* mi_s5 = prevent_alloc_elision(::operator new[](192u, std::align_val_t{64}));
 
         CHECK(mi_s1 && mi_is_in_heap_region(mi_s1), "post-hook ::operator new in mimalloc region");
         CHECK(mi_s2 && mi_is_in_heap_region(mi_s2), "post-hook ::operator new[] in mimalloc region");
         CHECK(mi_s3 && (reinterpret_cast<uintptr_t>(mi_s3) & 63u) == 0u && mi_is_in_heap_region(mi_s3),
               "post-hook aligned ::operator new in mimalloc region");
         CHECK(mi_s4 && (reinterpret_cast<uintptr_t>(mi_s4) & 127u) == 0u && mi_is_in_heap_region(mi_s4),
-              "post-hook mi_malloc_aligned(128) in mimalloc region");
+              "post-hook aligned ::operator new[](128) in mimalloc region");
+        CHECK(mi_s5 && (reinterpret_cast<uintptr_t>(mi_s5) & 63u) == 0u && mi_is_in_heap_region(mi_s5),
+              "post-hook aligned ::operator new[](64) in mimalloc region");
 
         static_cast<uint8_t*>(mi_s1)[0] = 0x11u;
         static_cast<uint8_t*>(mi_s1)[63] = 0x22u;
@@ -1107,6 +1110,13 @@ int main() {
               after.fallback_aligned_frees == before.fallback_aligned_frees,
               "aligned sized operator delete[] routes mimalloc ptr to mi_free");
 
+        before = after;
+        ::operator delete[](mi_s5, std::align_val_t{64});
+        after = mts::get_opt_allocator_stats();
+        CHECK(after.mi_aligned_frees == before.mi_aligned_frees + 1u &&
+              after.fallback_aligned_frees == before.fallback_aligned_frees,
+              "aligned unsized operator delete[] routes mimalloc ptr to mi_free");
+
         // E. Nullptr safety for all 4 sized delete overloads
         before = after;
         ::operator delete(nullptr, 64u);
@@ -1134,7 +1144,7 @@ int main() {
                     void* p1 = prevent_alloc_elision(::operator new(64u));
                     void* p2 = prevent_alloc_elision(::operator new[](128u));
                     void* p3 = prevent_alloc_elision(::operator new(96u, std::align_val_t{64}));
-                    void* p4 = prevent_alloc_elision(mi_malloc_aligned(256u, 128u));
+                    void* p4 = prevent_alloc_elision(::operator new[](256u, std::align_val_t{128}));
                     static_cast<uint8_t*>(p1)[0] = 1u;
                     static_cast<uint8_t*>(p2)[0] = 2u;
                     static_cast<uint8_t*>(p3)[0] = 3u;

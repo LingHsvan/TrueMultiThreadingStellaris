@@ -816,16 +816,20 @@ static const CountryBypassSnapshot* get_or_build_country_snapshot(
     const bool     in_ai    = (g_ai.in_update_ai.load(std::memory_order_acquire) != 0u);
     const uint64_t cur_tgen = in_ai ? g_ai.ai_tick_gen.load(std::memory_order_acquire) : 0u;
 
-    const CountryBypassSnapshot* cur = atomic_ptr.load(std::memory_order_acquire);
-    if (cur && cur->graph_epoch == graph.epoch && in_ai &&
-        slot_tgen.load(std::memory_order_relaxed) == cur_tgen) {
-        return cur;
+    const CountryBypassSnapshot* cur = nullptr;
+    if (in_ai && slot_tgen.load(std::memory_order_acquire) == cur_tgen) {
+        cur = atomic_ptr.load(std::memory_order_acquire);
+        if (cur && cur->graph_epoch == graph.epoch) {
+            return cur;
+        }
+    } else {
+        cur = atomic_ptr.load(std::memory_order_acquire);
     }
 
     const uint64_t bhash = compute_country_bypass_hash(g_ai.exe_base, graph.epoch, country, allow_always_flag);
     if (cur && cur->graph_epoch == graph.epoch && cur->bypass_hash == bhash) {
         if (in_ai) {
-            slot_tgen.store(cur_tgen, std::memory_order_relaxed);
+            slot_tgen.store(cur_tgen, std::memory_order_release);
         }
         return cur;
     }
@@ -834,7 +838,7 @@ static const CountryBypassSnapshot* get_or_build_country_snapshot(
     cur = atomic_ptr.load(std::memory_order_acquire);
     if (cur && cur->graph_epoch == graph.epoch && cur->bypass_hash == bhash) {
         if (in_ai) {
-            slot_tgen.store(cur_tgen, std::memory_order_relaxed);
+            slot_tgen.store(cur_tgen, std::memory_order_release);
         }
         return cur;
     }
@@ -930,7 +934,7 @@ static const CountryBypassSnapshot* get_or_build_country_snapshot(
     const CountryBypassSnapshot* raw_chosen = chosen.get();
     atomic_ptr.store(raw_chosen, std::memory_order_release);
     if (in_ai) {
-        slot_tgen.store(cur_tgen, std::memory_order_relaxed);
+        slot_tgen.store(cur_tgen, std::memory_order_release);
     }
 
     if (prev_owned) {

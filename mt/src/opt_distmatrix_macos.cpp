@@ -434,16 +434,21 @@ void detour_build_hyperlane_distances(void* self, const PdxArrayRaw<uint32_t>* s
     }
 }
 
-const DistMatrixHookSpec kMacosDistMatrixHookSpecs[1] = {
-    {
+constexpr DistMatrixHookSpec make_macos_distmatrix_hook_spec() noexcept {
+    DistMatrixHookSpec spec{
         "BuildHyperlaneDistances",
         cygnus_macos_rva::kBuildHyperlaneDistances,
-        {
-            0xe9, 0x23, 0xb9, 0x6d, 0xfc, 0x6f, 0x01, 0xa9,
-            0xfa, 0x67, 0x02, 0xa9
-        },
-        12u
+        {},
+        sizeof(cygnus_macos_rva::kBuildHyperlaneSig)
+    };
+    for (size_t i = 0; i < sizeof(cygnus_macos_rva::kBuildHyperlaneSig); ++i) {
+        spec.expected_sig[i] = cygnus_macos_rva::kBuildHyperlaneSig[i];
     }
+    return spec;
+}
+
+const DistMatrixHookSpec kMacosDistMatrixHookSpecs[1] = {
+    make_macos_distmatrix_hook_spec()
 };
 
 } // namespace

@@ -875,6 +875,29 @@ int main() {
             CHECK(reinterpret_cast<JitU64Fn>(far_page)(5ULL) == 10020ULL, "Far detour returned 10020");
             CHECK(mts::hook_uninstall(&rec), "hook_uninstall restored far target");
             CHECK(reinterpret_cast<JitU64Fn>(far_page)(5ULL) == 20ULL, "Restored far target == 20");
+
+            // Reject stolen branch whose target falls inside [target, target + 16) in 16B fallback mode
+            if (rec.used_14byte_jmp) {
+                uint8_t* far_short_br = far_page + 0x100;
+                const uint32_t code_short_br[6] = {
+                    0xF100001Fu, // cmp x0, #0
+                    0x54000040u, // b.eq +8 (-> +12, inside stolen 16B prologue!)
+                    0x91000400u, // add x0, x0, #1
+                    0x91000800u, // add x0, x0, #2 (+12)
+                    0x91000C00u, // add x0, x0, #3 (+16)
+                    0xD65F03C0u  // ret
+                };
+                write_jit_insns(far_short_br, code_short_br, 6u);
+                mts::HookRecord short_rec{};
+                const mts::HookStatus short_st = mts::hook_install_raw(
+                    reinterpret_cast<uintptr_t>(far_short_br),
+                    reinterpret_cast<uintptr_t>(&jit_u64_detour),
+                    nullptr, 0u, &short_rec);
+                CHECK(short_st == mts::HookStatus::ShortBranchInPrologue,
+                      "Reject internal branch inside 16B stolen prologue (got %s)",
+                      mts::hook_status_str(short_st));
+            }
+
             ::munmap(far_page, 16384u);
         }
     }

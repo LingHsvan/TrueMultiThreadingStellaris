@@ -96,11 +96,11 @@ TargetBuildInfo detect_stellaris_target(uintptr_t exe_base) noexcept {
     bool have_text = false;
     uint32_t pos = 0;
     for (uint32_t i = 0; i < mh->ncmds; ++i) {
-        if (pos + sizeof(struct load_command) > mh->sizeofcmds) {
+        if (sizeof(struct load_command) > mh->sizeofcmds - pos) {
             return info;
         }
         const auto* lc = reinterpret_cast<const struct load_command*>(cmds_base + pos);
-        if (lc->cmdsize < sizeof(struct load_command) || pos + lc->cmdsize > mh->sizeofcmds) {
+        if (lc->cmdsize < sizeof(struct load_command) || lc->cmdsize > mh->sizeofcmds - pos) {
             return info;
         }
 

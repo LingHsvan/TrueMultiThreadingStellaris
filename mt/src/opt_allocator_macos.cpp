@@ -344,6 +344,7 @@ void* mts_aligned_alloc(size_t alignment, size_t size) noexcept {
         return ::aligned_alloc(alignment, size);
     }
     if (alignment == 0u || (alignment & (alignment - 1u)) != 0u) {
+        errno = EINVAL;
         return nullptr;
     }
     const size_t eff = (alignment < sizeof(void*)) ? sizeof(void*) : alignment;
@@ -410,6 +411,20 @@ void* mts_op_new_aligned(size_t size, std::align_val_t align) {
     return ::operator new(size, align);
 }
 
+void* mts_op_new_arr_aligned(size_t size, std::align_val_t align) {
+    if (!g_alloc_active.load(std::memory_order_acquire)) {
+        return ::operator new[](size, align);
+    }
+    const size_t a = static_cast<size_t>(align);
+    const size_t eff = (a < sizeof(void*)) ? sizeof(void*) : a;
+    void* p = mi_malloc_aligned(size ? size : 1u, eff);
+    if (p) {
+        MTS_STAT_INC(mi_aligned_allocs);
+        return p;
+    }
+    return ::operator new[](size, align);
+}
+
 void* mts_op_new_nothrow(size_t size, const std::nothrow_t& nt) noexcept {
     if (!g_alloc_active.load(std::memory_order_acquire)) {
         return ::operator new(size, nt);
@@ -465,6 +480,71 @@ void mts_op_delete_aligned(void* ptr, std::align_val_t align) noexcept {
         MTS_STAT_INC(fallback_aligned_frees);
     }
     ::operator delete(ptr, align);
+}
+
+void mts_op_delete_arr_aligned(void* ptr, std::align_val_t align) noexcept {
+    if (!ptr) return;
+    if (is_mi_ptr(ptr)) {
+        MTS_STAT_INC(mi_aligned_frees);
+        mi_free(ptr);
+        return;
+    }
+    if (g_mi_ever_used.load(std::memory_order_acquire)) {
+        MTS_STAT_INC(fallback_aligned_frees);
+    }
+    ::operator delete[](ptr, align);
+}
+
+void mts_op_delete_nothrow(void* ptr, const std::nothrow_t& nt) noexcept {
+    if (!ptr) return;
+    if (is_mi_ptr(ptr)) {
+        MTS_STAT_INC(mi_frees);
+        mi_free(ptr);
+        return;
+    }
+    if (g_mi_ever_used.load(std::memory_order_acquire)) {
+        MTS_STAT_INC(fallback_frees);
+    }
+    ::operator delete(ptr, nt);
+}
+
+void mts_op_delete_arr_nothrow(void* ptr, const std::nothrow_t& nt) noexcept {
+    if (!ptr) return;
+    if (is_mi_ptr(ptr)) {
+        MTS_STAT_INC(mi_frees);
+        mi_free(ptr);
+        return;
+    }
+    if (g_mi_ever_used.load(std::memory_order_acquire)) {
+        MTS_STAT_INC(fallback_frees);
+    }
+    ::operator delete[](ptr, nt);
+}
+
+void mts_op_delete_aligned_nothrow(void* ptr, std::align_val_t align, const std::nothrow_t& nt) noexcept {
+    if (!ptr) return;
+    if (is_mi_ptr(ptr)) {
+        MTS_STAT_INC(mi_aligned_frees);
+        mi_free(ptr);
+        return;
+    }
+    if (g_mi_ever_used.load(std::memory_order_acquire)) {
+        MTS_STAT_INC(fallback_aligned_frees);
+    }
+    ::operator delete(ptr, align, nt);
+}
+
+void mts_op_delete_arr_aligned_nothrow(void* ptr, std::align_val_t align, const std::nothrow_t& nt) noexcept {
+    if (!ptr) return;
+    if (is_mi_ptr(ptr)) {
+        MTS_STAT_INC(mi_aligned_frees);
+        mi_free(ptr);
+        return;
+    }
+    if (g_mi_ever_used.load(std::memory_order_acquire)) {
+        MTS_STAT_INC(fallback_aligned_frees);
+    }
+    ::operator delete[](ptr, align, nt);
 }
 
 void mts_op_delete_sized(void* ptr, std::size_t size) noexcept {
@@ -526,13 +606,15 @@ struct MtsInterposeEntry {
 
 #define MTS_INTERPOSE_ENTRY(rep, tgt) { reinterpret_cast<const void*>(rep), reinterpret_cast<const void*>(tgt) }
 
-using OpNewFn                = void* (*)(size_t);
-using OpNewAlignedFn         = void* (*)(size_t, std::align_val_t);
-using OpNewNothrowFn         = void* (*)(size_t, const std::nothrow_t&);
-using OpDeleteFn             = void  (*)(void*);
-using OpDeleteAlignedFn      = void  (*)(void*, std::align_val_t);
-using OpDeleteSizedFn        = void  (*)(void*, std::size_t);
-using OpDeleteSizedAlignedFn = void  (*)(void*, std::size_t, std::align_val_t);
+using OpNewFn                  = void* (*)(size_t);
+using OpNewAlignedFn           = void* (*)(size_t, std::align_val_t);
+using OpNewNothrowFn           = void* (*)(size_t, const std::nothrow_t&);
+using OpDeleteFn               = void  (*)(void*);
+using OpDeleteAlignedFn        = void  (*)(void*, std::align_val_t);
+using OpDeleteNothrowFn        = void  (*)(void*, const std::nothrow_t&);
+using OpDeleteAlignedNothrowFn = void  (*)(void*, std::align_val_t, const std::nothrow_t&);
+using OpDeleteSizedFn          = void  (*)(void*, std::size_t);
+using OpDeleteSizedAlignedFn   = void  (*)(void*, std::size_t, std::align_val_t);
 
 __attribute__((used))
 static const MtsInterposeEntry g_mts_interposes[] __attribute__((section("__DATA,__interpose"))) = {
@@ -551,6 +633,8 @@ static const MtsInterposeEntry g_mts_interposes[] __attribute__((section("__DATA
                         static_cast<OpNewFn>(&::operator new[])),
     MTS_INTERPOSE_ENTRY(static_cast<OpNewAlignedFn>(&mts_op_new_aligned),
                         static_cast<OpNewAlignedFn>(&::operator new)),
+    MTS_INTERPOSE_ENTRY(static_cast<OpNewAlignedFn>(&mts_op_new_arr_aligned),
+                        static_cast<OpNewAlignedFn>(&::operator new[])),
     MTS_INTERPOSE_ENTRY(static_cast<OpNewNothrowFn>(&mts_op_new_nothrow),
                         static_cast<OpNewNothrowFn>(&::operator new)),
     MTS_INTERPOSE_ENTRY(static_cast<OpNewNothrowFn>(&mts_op_new_arr_nothrow),
@@ -561,6 +645,16 @@ static const MtsInterposeEntry g_mts_interposes[] __attribute__((section("__DATA
                         static_cast<OpDeleteFn>(&::operator delete[])),
     MTS_INTERPOSE_ENTRY(static_cast<OpDeleteAlignedFn>(&mts_op_delete_aligned),
                         static_cast<OpDeleteAlignedFn>(&::operator delete)),
+    MTS_INTERPOSE_ENTRY(static_cast<OpDeleteAlignedFn>(&mts_op_delete_arr_aligned),
+                        static_cast<OpDeleteAlignedFn>(&::operator delete[])),
+    MTS_INTERPOSE_ENTRY(static_cast<OpDeleteNothrowFn>(&mts_op_delete_nothrow),
+                        static_cast<OpDeleteNothrowFn>(&::operator delete)),
+    MTS_INTERPOSE_ENTRY(static_cast<OpDeleteNothrowFn>(&mts_op_delete_arr_nothrow),
+                        static_cast<OpDeleteNothrowFn>(&::operator delete[])),
+    MTS_INTERPOSE_ENTRY(static_cast<OpDeleteAlignedNothrowFn>(&mts_op_delete_aligned_nothrow),
+                        static_cast<OpDeleteAlignedNothrowFn>(&::operator delete)),
+    MTS_INTERPOSE_ENTRY(static_cast<OpDeleteAlignedNothrowFn>(&mts_op_delete_arr_aligned_nothrow),
+                        static_cast<OpDeleteAlignedNothrowFn>(&::operator delete[])),
     MTS_INTERPOSE_ENTRY(static_cast<OpDeleteSizedFn>(&mts_op_delete_sized),
                         static_cast<OpDeleteSizedFn>(&::operator delete)),
     MTS_INTERPOSE_ENTRY(static_cast<OpDeleteSizedFn>(&mts_op_delete_arr_sized),

@@ -34,6 +34,17 @@ static bool parse_bool_str(const char* val, bool default_val) noexcept {
     if (val[0] == '0' || val[0] == 'n' || val[0] == 'N' || val[0] == 'f' || val[0] == 'F') {
         return false;
     }
+    if ((val[0] == 'o' || val[0] == 'O') &&
+        (val[1] == 'n' || val[1] == 'N') &&
+        val[2] == '\0') {
+        return true;
+    }
+    if ((val[0] == 'o' || val[0] == 'O') &&
+        (val[1] == 'f' || val[1] == 'F') &&
+        (val[2] == 'f' || val[2] == 'F') &&
+        val[3] == '\0') {
+        return false;
+    }
     return default_val;
 }
 

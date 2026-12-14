@@ -181,9 +181,19 @@ bool is_arm64_ret(uint32_t insn) noexcept {
     return false;
 }
 
-HookStatus relocate_one_insn(uint32_t insn, uintptr_t pc, uint8_t*& out, uint8_t* out_end) noexcept {
+HookStatus relocate_one_insn(
+    uint32_t  insn,
+    uintptr_t pc,
+    uint8_t*& out,
+    uint8_t*  out_end,
+    uintptr_t reject_start,
+    uintptr_t reject_end) noexcept
+{
     auto need = [&](size_t bytes) -> bool {
         return static_cast<size_t>(out_end - out) >= bytes;
+    };
+    auto is_internal_branch = [&](uintptr_t dst) -> bool {
+        return reject_start < reject_end && dst >= reject_start && dst < reject_end;
     };
 
     // 1. B imm26 / BL imm26
@@ -191,6 +201,7 @@ HookStatus relocate_one_insn(uint32_t insn, uintptr_t pc, uint8_t*& out, uint8_t
         const bool is_link = (insn & 0x80000000u) != 0u;
         const int64_t off  = sign_extend(insn & 0x03FFFFFFu, 26) * 4;
         const uintptr_t dst = static_cast<uintptr_t>(static_cast<int64_t>(pc) + off);
+        if (is_internal_branch(dst)) return HookStatus::ShortBranchInPrologue;
         if (is_link) {
             if (!need(20u)) return HookStatus::PoolExhausted;
             emit_u32(out, 0x58000070u); // LDR X16, #12
@@ -208,6 +219,7 @@ HookStatus relocate_one_insn(uint32_t insn, uintptr_t pc, uint8_t*& out, uint8_t
     if ((insn & 0xFF000010u) == 0x54000000u) {
         const int64_t off  = sign_extend((insn >> 5) & 0x7FFFFu, 19) * 4;
         const uintptr_t dst = static_cast<uintptr_t>(static_cast<int64_t>(pc) + off);
+        if (is_internal_branch(dst)) return HookStatus::ShortBranchInPrologue;
         const uint32_t cond = insn & 0xFu;
         if (cond >= 14u) {
             if (!need(16u)) return HookStatus::PoolExhausted;
@@ -223,9 +235,10 @@ HookStatus relocate_one_insn(uint32_t insn, uintptr_t pc, uint8_t*& out, uint8_t
 
     // 3. CBZ / CBNZ imm19
     if ((insn & 0x7E000000u) == 0x34000000u) {
-        if (!need(20u)) return HookStatus::PoolExhausted;
         const int64_t off  = sign_extend((insn >> 5) & 0x7FFFFu, 19) * 4;
         const uintptr_t dst = static_cast<uintptr_t>(static_cast<int64_t>(pc) + off);
+        if (is_internal_branch(dst)) return HookStatus::ShortBranchInPrologue;
+        if (!need(20u)) return HookStatus::PoolExhausted;
         const uint32_t inv = ((insn & ~(0x7FFFFu << 5)) ^ (1u << 24)) | (5u << 5);
         emit_u32(out, inv);
         emit_abs_jump_x16(out, dst);
@@ -234,9 +247,10 @@ HookStatus relocate_one_insn(uint32_t insn, uintptr_t pc, uint8_t*& out, uint8_t
 
     // 4. TBZ / TBNZ imm14
     if ((insn & 0x7E000000u) == 0x36000000u) {
-        if (!need(20u)) return HookStatus::PoolExhausted;
         const int64_t off  = sign_extend((insn >> 5) & 0x3FFFu, 14) * 4;
         const uintptr_t dst = static_cast<uintptr_t>(static_cast<int64_t>(pc) + off);
+        if (is_internal_branch(dst)) return HookStatus::ShortBranchInPrologue;
+        if (!need(20u)) return HookStatus::PoolExhausted;
         const uint32_t inv = ((insn & ~(0x3FFFu << 5)) ^ (1u << 24)) | (5u << 5);
         emit_u32(out, inv);
         emit_abs_jump_x16(out, dst);
@@ -355,6 +369,7 @@ bool write_code_bytes(uintptr_t addr, const void* bytes, size_t len) noexcept {
 
     // MAP_JIT regions report R|W|X (0x7); toggle thread write permission instead of mach_vm_protect.
     if (rkr == KERN_SUCCESS &&
+        raddr <= static_cast<mach_vm_address_t>(page_start) &&
         (rinfo.protection & (VM_PROT_WRITE | VM_PROT_EXECUTE)) == (VM_PROT_WRITE | VM_PROT_EXECUTE)) {
         JitWriteGuard jw;
         store_code_bytes(addr, bytes, len);
@@ -414,7 +429,8 @@ HookStatus install_raw_locked(
     uintptr_t      detour_addr,
     const uint8_t* expected_sig,
     size_t         expected_sig_len,
-    HookRecord*    out_record) noexcept
+    HookRecord*    out_record,
+    void**         out_orig_trampoline = nullptr) noexcept
 {
     if (!target_addr || !detour_addr || !out_record) {
         return HookStatus::InvalidArg;
@@ -474,12 +490,15 @@ HookStatus install_raw_locked(
             out_record->entry_stub_addr = reinterpret_cast<uintptr_t>(bridge);
         }
 
+        const uintptr_t reject_start = use_near_4b ? 0u : target_addr;
+        const uintptr_t reject_end   = use_near_4b ? 0u : (target_addr + patch_len);
         uint8_t* tp = tramp;
         uint8_t* const t_end = tramp + kTrampMax - 16u;
         for (uint32_t k = 0; k < n_stolen; ++k) {
             uint32_t insn = 0;
             std::memcpy(&insn, out_record->orig_bytes + k * 4u, 4u);
-            const HookStatus rs = relocate_one_insn(insn, target_addr + k * 4u, tp, t_end);
+            const HookStatus rs = relocate_one_insn(
+                insn, target_addr + k * 4u, tp, t_end, reject_start, reject_end);
             if (rs != HookStatus::Ok) {
                 out_record->status = rs;
                 return rs;
@@ -488,6 +507,14 @@ HookStatus install_raw_locked(
         emit_abs_jump_x16(tp, target_addr + patch_len);
         mts_icache_invalidate(tramp, static_cast<size_t>(tp - tramp));
         out_record->trampoline_addr = reinterpret_cast<uintptr_t>(tramp);
+    }
+
+    // Publish trampoline pointer before patching target bytes so concurrent callers
+    // entering the detour immediately after target patching never observe nullptr.
+    if (out_orig_trampoline) {
+        __atomic_store_n(out_orig_trampoline,
+                         reinterpret_cast<void*>(out_record->trampoline_addr),
+                         __ATOMIC_RELEASE);
     }
 
     // Patch target bytes
@@ -501,6 +528,9 @@ HookStatus install_raw_locked(
     }
 
     if (!write_code_bytes(target_addr, patch_buf, patch_len)) {
+        if (out_orig_trampoline) {
+            __atomic_store_n(out_orig_trampoline, static_cast<void*>(nullptr), __ATOMIC_RELEASE);
+        }
         out_record->status = HookStatus::ProtectFailed;
         return HookStatus::ProtectFailed;
     }
@@ -611,7 +641,8 @@ bool mts_install_detour(
         reinterpret_cast<uintptr_t>(detour_fn),
         expected_sig,
         sig_len,
-        &slot.record);
+        &slot.record,
+        out_orig_trampoline);
     if (st != HookStatus::Ok) {
         hook_logf("DETOUR FAIL %-32s target=0x%llx status=%s",
                   label, static_cast<unsigned long long>(target), hook_status_str(st));
@@ -619,7 +650,6 @@ bool mts_install_detour(
     }
 
     g_detours[g_detour_count++] = slot;
-    *out_orig_trampoline = reinterpret_cast<void*>(slot.record.trampoline_addr);
 
     hook_logf("DETOUR OK   %-32s target=0x%llx tramp=0x%llx mode=%s (%uB)",
               label,
@@ -644,6 +674,10 @@ bool mts_apply_code_patch(
     }
 
     std::lock_guard<MtsLock> g(g_hook_lock);
+    if (g_patch_count >= kMaxCodePatches) {
+        hook_logf("PATCH  FAIL %-32s reason=patch_table_full", label);
+        return false;
+    }
     if (ranges_overlap_locked(target, len)) {
         hook_logf("PATCH  FAIL %-32s target=0x%llx reason=overlap",
                   label, static_cast<unsigned long long>(target));
@@ -666,14 +700,12 @@ bool mts_apply_code_patch(
         return false;
     }
 
-    if (g_patch_count < kMaxCodePatches) {
-        ManagedCodePatch& p = g_patches[g_patch_count++];
-        std::snprintf(p.name, sizeof(p.name), "%s", label);
-        p.target_addr = target;
-        p.len         = len;
-        std::memcpy(p.orig_bytes, saved, len);
-        p.installed   = true;
-    }
+    ManagedCodePatch& p = g_patches[g_patch_count++];
+    std::snprintf(p.name, sizeof(p.name), "%s", label);
+    p.target_addr = target;
+    p.len         = len;
+    std::memcpy(p.orig_bytes, saved, len);
+    p.installed   = true;
 
     hook_logf("PATCH  OK   %-32s target=0x%llx len=%zuB",
               label, static_cast<unsigned long long>(target), len);

@@ -1,5 +1,6 @@
 #include "config.h"
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -235,7 +236,11 @@ IniLoadResult config_load_ini_file(const char* ini_path) {
     size_t total_read = 0;
     while (total_read < to_read) {
         ssize_t n = ::read(fd, buf.data() + total_read, to_read - total_read);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         total_read += static_cast<size_t>(n);
     }
     ::close(fd);

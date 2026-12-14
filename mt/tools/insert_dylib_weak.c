@@ -59,15 +59,16 @@ static int inject_slice(int fd, uint64_t slice_offset, uint64_t slice_size, cons
     }
 
     uint64_t min_sect_off = UINT64_MAX;
+    int has_code_signature = 0;
     uint32_t pos = 0;
     for (uint32_t i = 0; i < mh.ncmds; ++i) {
-        if (pos + sizeof(struct load_command) > mh.sizeofcmds) {
+        if (sizeof(struct load_command) > mh.sizeofcmds - pos) {
             fprintf(stderr, "insert_dylib_weak: truncated load command %u\n", i);
             free(cmds);
             return 1;
         }
         const struct load_command* lc = (const struct load_command*)(cmds + pos);
-        if (lc->cmdsize < sizeof(struct load_command) || pos + lc->cmdsize > mh.sizeofcmds) {
+        if (lc->cmdsize < sizeof(struct load_command) || lc->cmdsize > mh.sizeofcmds - pos) {
             fprintf(stderr, "insert_dylib_weak: invalid load command %u size %u\n", i, lc->cmdsize);
             free(cmds);
             return 1;
@@ -88,17 +89,29 @@ static int inject_slice(int fd, uint64_t slice_offset, uint64_t slice_size, cons
                 }
             }
         } else if (lc->cmd == LC_SEGMENT_64) {
-            if (lc->cmdsize >= sizeof(struct segment_command_64)) {
-                const struct segment_command_64* seg = (const struct segment_command_64*)lc;
-                if (strcmp(seg->segname, SEG_TEXT) == 0) {
-                    const struct section_64* sects = (const struct section_64*)(cmds + pos + sizeof(struct segment_command_64));
-                    for (uint32_t s = 0; s < seg->nsects; ++s) {
-                        if (sects[s].offset != 0 && (uint64_t)sects[s].offset < min_sect_off) {
-                            min_sect_off = (uint64_t)sects[s].offset;
-                        }
+            if (lc->cmdsize < sizeof(struct segment_command_64)) {
+                fprintf(stderr, "insert_dylib_weak: truncated LC_SEGMENT_64 command %u\n", i);
+                free(cmds);
+                return 1;
+            }
+            const struct segment_command_64* seg = (const struct segment_command_64*)lc;
+            if ((uint64_t)seg->nsects * sizeof(struct section_64) >
+                (uint64_t)(lc->cmdsize - sizeof(struct segment_command_64))) {
+                fprintf(stderr, "insert_dylib_weak: LC_SEGMENT_64 nsects (%u) exceeds cmdsize (%u)\n",
+                        seg->nsects, lc->cmdsize);
+                free(cmds);
+                return 1;
+            }
+            if (strncmp(seg->segname, SEG_TEXT, 16) == 0) {
+                const struct section_64* sects = (const struct section_64*)(cmds + pos + sizeof(struct segment_command_64));
+                for (uint32_t s = 0; s < seg->nsects; ++s) {
+                    if (sects[s].offset != 0 && (uint64_t)sects[s].offset < min_sect_off) {
+                        min_sect_off = (uint64_t)sects[s].offset;
                     }
                 }
             }
+        } else if (lc->cmd == LC_CODE_SIGNATURE) {
+            has_code_signature = 1;
         }
         pos += lc->cmdsize;
     }
@@ -165,6 +178,10 @@ static int inject_slice(int fd, uint64_t slice_offset, uint64_t slice_size, cons
     free(cmds);
     printf("insert_dylib_weak: injected LC_LOAD_WEAK_DYLIB '%s' (%u bytes, ncmds=%u, sizeofcmds=%u)\n",
            dylib_path, new_cmdsize, mh.ncmds, mh.sizeofcmds);
+    if (has_code_signature) {
+        printf("insert_dylib_weak: note: LC_CODE_SIGNATURE is present; ad-hoc re-signing is required "
+               "(codesign --force --sign - <binary>, without --options runtime)\n");
+    }
     return 0;
 }
 
@@ -221,6 +238,12 @@ int main(int argc, char** argv) {
             if (cputype == CPU_TYPE_ARM64) {
                 uint64_t off = (uint64_t)OSSwapBigToHostInt32(fa.offset);
                 uint64_t sz = (uint64_t)OSSwapBigToHostInt32(fa.size);
+                if (off > file_size || sz > file_size - off) {
+                    fprintf(stderr, "insert_dylib_weak: arm64 FAT slice out of bounds (off=%llu sz=%llu file=%llu)\n",
+                            (unsigned long long)off, (unsigned long long)sz, (unsigned long long)file_size);
+                    close(fd);
+                    return 1;
+                }
                 rc = inject_slice(fd, off, sz, dylib_path);
                 found = 1;
                 break;
@@ -249,6 +272,12 @@ int main(int argc, char** argv) {
             if (cputype == CPU_TYPE_ARM64) {
                 uint64_t off = OSSwapBigToHostInt64(fa.offset);
                 uint64_t sz = OSSwapBigToHostInt64(fa.size);
+                if (off > file_size || sz > file_size - off) {
+                    fprintf(stderr, "insert_dylib_weak: arm64 FAT64 slice out of bounds (off=%llu sz=%llu file=%llu)\n",
+                            (unsigned long long)off, (unsigned long long)sz, (unsigned long long)file_size);
+                    close(fd);
+                    return 1;
+                }
                 rc = inject_slice(fd, off, sz, dylib_path);
                 found = 1;
                 break;

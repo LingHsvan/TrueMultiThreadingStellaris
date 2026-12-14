@@ -553,6 +553,14 @@ struct SchedulerState {
     RenderFrameFn         orig_render_frame    = nullptr;
 
     void reset() noexcept {
+        if (threads != nullptr) {
+            tls_key.destroy();
+            for (uint32_t i = 0u; i < kMaxSchedThreads; ++i) {
+                threads[i].~SchedThreadState();
+            }
+            std::free(threads);
+            threads = nullptr;
+        }
         this->~SchedulerState();
         ::new (static_cast<void*>(this)) SchedulerState();
     }

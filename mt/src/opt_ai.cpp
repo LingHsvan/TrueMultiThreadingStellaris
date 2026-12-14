@@ -64,10 +64,6 @@ static inline uint64_t fnv1a_mix_u64(uint64_t h, uint64_t v) noexcept {
     return h;
 }
 
-static inline bool lex_less(int64_t d1, uint32_t h1, int64_t d2, uint32_t h2) noexcept {
-    return (d1 < d2) || (d1 == d2 && h1 < h2);
-}
-
 static inline double qpc_elapsed_ms(int64_t t0, int64_t t1, int64_t freq) noexcept {
     if (freq <= 0 || t1 <= t0) {
         return 0.0;
@@ -819,7 +815,7 @@ static const CountryBypassSnapshot* get_or_build_country_snapshot(
             !build_country_bypass_snapshot(graph, edges, build_weighted, fresh_mut.get()))
         {
             // Cache immutable negative sentinel so slot.lock is NEVER re-entered on fallback!
-            fresh_mut->snap_uid    = g_next_snap_uid.fetch_add(1u, std::memory_order_relaxed);
+            fresh_mut->snap_uid    = detail_ai::g_next_snap_uid.fetch_add(1u, std::memory_order_relaxed);
             fresh_mut->graph_epoch = graph.epoch;
             fresh_mut->bypass_hash = bhash;
             fresh_mut->num_nodes   = graph.num_nodes;

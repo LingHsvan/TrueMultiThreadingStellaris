@@ -106,7 +106,7 @@ static_assert(sizeof(PdxTriangularMatrixRaw<int64_t>) == 48, "CTriangularMatrix 
 struct DistMatrixHookSpec {
     const char* name;
     uint32_t    rva;
-    uint8_t     expected_sig[12];
+    uint8_t     expected_sig[16];
     size_t      sig_len;
 };
 
