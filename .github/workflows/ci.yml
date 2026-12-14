@@ -171,7 +171,7 @@ jobs:
           }
 
       - name: Upload release candidate artifact (reused verbatim for local live verification & release)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stellaris-mt-candidate-win64
           path: |
@@ -321,7 +321,7 @@ jobs:
           PY
 
       - name: Upload macOS arm64 release candidate artifact (v4.6.2 / 9281 ONLY)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stellaris-mt-candidate-macos-arm64
           path: |
@@ -373,7 +373,7 @@ jobs:
             -ReportOut (Join-Path $outDir "defender-report-win64.json")
 
       - name: Upload sanitized Microsoft Defender report artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stellaris-mt-defender-report-win64
           path: ${{ runner.temp }}/defender_out/defender-report-win64.json
@@ -596,7 +596,7 @@ jobs:
             --report-macos-out "${OUT}/security-report-macos-arm64.json"
 
       - name: Upload sanitized CycloneDX SBOMs, build records & security reports
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stellaris-mt-security-reports
           path: |
