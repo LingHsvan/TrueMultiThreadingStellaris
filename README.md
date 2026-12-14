@@ -126,9 +126,13 @@ The included `stellaris_mt.ini` works **out of the box**, or you can open it in 
 
 > **Troubleshooting**: If **`stellaris_mt.log` does not appear** after launching Stellaris, verify that `version.dll` and `stellaris_mt.ini` sit directly next to `stellaris.exe` (not inside a subfolder).
 >
+> **Multiplayer Compatibility (Cross-OS & Cross-ISA Verified)**: `stellaris_mt` is **fully multiplayer-compatible**. Because it never alters game rules, save formats, or vanilla checksums (`9281` / `b9c5`) and preserves bit-exact simulation math (verified in live multi-month **Windows `x64` AVX2 <-> macOS Apple Silicon `arm64` NEON** sessions under `-deepsyncscan` with **`0` OOS**):
+> - **Mixed lobbies work**: You can join or host lobbies with vanilla players without checksum mismatches or desyncs (note that Clausewitz lockstep paces the lobby to the slowest connected machine).
+> - **Best multiplayer speedup**: Have all human players in the lobby install `stellaris_mt` (`version.dll` on Windows / `libstellaris_mt.dylib` on Apple Silicon macOS) so every peer simulates ticks at full multi-threaded speed.
+>
 > **16 GB RAM + Heavy Modpacks (`40+ Mods / 4+ GB Texture Packs + 600+ Stars`) & Commit Diagnostics**: `opt_allocator` uses demand-committed 64 KiB slices + `MEM_DECOMMIT` + abandoned-segment reclamation by default — saving `4–6 GB` of Commit Charge **relative to `v1.1.x`'s eager 32 MiB pre-commit policy and early/mid-game save commit baselines** — and automatically triggers an emergency purge (logging exact pre/post purge deltas) if system commit exceeds `85%`. **Important physical boundary**: under ultra-heavy modpacks (such as **`40+ mods / 4+ GB texture packs + 600+ stars`**), **even pure vanilla Stellaris without any plugin** reaches **`20–22 GB` of system-wide Commit Charge within 10 minutes**. Therefore, **16 GB physical RAM** machines **must**: (1) configure a **`>= 24–32 GB` Windows system Pagefile**, (2) close background commit consumers (**`WSL2` via `wsl --shutdown` and browser processes**) before launching the game, and (3) enable **`[preset_low_memory_16gb]` (`MTS_LOW_MEM_MODE = 1`)** in `stellaris_mt.ini`. Setting **`MTS_MEM_DIAG = 1`** logs exact `mi_arenas` (`mi_is_in_heap_region`), `gpu_wc` driver write-combine buffers, Top-4 `large>=16M` blocks, and `large16m_by_dll` caller-DLL `VirtualAlloc >= 16 MiB` attribution directly to `stellaris_mt.log`.
 >
-> Prefer compiling `version.dll` yourself? See [Build From Source](#build-from-source-windows-x64) below.
+> **Verify Download Provenance & Security Reports**: Every GitHub Release publishes cryptographic build-provenance attestations (for **both** the `.zip` archives and the extracted `version.dll` / `libstellaris_mt.dylib`), CycloneDX 1.5 SBOMs, and Microsoft Defender + ClamAV scan reports — see [Supply-Chain Security & Binary Verification](#supply-chain-security--binary-verification) below, or compile from source via [Build From Source](#build-from-source-windows-x64).
 
 ### Uninstall
 Close Stellaris and delete `version.dll`, `stellaris_mt.ini`, and `stellaris_mt.log` (plus `stellaris_mt.ini.example`) from the Stellaris folder. Zero game files or saves are modified.
@@ -246,6 +250,24 @@ powershell -ExecutionPolicy Bypass -File .github\Scripts\verify_static.ps1
   bash mt/build_macos.sh --test     # Builds mt/build_macos/libstellaris_mt.dylib & runs all 6 arm64 test suites
   bash mt/dist/install_macos.sh     # Installs libstellaris_mt.dylib + stellaris_mt.ini & generates launcher helper
   ```
+
+---
+
+## Supply-Chain Security & Binary Verification
+
+Every official release candidate passes a multi-stage automated supply-chain gate before publication (`.github/workflows/ci.yml` & `.github/workflows/release.yml`):
+
+1. **Locked Third-Party Sources**: `security/dependencies.lock.json` locks every tracked file of statically linked `microsoft/mimalloc` (`v2.2.7`, commit `6a53d72d46a1`) by LF-normalized SHA-256 and Git blob OID (`verify_dependencies_lock.py`, read-only in CI).
+2. **Dual-Engine Malware Scanning**: Both raw release `.zip` archives and safely extracted binaries/scripts are scanned by **Microsoft Defender** (`scan_defender.ps1`, verifying engine freshness, threat-detection history, and pre/post-scan SHA-256 parity) and **ClamAV** (`verify_security_scans.py`).
+3. **CycloneDX 1.5 SBOM & Vulnerability Gating**: Per-platform SBOMs (`sbom-win64.cdx.json`, `sbom-macos-arm64.cdx.json` — explicitly including statically linked `mimalloc` PURL/CPE and root binary digests) and sanitized scan reports (`security-report-win64.json`, `security-report-macos-arm64.json`) are scanned with **Grype** + **`pip-audit`** (re-scanned weekly via `security-rescan.yml`) and attached directly to each GitHub Release.
+4. **Cryptographic Build Provenance (ZIPs & Extracted Binaries)**: Releases sign SLSA build provenance via `actions/attest-build-provenance` for **both** the `.zip` packages **and** the standalone `version.dll` / `libstellaris_mt.dylib` binaries, so you can verify an already-installed file in your game folder at any time using [GitHub CLI](https://cli.github.com/):
+
+```powershell
+# Verify downloaded release archive OR already-extracted binary directly in your Stellaris folder:
+gh attestation verify stellaris_mt_universal_win64.zip --repo tom63001/TrueMultiThreadingStellaris
+gh attestation verify version.dll --repo tom63001/TrueMultiThreadingStellaris
+gh attestation verify libstellaris_mt.dylib --repo tom63001/TrueMultiThreadingStellaris
+```
 
 ---
 

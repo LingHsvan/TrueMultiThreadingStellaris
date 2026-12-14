@@ -1567,7 +1567,14 @@ MacAiThreadCache* get_or_alloc_ai_tls() noexcept {
 #if defined(__APPLE__)
     if (!g_ai.tls_key_ok || !g_ai.threads) return nullptr;
     auto* tc = static_cast<MacAiThreadCache*>(pthread_getspecific(g_ai.tls_key));
-    if (tc) return tc;
+    if (tc) {
+        const uintptr_t p    = reinterpret_cast<uintptr_t>(tc);
+        const uintptr_t base = reinterpret_cast<uintptr_t>(g_ai.threads);
+        const uintptr_t end  = base + sizeof(MacAiThreadCache) * kMaxAiThreads;
+        if (p >= base && p < end && ((p - base) % sizeof(MacAiThreadCache)) == 0u) {
+            return tc;
+        }
+    }
     const uint32_t idx = g_ai.thread_count.fetch_add(1u, std::memory_order_acq_rel);
     if (idx >= kMaxAiThreads) {
         g_ai.thread_count.fetch_sub(1u, std::memory_order_acq_rel);
@@ -2753,6 +2760,7 @@ void shutdown_opt_mac_ai() {
 
 #if defined(__APPLE__)
     if (g_ai.tls_key_ok) {
+        (void)pthread_setspecific(g_ai.tls_key, nullptr);
         (void)pthread_key_delete(g_ai.tls_key);
         g_ai.tls_key_ok = false;
     }

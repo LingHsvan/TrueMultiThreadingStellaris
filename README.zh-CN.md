@@ -126,9 +126,13 @@ Stellaris/
 
 > **常见问题**：如果启动游戏后**没有生成 `stellaris_mt.log`**，99% 是因为解压时多套了一层子文件夹，请确认 `version.dll` 和 `stellaris_mt.ini` 就躺在 `stellaris.exe` 旁边。
 >
+> **多人联机说明（已通过跨系统 / 跨指令集架构实机验证）**：本插件**完全支持多人联机**。由于插件零删减游戏规则、不修改存档结构与原版联机校验和（`9281` / `b9c5`），且并行归约保持位精确确定性（已通过 **Windows `x64` AVX2 <-> macOS Apple Silicon `arm64` NEON** 开启引擎最严格 `-deepsyncscan` 深度同步扫描的多月实机联机测试，**`0` OOS 零失步**）：
+> - **支持单边/混装进房**：你自己装插件、房主或队友不装也能正常进房联机且不失步（注：群星锁步联机的整体推进速度受房间内最慢那台机器的木桶效应限制）；
+> - **全员加速最佳实践**：推荐房间内所有玩家都安装本插件（Windows 装 `version.dll`，Apple Silicon Mac 装 `libstellaris_mt.dylib`），全员共同获得最高后期推演速度。
+>
 > **16 GB 内存 + 重度 Mod（`40+ Mod / 4+ GB 贴图包 + 600+ 星`）与虚拟内存诊断（`MTS_MEM_DIAG`）**：现版 `opt_allocator` 默认采用 64 KiB 按需提交（`eager_commit=0`）+ 真实反提交（`MEM_DECOMMIT`）+ 退出线程孤儿段即时回收——其中“节省 `4–6 GB` 提交量”为**相对 `v1.1.x` 预提交 32 MiB 段策略及存档前中期提交量的实测节省**，并在系统总提交率超过 `85%` 时自动触发紧急回收与回收前/后精确差值日志。**重要物理边界说明**：在超重度 Mod 组合（如 **`40+ Mod / 4+ GB 贴图包 + 600+ 星`**）下，**即便纯原版无插件**也会在开局 10 分钟内达到 **`20–22 GB` 系统提交量（Commit Charge）**；因此 **16 GB 物理内存**机器**必须**：(1) 配置 **`>= 24–32 GB` Windows 系统页面文件**；(2) 在启动游戏前关闭 `WSL2`（执行 `wsl --shutdown` 释放 `vmmemWSL`）及浏览器等后台大内存进程；(3) 在 `stellaris_mt.ini` 中取消注释 **`[preset_low_memory_16gb]`（`MTS_LOW_MEM_MODE = 1`）**。排查提交占用时可开启 **`MTS_MEM_DIAG = 1`**，直接在 `stellaris_mt.log` 中输出精确 `mi_arenas`（`mi_is_in_heap_region` 位图归因）、`gpu_wc` 显卡驱动写合并缓冲拆分、Top-4 大块与 `large16m_by_dll`（`>= 16 MiB` `VirtualAlloc` 调用方 DLL 归因）。
 >
-> 也支持自行从源码编译 `version.dll`，详见下方[从源码编译](#从源码编译-windows-x64)。
+> **下载文件构建来源与安全报告核验**：每次正式版 Release 均附带 CycloneDX 1.5 SBOM、Microsoft Defender + ClamAV 双引擎扫描报告，并为压缩包及解压后的独立 `version.dll` / `libstellaris_mt.dylib` 签发 GitHub 构建来源证明，详见下方[供应链安全与二进制来源校验](#供应链安全与二进制来源校验)；也支持自行[从源码编译](#从源码编译-windows-x64)。
 
 ### 卸载方法
 关闭游戏后，直接删除游戏根目录下的 `version.dll`、`stellaris_mt.ini`（以及 `stellaris_mt.log`、`stellaris_mt.ini.example`）即可**完全无痕还原**，本插件不会修改任何游戏本体文件或存档格式。
@@ -246,6 +250,24 @@ powershell -ExecutionPolicy Bypass -File .github\Scripts\verify_static.ps1
   bash mt/build_macos.sh --test     # 编译 mt/build_macos/libstellaris_mt.dylib 并运行全部 6 套 arm64 测试
   bash mt/dist/install_macos.sh     # 一键部署 libstellaris_mt.dylib + stellaris_mt.ini 并生成免重签启动脚本
   ```
+
+---
+
+## 供应链安全与二进制来源校验
+
+每个正式候选发布包在上线前均经过自动化供应链安全门禁校验（`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`）：
+
+1. **第三方源码哈希锁定**：`security/dependencies.lock.json` 对静态编译进 `version.dll` 的 `microsoft/mimalloc`（`v2.2.7`，上游提交 `6a53d72d46a1`）全部 63 个跟踪文件锁定 LF 归一化 SHA-256 与 Git Blob OID，任何未授权字节改动在构建前即被拦截。
+2. **双引擎恶意软件扫描**：对候选 `.zip` 压缩包与经路径安全提取的二进制/脚本同时执行 **Microsoft Defender**（`scan_defender.ps1`，核查病毒库时效、时间窗威胁记录与扫描前后 SHA-256 一致性）与 **ClamAV**（`verify_security_scans.py`）扫描。
+3. **分平台 CycloneDX 1.5 SBOM 与已知漏洞门禁**：每次发布均独立附带 `sbom-win64.cdx.json`、`sbom-macos-arm64.cdx.json`（显式包含静态链接的 `mimalloc` PURL/CPE 与根二进制哈希）及脱敏安全报告 `security-report-win64.json`、`security-report-macos-arm64.json`，经 **Grype** + **`pip-audit`** 阻断高危漏洞并由 `security-rescan.yml` 每周用新漏洞库复扫。
+4. **单文件与压缩包双重构建来源证明（Attestation）**：Release 同时为 `.zip` 压缩包**以及解压后的独立 `version.dll` 与 `libstellaris_mt.dylib`** 签发 GitHub 构建来源证明，你可随时在游戏目录下通过 [GitHub CLI](https://cli.github.com/) 一键核验文件是否由官方受保护流水线构建且未被篡改：
+
+```powershell
+# 既可校验下载的压缩包，也可随时直接校验游戏根目录里已解压保留的二进制文件：
+gh attestation verify stellaris_mt_universal_win64.zip --repo tom63001/TrueMultiThreadingStellaris
+gh attestation verify version.dll --repo tom63001/TrueMultiThreadingStellaris
+gh attestation verify libstellaris_mt.dylib --repo tom63001/TrueMultiThreadingStellaris
+```
 
 ---
 

@@ -37,7 +37,8 @@ Delete `version.dll` and `stellaris_mt.ini` (and optional `stellaris_mt.log`) fr
 - **Bit-exactness & Cross-Platform Multiplayer verified:**
   - **Stellaris v4.6.2 (`9281`)**: **100.000% SHA-256 bit-identical** `debug_dumpgamestate` parity on 30-day test saves (`9,529,518 bytes`, `0` diffs; `3,846,550` live shadow checks + `15,011+` combat shadow checks, `0` mismatches), 80-year continuous 5,000-star stability run (`2220 -> 2300`, `0` crashes, flat `PeakWS = 5,268 MB`), and `149.7M+` live modded shadow checks on historical v4.6.1 (`25d2`) with `0` mismatches.
   - **Stellaris v3.14.1592653 (`b9c5`)**: **100.000% SHA-256 bit-identical** `debug_dumpgamestate` parity on 30-day test saves (`11,859,109 bytes`, `random_count` delta `0`), plus `4.81M` new-game smoke shadow checks across all 9/9 modules with `0` mismatches.
-  - **Cross-OS & Cross-ISA Live Multiplayer**: Verified across **Windows `x64` (AVX2) <-> macOS Apple Silicon `arm64` (NEON)** dual-client live multiplayer over multiple in-game months with **`-deepsyncscan`** enabled and **`0` OOS**.
+  - **Cross-OS & Cross-ISA Live Multiplayer**: Verified across **Windows `x64` (AVX2) <-> macOS Apple Silicon `arm64` (NEON)** dual-client live multiplayer over multiple in-game months with **`-deepsyncscan`** enabled and **`0` OOS** (works in mixed lobbies with vanilla peers; having all human players install `stellaris_mt` unlocks full multi-threaded tick speed for the entire lobby).
+- **Supply-Chain Provenance & SBOM Verification:** Official GitHub Releases publish CycloneDX 1.5 SBOMs (`sbom-*.cdx.json`), Microsoft Defender + ClamAV + Grype scan reports (`security-report-*.json`), and SLSA build-provenance attestations for both the `.zip` archives and standalone binaries (`gh attestation verify version.dll --repo tom63001/TrueMultiThreadingStellaris` / `gh attestation verify libstellaris_mt.dylib --repo tom63001/TrueMultiThreadingStellaris`).
 
 ---
 

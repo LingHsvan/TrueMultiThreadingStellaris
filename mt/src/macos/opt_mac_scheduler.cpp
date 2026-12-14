@@ -259,6 +259,7 @@ void MacLockFreeTaskSlab::shutdown() {
         return;
     }
     if (tls_key_ok_) {
+        ::pthread_setspecific(tls_key_, nullptr);
         ::pthread_key_delete(tls_key_);
         tls_key_ok_ = false;
     }
@@ -279,7 +280,12 @@ MacLockFreeTaskSlab::ThreadCache* MacLockFreeTaskSlab::get_thread_cache() noexce
     }
     auto* tc = static_cast<ThreadCache*>(::pthread_getspecific(tls_key_));
     if (tc) {
-        return tc;
+        const uintptr_t p    = reinterpret_cast<uintptr_t>(tc);
+        const uintptr_t base = reinterpret_cast<uintptr_t>(threads_);
+        const uintptr_t end  = base + sizeof(ThreadCache) * kMaxThreads;
+        if (p >= base && p < end && ((p - base) % sizeof(ThreadCache)) == 0u) {
+            return tc;
+        }
     }
     const uint32_t slot = thread_count_.fetch_add(1u, std::memory_order_acq_rel);
     if (slot >= kMaxThreads) {
@@ -990,10 +996,17 @@ struct alignas(kAppleCacheLine) MacSchedulerState {
 MacSchedulerState g_sched{};
 
 inline SchedThreadState* get_sched_tls_fast() noexcept {
-    if (!g_sched.tls_key_ok) {
+    if (!g_sched.tls_key_ok || !g_sched.threads) {
         return nullptr;
     }
-    return static_cast<SchedThreadState*>(::pthread_getspecific(g_sched.tls_key));
+    auto* ts = static_cast<SchedThreadState*>(::pthread_getspecific(g_sched.tls_key));
+    if (!ts) {
+        return nullptr;
+    }
+    const uintptr_t p    = reinterpret_cast<uintptr_t>(ts);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(g_sched.threads);
+    const uintptr_t end  = base + sizeof(SchedThreadState) * kMaxSchedThreads;
+    return (p >= base && p < end && ((p - base) % sizeof(SchedThreadState)) == 0u) ? ts : nullptr;
 }
 
 SchedThreadState* get_or_alloc_sched_tls() noexcept {
@@ -2013,6 +2026,7 @@ void shutdown_opt_mac_scheduler() {
     g_sched.task_slab.shutdown();
 
     if (g_sched.tls_key_ok) {
+        ::pthread_setspecific(g_sched.tls_key, nullptr);
         ::pthread_key_delete(g_sched.tls_key);
         g_sched.tls_key_ok = false;
     }
