@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 
+#include "test_pal.h"
 #include "hook.h"
 #include "mt_module.h"
 #include "opt_daily.h"
@@ -17,7 +18,6 @@
 #include <random>
 #include <set>
 #include <vector>
-#include <windows.h>
 
 namespace {
 
@@ -182,6 +182,7 @@ uint16_t vanilla_sector_astar_ref(
 // ============================================================================
 // Test 1: Hook Spec Table, Zero Duplicates, Zero-Overhead Disabled Path
 // ============================================================================
+#ifdef _WIN32
 void test_hook_specs_and_disabled() {
     std::printf("[Test 1] Hook spec table & disabled path...\n");
     size_t count = 0;
@@ -219,6 +220,7 @@ void test_hook_specs_and_disabled() {
     mts::append_opt_daily_json(jbuf, sizeof(jbuf), &jpos);
     CHECK(std::strcmp(jbuf, "{\"enabled\": false}") == 0, "disabled JSON exact");
 }
+#endif // _WIN32
 
 // ============================================================================
 // Test 2: D1 Sector Hop BFS Exhaustive Parity + Inadmissible Hop Matrix Safety
@@ -407,17 +409,16 @@ void test_d1_sector_bfs() {
     CHECK(mismatches == 0, "0/2000 mismatches between sector_hop_bfs_core and vanilla A* reference");
 
     // 2C: Quick 5,000-system speed sanity benchmark (10,000 queries)
-    LARGE_INTEGER freq{}, t0{}, t1{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t0);
+    const int64_t freq = test_qpc_freq();
+    const int64_t t0 = test_qpc_now();
     uint64_t sink = 0;
     for (int q = 0; q < 10000; ++q) {
         uint16_t e_out = 0;
         sink += mts::sector_hop_bfs_core(renv, &robjs[q % RN], &robjs[(q * 37) % RN], &e_out, 1u, 10u, 4u, true);
     }
-    QueryPerformanceCounter(&t1);
-    const double us_per_call = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 /
-                               static_cast<double>(freq.QuadPart) / 10000.0;
+    const int64_t t1 = test_qpc_now();
+    const double us_per_call = static_cast<double>(t1 - t0) * 1e6 /
+                               static_cast<double>(freq) / 10000.0;
     std::printf("  D1 throughput: %.3f us/call (sink=%llu)\n", us_per_call, static_cast<unsigned long long>(sink));
     CHECK(us_per_call < 20.0, "D1 BFS average < 20 us/call");
 }
@@ -563,10 +564,9 @@ void test_5k_galaxy_and_avx2_bench() {
     CHECK(mismatches == 0, "0/500 mismatches on 5,000-star galaxy vs vanilla reference");
 
     // Measure 5,000-star D1 fast BFS vs vanilla O(N) init reference across 2,000 queries
-    LARGE_INTEGER freq{}, t0{}, t1{}, t2{};
-    QueryPerformanceFrequency(&freq);
+    const int64_t freq = test_qpc_freq();
     uint64_t sink_fast = 0, sink_van = 0;
-    QueryPerformanceCounter(&t0);
+    int64_t t0 = test_qpc_now();
     for (int q = 0; q < 2000; ++q) {
         const int cid = q % 50;
         const int s = cid * 100 + ((q * 7) % 100);
@@ -574,7 +574,7 @@ void test_5k_galaxy_and_avx2_bench() {
         uint16_t ef = 0;
         sink_fast += mts::sector_hop_bfs_core(env, &objs[s], &objs[t], &ef, static_cast<uint32_t>(cid), static_cast<uint32_t>(cid * 10 + 1), 4u, true);
     }
-    QueryPerformanceCounter(&t1);
+    int64_t t1 = test_qpc_now();
     for (int q = 0; q < 2000; ++q) {
         const int cid = q % 50;
         const int s = cid * 100 + ((q * 7) % 100);
@@ -582,9 +582,9 @@ void test_5k_galaxy_and_avx2_bench() {
         uint16_t ev = 0;
         sink_van += vanilla_sector_astar_ref(env, &objs[s], &objs[t], &ev, static_cast<uint32_t>(cid), static_cast<uint32_t>(cid * 10 + 1), 4u, true);
     }
-    QueryPerformanceCounter(&t2);
-    const double fast_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
-    const double van_ms  = static_cast<double>(t2.QuadPart - t1.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+    int64_t t2 = test_qpc_now();
+    const double fast_ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(freq);
+    const double van_ms  = static_cast<double>(t2 - t1) * 1000.0 / static_cast<double>(freq);
     std::printf("  5k-star 2,000 sector queries: fast=%.3f ms vs van_ref=%.3f ms (%.1fx speedup, sink_match=%d)\n",
                 fast_ms, van_ms, (fast_ms > 0.0 ? van_ms / fast_ms : 0.0), (sink_fast == sink_van ? 1 : 0));
     CHECK(sink_fast == sink_van, "5k-star fast vs vanilla aggregate checksum exact match");
@@ -597,17 +597,17 @@ void test_5k_galaxy_and_avx2_bench() {
     std::vector<uint8_t> mdefs(512 * mts::daily_rva::kModDefStride, 0u);
     const bool cpu_avx2 = mts::daily_cpu_supports_avx2();
     int64_t s_avx = 0, s_sca = 0;
-    QueryPerformanceCounter(&t0);
+    t0 = test_qpc_now();
     for (int k = 0; k < 500000; ++k) {
         s_avx += mts::mod_lookup_dual_avx2(mids.data(), mvals.data(), 64, (k & 63) * 5 + 3, 999, mdefs.data(), cpu_avx2);
     }
-    QueryPerformanceCounter(&t1);
+    t1 = test_qpc_now();
     for (int k = 0; k < 500000; ++k) {
         s_sca += mts::mod_lookup_dual_avx2(mids.data(), mvals.data(), 64, (k & 63) * 5 + 3, 999, mdefs.data(), false);
     }
-    QueryPerformanceCounter(&t2);
-    const double avx_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
-    const double sca_ms = static_cast<double>(t2.QuadPart - t1.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+    t2 = test_qpc_now();
+    const double avx_ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(freq);
+    const double sca_ms = static_cast<double>(t2 - t1) * 1000.0 / static_cast<double>(freq);
     std::printf("  D3 500k dual mod lookups (len=64): avx2=%.3f ms vs scalar=%.3f ms (%.2fx speedup, exact=%d)\n",
                 avx_ms, sca_ms, (avx_ms > 0.0 ? sca_ms / avx_ms : 0.0), (s_avx == s_sca ? 1 : 0));
     CHECK(s_avx == s_sca, "D3 AVX2 vs scalar 500k checksum exact match");
@@ -618,7 +618,9 @@ void test_5k_galaxy_and_avx2_bench() {
 
 int main() {
     std::printf("=== Stage 3B opt_daily Standalone Unit Tests ===\n");
+#ifdef _WIN32
     test_hook_specs_and_disabled();
+#endif
     test_d1_sector_bfs();
     test_d3_mod_avx2();
     test_d3_hull_regen_quick();

@@ -317,8 +317,10 @@ struct AiResumableSlotMeta {
 };
 
 // Per-thread L1/L2-resident query cache & telemetry (zero locks!).
+#ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4324)
+#endif
 struct alignas(64) AiThreadCache {
     static constexpr size_t kResumableSlots = 8u;
     static constexpr size_t kTagSets        = 8u;
@@ -350,7 +352,9 @@ struct alignas(64) AiThreadCache {
     AiThreadCache(const AiThreadCache&) = delete;
     AiThreadCache& operator=(const AiThreadCache&) = delete;
 };
+#ifdef _MSC_VER
 #pragma warning(pop)
+#endif
 
 // Release lazily-allocated scratch buffers inside an AiThreadCache (safe on VirtualAlloc'd instances).
 void release_ai_thread_cache_scratch(AiThreadCache* tc) noexcept;

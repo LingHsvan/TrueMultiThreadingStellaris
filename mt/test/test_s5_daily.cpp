@@ -1,3 +1,4 @@
+#include "test_pal.h"
 #include "hook.h"
 #include "opt_s5_daily.h"
 
@@ -7,11 +8,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include <windows.h>
 
+#ifdef _WIN32
 namespace mts {
 bool run_s5_pacing_fixes_selftest();
 }
+#endif
 
 namespace {
 
@@ -27,6 +29,7 @@ void check(bool cond, const char* msg) {
     }
 }
 
+#ifdef _WIN32
 void test_verify_table() {
     const mts::S5DailyVerifyEntry* entries = nullptr;
     const size_t n = mts::get_s5_daily_verify_table(&entries);
@@ -107,6 +110,7 @@ void test_verify_table() {
         CloseHandle(hf);
     }
 }
+#endif // _WIN32
 
 void test_fixed_mul_and_q7() {
     // Normal & extreme signed values for s5_fixed_mul_exact
@@ -194,14 +198,18 @@ void test_pool_stress() {
 }
 
 void test_pacing_fixes() {
+#ifdef _WIN32
     check(mts::run_s5_pacing_fixes_selftest(),
           "S5A7 double ABI + outer-render gate & S5A8 64-fleet TryMidTickRender checkpoint");
+#endif
 }
 
 } // namespace
 
 int main() {
+#ifdef _WIN32
     test_verify_table();
+#endif
     test_fixed_mul_and_q7();
     test_mod_find_id_avx2();
     test_lpt_bucket_order();

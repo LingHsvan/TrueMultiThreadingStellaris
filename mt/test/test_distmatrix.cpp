@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 
+#include "test_pal.h"
 #include "../src/hook.h"
 #include "../src/mt_module.h"
 #include "../src/opt_distmatrix.h"
@@ -39,15 +40,11 @@ inline double qpc_ms(uint64_t ticks, uint64_t freq) {
 }
 
 inline uint64_t now_qpc() {
-    LARGE_INTEGER li{};
-    QueryPerformanceCounter(&li);
-    return static_cast<uint64_t>(li.QuadPart);
+    return mts::mts_qpc_now();
 }
 
 inline uint64_t get_qpc_freq() {
-    LARGE_INTEGER li{};
-    QueryPerformanceFrequency(&li);
-    return static_cast<uint64_t>(li.QuadPart);
+    return mts::mts_qpc_freq();
 }
 
 // Exact integer sqrt matching Stellaris 0x00a9f481..0x00a9f4c1
@@ -466,6 +463,7 @@ SyntheticGalaxy generate_stellaris_galaxy(int32_t num_slots, uint32_t seed) {
 // ============================================================================
 // Test 1: Prologue Signature Verification against stellaris.exe
 // ============================================================================
+#ifdef _WIN32
 void test_stellaris_signature() {
     std::printf("\n=== Test 1: Stellaris v4.6.2 Prologue Signature Verification ===\n");
     const char* exe_path = "D:\\SteamLibrary\\steamapps\\common\\Stellaris_4.6.2\\stellaris.exe";
@@ -526,6 +524,7 @@ void test_stellaris_signature() {
         }
     }
 }
+#endif // _WIN32
 
 // ============================================================================
 // Test 2: Adversarial Edge Cases (Ties, Zero-Weight Cycles, Parallel Edges, Disconnected)
@@ -827,8 +826,8 @@ struct MockGalacticObject {
     uint8_t raw[0x660];
 };
 
-static bool __fastcall mock_is_valid_true(void*)  { return true; }
-static bool __fastcall mock_is_valid_false(void*) { return false; }
+static bool MTS_FASTCALL mock_is_valid_true(void*)  { return true; }
+static bool MTS_FASTCALL mock_is_valid_false(void*) { return false; }
 
 void test_stellaris_pool_layout_and_fallbacks() {
     std::printf("\n=== Test 5: Exact Stellaris CEntityPool/CGalacticObject ABI & Fallbacks ===\n");
@@ -919,6 +918,7 @@ void test_stellaris_pool_layout_and_fallbacks() {
 // ============================================================================
 // Test 6: Module Lifecycle, Disabled/Enabled JSON Formatting & Hook Contract
 // ============================================================================
+#ifdef _WIN32
 void test_module_contract_and_json() {
     std::printf("\n=== Test 6: Module Contract & JSON Telemetry ===\n");
     SetEnvironmentVariableW(L"MTS_OPT_DISTMATRIX", nullptr);
@@ -942,6 +942,7 @@ void test_module_contract_and_json() {
     mts::shutdown_opt_distmatrix(false);
     std::printf("  [PASS] Disabled init + JSON contract verified: %s\n", json_buf);
 }
+#endif // _WIN32
 
 // ============================================================================
 // Test 7: Shadow-Verify Engine (MTS_DISTMATRIX_VERIFY Exact Match & Injection)
@@ -1100,12 +1101,16 @@ int main() {
     std::printf(" Hardware concurrency: %u logical threads\n", std::thread::hardware_concurrency());
     std::printf("=================================================================\n");
 
+#ifdef _WIN32
     test_stellaris_signature();
+#endif
     test_adversarial_edge_cases();
     test_5000_star_equivalence_and_perf();
     test_10000_star_perf();
     test_stellaris_pool_layout_and_fallbacks();
+#ifdef _WIN32
     test_module_contract_and_json();
+#endif
     test_shadow_verify_engine();
 
     std::printf("\n=================================================================\n");

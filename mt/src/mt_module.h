@@ -1,25 +1,28 @@
 #pragma once
 
+#include "pal/pal_platform.h"
+
 #include <cstddef>
 #include <cstdint>
-#include <windows.h>
 
 namespace mts {
 
 using MtLogFn = void (*)(const char* fmt, ...);
 
 struct MtContext {
-    uintptr_t exe_base             = 0;
-    HMODULE   exe_module           = nullptr;
-    HMODULE   dll_module           = nullptr;
-    uint32_t  physical_cores       = 0;
-    uint32_t  logical_processors   = 0;
-    uint32_t  l3_group_count       = 0;
-    bool      is_asymmetric_vcache = false;
-    uint64_t  vcache_ccd_mask      = 0;
-    uint64_t  other_ccd_mask       = 0;
-    bool      is_amd_cpu           = false;
-    MtLogFn   log_fn               = nullptr;
+    uintptr_t       exe_base             = 0;
+    MtsModuleHandle exe_module           = nullptr;
+    MtsModuleHandle dll_module           = nullptr;
+    uint32_t        physical_cores       = 0;
+    uint32_t        logical_processors   = 0;
+    uint32_t        l3_group_count       = 0;
+    bool            is_asymmetric_vcache = false;
+    uint64_t        vcache_ccd_mask      = 0;
+    uint64_t        other_ccd_mask       = 0;
+    bool            is_amd_cpu           = false;
+    MtLogFn         log_fn               = nullptr;
+    uint32_t        perf_cores           = 0;
+    uint32_t        efficiency_cores     = 0;
 };
 
 struct OptModuleResult {
@@ -73,6 +76,8 @@ void mts_uninstall_all_detours();
 // Environment variable parsers.
 bool mts_env_bool(const wchar_t* name, bool default_val);
 int  mts_env_int(const wchar_t* name, int default_val);
+bool mts_env_bool(const char* name, bool default_val);
+int  mts_env_int(const char* name, int default_val);
 
 // Safe bounded JSON printf helper for append_opt_*_json implementations.
 void mts_json_appendf(char* buf, size_t buf_cap, size_t* pos, const char* fmt, ...);

@@ -15,8 +15,17 @@ import re
 import struct
 import sys
 
-import pefile
+try:
+    import pefile
+except ImportError:
+    pefile = None
+
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs
+try:
+    from capstone import CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
+except ImportError:
+    CS_ARCH_ARM64 = None
+    CS_MODE_LITTLE_ENDIAN = None
 
 STELLARIS_EXE = r"D:\SteamLibrary\steamapps\common\Stellaris\stellaris.exe"
 STELLARIS_EXE_V462 = r"D:\SteamLibrary\steamapps\common\Stellaris_4.6.2\stellaris.exe"
@@ -148,7 +157,7 @@ def extract_opt_module_hooks(src_path: str):
     return entries
 
 
-def detect_exe_target(pe: pefile.PE) -> str:
+def detect_exe_target(pe) -> str:
     ts = pe.FILE_HEADER.TimeDateStamp
     sz = pe.OPTIONAL_HEADER.SizeOfImage
     if ts == V314_TIMESTAMP and sz == V314_SIZE_OF_IMAGE:
@@ -156,8 +165,195 @@ def detect_exe_target(pe: pefile.PE) -> str:
     return "4.6.2"
 
 
+V452_MACOS_UUID = bytes.fromhex("e648ce6903fa3458bc95434d578f36a9")
+V452_MACOS_TEXT_VMADDR = 0x100000000
+V452_MACOS_TEXT_VMSIZE = 0x02FF8000
+V452_MACOS_DEFAULT_BIN = os.path.expanduser(
+    "~/Library/Application Support/Steam/steamapps/common/Stellaris/stellaris.app/Contents/MacOS/stellaris.orig"
+)
+V452_MACOS_DISTMATRIX_HOOK = (
+    "BuildHyperlaneDistances",
+    0x00576DD0,
+    bytes([0xE9, 0x23, 0xB9, 0x6D, 0xFC, 0x6F, 0x01, 0xA9,
+           0xFA, 0x67, 0x02, 0xA9, 0xF8, 0x5F, 0x03, 0xA9]),
+)
+
+
+def _select_arm64_macho(fat_or_thin):
+    import lief
+    if hasattr(fat_or_thin, "take"):
+        for i in range(len(fat_or_thin)):
+            b = fat_or_thin.at(i)
+            if b.header.cpu_type == lief.MachO.Header.CPU_TYPE.ARM64:
+                return b
+        return None
+    if getattr(fat_or_thin, "header", None) and fat_or_thin.header.cpu_type == lief.MachO.Header.CPU_TYPE.ARM64:
+        return fat_or_thin
+    return None
+
+
+def verify_macho_main(args) -> int:
+    import lief
+
+    if CS_ARCH_ARM64 is None:
+        print("  [FAIL] capstone ARM64 support not available")
+        return 1
+
+    bin_path = args.bin or V452_MACOS_DEFAULT_BIN
+    if not os.path.exists(bin_path):
+        alt = bin_path[:-5] if bin_path.endswith(".orig") else bin_path
+        if os.path.exists(alt):
+            bin_path = alt
+    if not os.path.exists(bin_path):
+        print(f"  [FAIL] Mach-O binary not found: {bin_path}")
+        return 1
+
+    print("=== [1] Mach-O Header, LC_UUID, __TEXT & LC_FUNCTION_STARTS Verification ===")
+    print(f"  Binary    : {bin_path}")
+    parsed = lief.MachO.parse(bin_path)
+    if not parsed:
+        print("  [FAIL] lief.MachO.parse returned empty")
+        return 1
+
+    arm64 = _select_arm64_macho(parsed)
+    if arm64 is None:
+        print("  [FAIL] No ARM64 slice found in Mach-O binary")
+        return 1
+
+    errors = 0
+    subtype = int(arm64.header.cpu_subtype) & 0xFF
+    print(f"  CPU       : ARM64 (subtype=0x{subtype:02x})")
+    if subtype == 2:
+        print("  [FAIL] CPU_SUBTYPE_ARM64E detected (unsupported/unsafe for inline hooks)")
+        errors += 1
+
+    uuid_cmd = arm64.uuid
+    uuid_bytes = bytes(uuid_cmd.uuid) if uuid_cmd else b""
+    uuid_hex = uuid_bytes.hex()
+    print(f"  LC_UUID   : {uuid_hex}")
+    if uuid_bytes != V452_MACOS_UUID:
+        print(f"  [FAIL] LC_UUID mismatch (expected {V452_MACOS_UUID.hex()})")
+        errors += 1
+    else:
+        print("  [PASS] LC_UUID matches Stellaris Cygnus v4.5.2 (9776)")
+
+    text_seg = arm64.get_segment("__TEXT")
+    if text_seg is None:
+        print("  [FAIL] __TEXT segment missing")
+        return 1
+    print(f"  __TEXT    : vmaddr=0x{text_seg.virtual_address:x}, vmsize=0x{text_seg.virtual_size:08x}")
+    if text_seg.virtual_address != V452_MACOS_TEXT_VMADDR or text_seg.virtual_size != V452_MACOS_TEXT_VMSIZE:
+        print("  [FAIL] __TEXT bounds mismatch")
+        errors += 1
+
+    fn_starts = arm64.function_starts
+    if not fn_starts or not fn_starts.functions:
+        print("  [FAIL] LC_FUNCTION_STARTS missing or empty")
+        errors += 1
+        fn_set = set()
+    else:
+        fns = list(fn_starts.functions)
+        unaligned = [f for f in fns if (f & 3) != 0]
+        print(f"  LC_FUNCTION_STARTS : {len(fns)} entries, unaligned={len(unaligned)}")
+        if unaligned:
+            print(f"  [FAIL] Unaligned function starts detected: {unaligned[:5]}")
+            errors += 1
+        fn_set = set(fns)
+
+    print("\n=== [2] ARM64 Hook Prologue Signature & Capstone Safety Check ===")
+    hook_name, rva, expected_sig = V452_MACOS_DISTMATRIX_HOOK
+    if (rva & 3) != 0:
+        print(f"  [FAIL] {hook_name} RVA 0x{rva:08x} is not 4-byte aligned")
+        errors += 1
+    if fn_set and rva not in fn_set:
+        print(f"  [FAIL] {hook_name} RVA 0x{rva:08x} not present in LC_FUNCTION_STARTS")
+        errors += 1
+
+    va = text_seg.virtual_address + rva
+    actual = bytes(arm64.get_content_from_virtual_address(va, 16))
+    if actual != expected_sig:
+        print(f"  [FAIL] {hook_name} 16B signature mismatch @ 0x{rva:08x}: got {actual.hex()}")
+        errors += 1
+    else:
+        print(f"  [PASS] {hook_name} @ 0x{rva:08x}: 16/16 prologue bytes match")
+
+    cs = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+    cs.detail = True
+    insns = list(cs.disasm(actual, va))
+    if len(insns) != 4:
+        print(f"  [FAIL] Expected 4 ARM64 instructions in 16B prologue, decoded {len(insns)}")
+        errors += 1
+    else:
+        supported_pc_rel = {"b", "bl", "b.eq", "b.ne", "cbz", "cbnz", "tbz", "tbnz", "adr", "adrp", "ldr", "prfm"}
+        for idx, ins in enumerate(insns):
+            if ins.mnemonic.startswith("ret"):
+                print(f"  [FAIL] Prologue instruction {idx} at 0x{ins.address:x} is RET ({ins.mnemonic} {ins.op_str})")
+                errors += 1
+            elif ins.mnemonic in supported_pc_rel:
+                print(f"  [NOTE] PC-rel/branch insn in stolen window: {ins.mnemonic} {ins.op_str}")
+        print("  [PASS] 16B prologue cleanly decodes 4 instructions: " +
+              " ; ".join(f"{ins.mnemonic} {ins.op_str}" for ins in insns))
+
+    if args.dylib:
+        print(f"\n=== [3] Dylib Dependency & LC_LOAD_DYLIB Whitelist Check ({args.dylib}) ===")
+        if not os.path.exists(args.dylib):
+            print(f"  [FAIL] Built dylib not found: {args.dylib}")
+            errors += 1
+        else:
+            dl_parsed = lief.MachO.parse(args.dylib)
+            dl_arm64 = _select_arm64_macho(dl_parsed)
+            if dl_arm64 is None:
+                print("  [FAIL] Built dylib lacks ARM64 slice")
+                errors += 1
+            else:
+                id_libs = [
+                    lib.name for lib in dl_arm64.libraries
+                    if lib.command == lief.MachO.LoadCommand.TYPE.ID_DYLIB
+                ]
+                libs = [
+                    lib.name for lib in dl_arm64.libraries
+                    if lib.command != lief.MachO.LoadCommand.TYPE.ID_DYLIB
+                ]
+                print(f"  Install name    : {id_libs}")
+                print(f"  Dependencies ({len(libs)}): {libs}")
+                bad_libs = [
+                    name for name in libs
+                    if not (name.startswith("/usr/lib/") or name.startswith("/System/Library/"))
+                ]
+                if bad_libs:
+                    print(f"  [FAIL] Disallowed external dylib dependency(s): {bad_libs}")
+                    errors += 1
+                else:
+                    print("  [PASS] All dylib dependencies strictly within Apple /usr/lib and /System/Library")
+                rpaths = [cmd for cmd in dl_arm64.commands if cmd.command == lief.MachO.LoadCommand.TYPE.RPATH]
+                if rpaths:
+                    print(f"  [FAIL] Unexpected LC_RPATH in {args.dylib}: {[r.path for r in rpaths]}")
+                    errors += 1
+                else:
+                    print("  [PASS] Zero LC_RPATH commands in built dylib")
+
+    print(f"\n=== Verification Summary: {errors} error(s) ===")
+    return 0 if errors == 0 else 1
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Static & binary verification for stellaris_mt.dll")
+    parser = argparse.ArgumentParser(description="Static & binary verification for stellaris_mt")
+    parser.add_argument(
+        "--format",
+        choices=["pe", "macho"],
+        default="pe",
+        help="Target binary format: 'pe' (Windows, default) or 'macho' (macOS ARM64)",
+    )
+    parser.add_argument(
+        "--bin",
+        default=None,
+        help="Path to Mach-O stellaris binary (--format macho)",
+    )
+    parser.add_argument(
+        "--dylib",
+        default=None,
+        help="Path to built libstellaris_mt.dylib to validate LC_LOAD_DYLIB whitelist (--format macho)",
+    )
     parser.add_argument(
         "--target",
         choices=["auto", "4.6.2", "3.14"],
@@ -170,6 +366,13 @@ def main() -> int:
         help="Path to stellaris.exe (default: auto-resolved from Stellaris_4.6.2 / Stellaris_3.14 / Stellaris)",
     )
     args = parser.parse_args()
+
+    if args.format == "macho":
+        return verify_macho_main(args)
+
+    if pefile is None:
+        print("  [FAIL] pefile package is required for --format pe")
+        return 1
 
     errors = 0
     if args.exe:

@@ -1,3 +1,5 @@
+#ifdef _WIN32
+
 #include "../src/target_detect.h"
 #include "../src/v314/v314_dispatch.h"
 #include "../src/probe.h"
@@ -304,3 +306,155 @@ int main() {
     std::printf("\n=== Target Detect Self-Test Summary: %d failure(s) ===\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
+
+#else // __APPLE__ ARM64
+
+#include "../src/target_detect.h"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <mach-o/dyld.h>
+#include <mach-o/fat.h>
+#include <mach-o/loader.h>
+#include <mach/machine.h>
+#include <vector>
+
+static int g_failures = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "[FAIL] %s (line %d)\n", (msg), __LINE__); \
+        ++g_failures; \
+    } else { \
+        std::printf("[PASS] %s\n", (msg)); \
+    } \
+} while (0)
+
+static void write_synthetic_macho(
+    std::vector<uint8_t>& buf,
+    cpu_subtype_t         subtype,
+    const uint8_t*        uuid16,
+    uint64_t              text_vmsize,
+    bool                  write_distmatrix_sig)
+{
+    buf.assign(0x00600000u, 0u);
+    auto* mh = reinterpret_cast<struct mach_header_64*>(buf.data());
+    mh->magic      = MH_MAGIC_64;
+    mh->cputype    = CPU_TYPE_ARM64;
+    mh->cpusubtype = subtype;
+    mh->filetype   = MH_EXECUTE;
+    mh->ncmds      = 2;
+    mh->sizeofcmds = sizeof(struct uuid_command) + sizeof(struct segment_command_64);
+
+    size_t pos = sizeof(struct mach_header_64);
+    auto* uc = reinterpret_cast<struct uuid_command*>(buf.data() + pos);
+    uc->cmd     = LC_UUID;
+    uc->cmdsize = sizeof(struct uuid_command);
+    std::memcpy(uc->uuid, uuid16, 16);
+    pos += sizeof(struct uuid_command);
+
+    auto* sc = reinterpret_cast<struct segment_command_64*>(buf.data() + pos);
+    sc->cmd     = LC_SEGMENT_64;
+    sc->cmdsize = sizeof(struct segment_command_64);
+    std::memcpy(sc->segname, "__TEXT\0\0\0\0\0\0\0\0\0\0", 16);
+    sc->vmaddr  = 0x100000000ULL;
+    sc->vmsize  = text_vmsize;
+
+    if (write_distmatrix_sig) {
+        std::memcpy(buf.data() + mts::target_const::kV452MacosDistMatrixOff,
+                    mts::target_const::kV452MacosDistMatrixSig,
+                    sizeof(mts::target_const::kV452MacosDistMatrixSig));
+    }
+}
+
+int main() {
+    std::printf("=== stellaris_mt macOS ARM64 Target Detect Self-Test ===\n");
+
+    // 1. Null and non-Mach-O safety
+    CHECK(mts::detect_stellaris_target(0).target == mts::StellarisTarget::Unsupported,
+          "detect_stellaris_target(0) safely returns Unsupported");
+
+    std::vector<uint8_t> junk(4096, 0xCC);
+    CHECK(mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(junk.data())).target ==
+              mts::StellarisTarget::Unsupported,
+          "detect_stellaris_target rejects non-Mach-O buffer");
+
+    // 2. Host test binary is Unsupported
+    const uintptr_t self_base = reinterpret_cast<uintptr_t>(_dyld_get_image_header(0));
+    const mts::TargetBuildInfo self_info = mts::detect_stellaris_target(self_base);
+    CHECK(self_info.target == mts::StellarisTarget::Unsupported && self_info.text_vmsize > 0,
+          "detect_stellaris_target classifies test_target_detect as Unsupported");
+
+    // 3. Synthetic Cygnus v4.5.2 Mach-O header matching invariants
+    std::vector<uint8_t> syn;
+    write_synthetic_macho(syn, CPU_SUBTYPE_ARM64_ALL, mts::target_const::kV452MacosUuid,
+                          mts::target_const::kV452MacosTextVmSize, true);
+    const mts::TargetBuildInfo ok_info = mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(syn.data()));
+    CHECK(ok_info.target == mts::StellarisTarget::V452_9776_MACOS &&
+          std::strcmp(ok_info.label, "Cygnus v4.5.2 (9776) macOS ARM64") == 0,
+          "detect_stellaris_target identifies synthetic Cygnus v4.5.2 ARM64 Mach-O");
+
+    // 4. Hard gate on CPU_SUBTYPE_ARM64E even with matching UUID & sig
+    write_synthetic_macho(syn, CPU_SUBTYPE_ARM64E, mts::target_const::kV452MacosUuid,
+                          mts::target_const::kV452MacosTextVmSize, true);
+    CHECK(mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(syn.data())).target ==
+              mts::StellarisTarget::Unsupported,
+          "detect_stellaris_target rejects CPU_SUBTYPE_ARM64E");
+
+    // 5. Hard gate on UUID mismatch & signature mismatch
+    uint8_t bad_uuid[16]{};
+    std::memcpy(bad_uuid, mts::target_const::kV452MacosUuid, 16);
+    bad_uuid[15] ^= 0xFFu;
+    write_synthetic_macho(syn, CPU_SUBTYPE_ARM64_ALL, bad_uuid,
+                          mts::target_const::kV452MacosTextVmSize, true);
+    CHECK(mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(syn.data())).target ==
+              mts::StellarisTarget::Unsupported,
+          "detect_stellaris_target rejects mismatched LC_UUID");
+
+    write_synthetic_macho(syn, CPU_SUBTYPE_ARM64_ALL, mts::target_const::kV452MacosUuid,
+                          mts::target_const::kV452MacosTextVmSize, false);
+    CHECK(mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(syn.data())).target ==
+              mts::StellarisTarget::Unsupported,
+          "detect_stellaris_target rejects missing BuildHyperlaneDistances signature");
+
+    // 6. On-disk Steam stellaris.orig verification (arm64 FAT slice) if installed locally
+    const char* steam_orig =
+        "/Users/linghsvan/Library/Application Support/Steam/steamapps/common/Stellaris/stellaris.app/Contents/MacOS/stellaris.orig";
+    std::ifstream sf(steam_orig, std::ios::binary);
+    if (!sf) {
+        std::printf("  [SKIP] stellaris.orig not found on disk\n");
+    } else {
+        std::vector<uint8_t> head(8192, 0);
+        sf.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+        const auto* fh = reinterpret_cast<const struct fat_header*>(head.data());
+        auto bswap32 = [](uint32_t v) -> uint32_t {
+            return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
+        };
+        uint64_t arm64_off = 0;
+        if (bswap32(fh->magic) == FAT_MAGIC) {
+            const uint32_t nfat = bswap32(fh->nfat_arch);
+            const auto* archs = reinterpret_cast<const struct fat_arch*>(head.data() + sizeof(struct fat_header));
+            for (uint32_t i = 0; i < nfat; ++i) {
+                if (static_cast<cpu_type_t>(bswap32(static_cast<uint32_t>(archs[i].cputype))) == CPU_TYPE_ARM64) {
+                    arm64_off = bswap32(archs[i].offset);
+                    break;
+                }
+            }
+        }
+        std::vector<uint8_t> text_img(0x00600000u, 0u);
+        sf.clear();
+        sf.seekg(static_cast<std::streamoff>(arm64_off), std::ios::beg);
+        sf.read(reinterpret_cast<char*>(text_img.data()), static_cast<std::streamsize>(text_img.size()));
+        const mts::TargetBuildInfo disk_info =
+            mts::detect_stellaris_target(reinterpret_cast<uintptr_t>(text_img.data()));
+        CHECK(disk_info.target == mts::StellarisTarget::V452_9776_MACOS,
+              "detect_stellaris_target identifies local Steam stellaris.orig ARM64 slice");
+    }
+
+    std::printf("\n=== Target Detect Self-Test Summary: %d failure(s) ===\n", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
+
+#endif // _WIN32 / __APPLE__
+

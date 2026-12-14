@@ -1,8 +1,9 @@
 #pragma once
 
+#include "pal/pal_platform.h"
+
 #include <cstddef>
 #include <cstdint>
-#include <windows.h>
 
 namespace mts {
 
@@ -18,7 +19,9 @@ enum class HookStatus : int {
     InvalidArg,
     PoolExhausted,
     SkippedInner,
-    AlreadyHooked
+    AlreadyHooked,
+    UnalignedTarget,
+    UnsupportedPcRel
 };
 
 const char* hook_status_str(HookStatus s);
@@ -71,6 +74,7 @@ HookStatus hook_install_raw(
 // Remove a previously installed hook (restores original bytes and flushes I-cache).
 bool hook_uninstall(HookRecord* record);
 
+#ifdef _WIN32
 // Patch a single IAT entry in `module_base` importing `dll_name`!func_name.
 bool iat_patch(
     HMODULE     module_base,
@@ -78,5 +82,6 @@ bool iat_patch(
     const char* func_name,
     void*       new_fn,
     void**      out_orig_fn);
+#endif
 
 } // namespace mts

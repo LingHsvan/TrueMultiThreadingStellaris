@@ -2,10 +2,12 @@
 #define NOMINMAX
 #endif
 
+#include "test_pal.h"
 #include "../src/opt_s4_ai.h"
 
+#ifdef _WIN32
 #include <intrin.h>
-#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -43,11 +45,16 @@ int64_t ref_fixed_mul_128(int64_t a, int64_t b) {
     const bool neg = (a < 0) != (b < 0);
     const uint64_t ua = (a < 0) ? (0ULL - static_cast<uint64_t>(a)) : static_cast<uint64_t>(a);
     const uint64_t ub = (b < 0) ? (0ULL - static_cast<uint64_t>(b)) : static_cast<uint64_t>(b);
+#if defined(_MSC_VER)
     uint64_t hi = 0;
     const uint64_t lo = _umul128(ua, ub, &hi);
     // Divide 128-bit (hi:lo) by 100000 using _udiv128 (hi < 100000 for all inputs tested here)
     uint64_t rem = 0;
     const uint64_t q = _udiv128(hi, lo, 100000ULL, &rem);
+#else
+    const unsigned __int128 prod = static_cast<unsigned __int128>(ua) * static_cast<unsigned __int128>(ub);
+    const uint64_t q = static_cast<uint64_t>(prod / 100000ULL);
+#endif
     return neg ? (0LL - static_cast<int64_t>(q)) : static_cast<int64_t>(q);
 }
 
@@ -318,8 +325,10 @@ void test_scope_mask_decoder() {
     check_cond(!mts::s4_ai_decode_scope_mask_stub(pat_bad, sizeof(pat_bad), &m), "reject non-constant function prologue");
     check_cond(!mts::s4_ai_decode_scope_mask_stub(pat_imm64, 5, &m), "reject truncated buffer");
 
+#ifdef _WIN32
     check_cond(mts::s4_ai_run_trigger_dispatch_selftest(),
                "S4A6 iterative evaluator handles CScopeTrigger non-virtual base call (0x01aff860->0x003dc8a0) + AND/OR/Scripted with 0 recursion");
+#endif
 }
 
 // ============================================================================
@@ -328,6 +337,7 @@ void test_scope_mask_decoder() {
 void test_multithreaded_and_contract() {
     std::printf("[Test 6] Concurrent 8-thread stress & default-off lifecycle contract...\n");
 
+#ifdef _WIN32
     // Verify MTS_OPT_S4_AI default-off contract
     SetEnvironmentVariableW(L"MTS_OPT_S4_AI", nullptr);
     mts::MtContext ctx{};
@@ -339,6 +349,7 @@ void test_multithreaded_and_contract() {
     size_t jpos = 0;
     mts::append_opt_s4_ai_json(jbuf, sizeof(jbuf), &jpos);
     check_cond(std::strcmp(jbuf, "{\"enabled\": false}") == 0, "disabled JSON matches exact contract");
+#endif
 
     // 8 threads concurrently exercising pure algorithms
     std::atomic<int> failures{0};
@@ -367,6 +378,7 @@ void test_multithreaded_and_contract() {
     check_cond(failures.load() == 0, "8-thread concurrent stress test completed with 0 failures");
 }
 
+#ifdef _WIN32
 // ============================================================================
 // Test 7: Live PE64 Signature, Patch & CTrigger Vtable Scan on stellaris.exe
 // ============================================================================
@@ -514,6 +526,7 @@ void test_live_pe64_stellaris() {
                    "S4A6 4096-entry immutable hash table inserts 100% of vtables with low probe length");
     }
 }
+#endif // _WIN32
 
 } // namespace
 
@@ -525,7 +538,9 @@ int main() {
     test_fleet_stable_sort();
     test_scope_mask_decoder();
     test_multithreaded_and_contract();
+#ifdef _WIN32
     test_live_pe64_stellaris();
+#endif
 
     std::printf("\n=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

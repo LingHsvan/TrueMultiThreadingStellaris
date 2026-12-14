@@ -1,3 +1,4 @@
+#include "test_pal.h"
 #include "opt_s6_render.h"
 
 #include <algorithm>
@@ -49,19 +50,19 @@ struct alignas(8) FakeMapIcon {
 static_assert(offsetof(FakeMapIcon, should_cull) == 0x10);
 static_assert(offsetof(FakeMapIcon, clustered)   == 0x84);
 
-static uint8_t __fastcall fake_should_cull_fast(void* p) {
+static uint8_t MTS_FASTCALL fake_should_cull_fast(void* p) {
     return static_cast<FakeMapIcon*>(p)->should_cull;
 }
-static uint8_t __fastcall fake_should_cull_custom(void* p) {
+static uint8_t MTS_FASTCALL fake_should_cull_custom(void* p) {
     return static_cast<FakeMapIcon*>(p)->should_cull;
 }
-static int32_t __fastcall fake_gal_group_5(void*) {
+static int32_t MTS_FASTCALL fake_gal_group_5(void*) {
     return 5;
 }
-static int32_t __fastcall fake_get_group(void* p) {
+static int32_t MTS_FASTCALL fake_get_group(void* p) {
     return static_cast<FakeMapIcon*>(p)->group;
 }
-static void __fastcall fake_get_rect(void* p, float* out4) {
+static void MTS_FASTCALL fake_get_rect(void* p, float* out4) {
     std::memcpy(out4, static_cast<FakeMapIcon*>(p)->rect, 16);
 }
 
@@ -74,7 +75,7 @@ struct AppliedClusterSnap {
 static std::vector<AppliedClusterSnap> g_ref_applied;
 static std::vector<AppliedClusterSnap> g_opt_applied;
 
-static void __fastcall record_ref_cluster(mts::S6IconCluster* c) {
+static void MTS_FASTCALL record_ref_cluster(mts::S6IconCluster* c) {
     if (c->count <= 1) {
         if (c->count == 1) {
             static_cast<uint8_t*>(c->entries[0].icon)[0x84] = 0u;
@@ -91,7 +92,7 @@ static void __fastcall record_ref_cluster(mts::S6IconCluster* c) {
     g_ref_applied.push_back(std::move(snap));
 }
 
-static void __fastcall record_opt_cluster(mts::S6IconCluster* c) {
+static void MTS_FASTCALL record_opt_cluster(mts::S6IconCluster* c) {
     AppliedClusterSnap snap{};
     snap.count = c->count;
     snap.bx = c->bx; snap.by = c->by; snap.bw = c->bw; snap.bh = c->bh;
@@ -131,12 +132,12 @@ static void vanilla_cull_icons_ref(uint8_t* const* icons, int32_t count) {
         for (int32_t i = 0; i < count; ++i) {
             auto* icon = icons[i];
             auto* vt = *reinterpret_cast<uintptr_t**>(icon);
-            auto fn_sc = reinterpret_cast<uint8_t(__fastcall*)(void*)>(vt[0x60 / 8]);
+            auto fn_sc = reinterpret_cast<uint8_t(MTS_FASTCALL*)(void*)>(vt[0x60 / 8]);
             if (!fn_sc(icon)) continue;
-            auto fn_gr = reinterpret_cast<int32_t(__fastcall*)(void*)>(vt[0x30 / 8]);
+            auto fn_gr = reinterpret_cast<int32_t(MTS_FASTCALL*)(void*)>(vt[0x30 / 8]);
             if (fn_gr(icon) != g) continue;
             float r[4];
-            auto fn_rc = reinterpret_cast<void(__fastcall*)(void*, float*)>(vt[0x40 / 8]);
+            auto fn_rc = reinterpret_cast<void(MTS_FASTCALL*)(void*, float*)>(vt[0x40 / 8]);
             fn_rc(icon, r);
 
             bool placed = false;
@@ -318,7 +319,7 @@ static_assert(offsetof(FakeCArray, data) == 0x08);
 static_assert(offsetof(FakeCArray, cap)  == 0x10);
 static_assert(offsetof(FakeCArray, size) == 0x14);
 
-static void __fastcall fake_carray_push_slow(void* arr_p, void** elem) {
+static void MTS_FASTCALL fake_carray_push_slow(void* arr_p, void** elem) {
     auto* a = static_cast<FakeCArray*>(arr_p);
     int32_t new_cap = (a->cap > 0) ? (a->cap * 2) : 8;
     a->backing.resize(static_cast<size_t>(new_cap));
@@ -368,20 +369,20 @@ static_assert(offsetof(FakeGuiNode, has_scissor)  == 0xbb);
 static_assert(offsetof(FakeGuiNode, children_vis) == 0x108);
 static_assert(offsetof(FakeGuiNode, render_res)   == 0x178);
 
-static uint8_t  __fastcall gui_is_vis_fast(void* p) { return static_cast<FakeGuiNode*>(p)->visible; }
-static uint8_t  __fastcall gui_is_vis_custom(void* p) { return static_cast<FakeGuiNode*>(p)->visible; }
-static uint8_t  __fastcall gui_cvis_fast(void* p) { return static_cast<FakeGuiNode*>(p)->children_vis; }
-static uint8_t  __fastcall gui_ret_true(void*) { return 1u; }
-static uint8_t  __fastcall gui_ret_false(void*) { return 0u; }
-static uint32_t __fastcall gui_ret_zero32(void*) { return 0u; }
-static uint8_t  __fastcall gui_sr_ptr(void* p) { return static_cast<FakeGuiNode*>(p)->render_res != 0u ? 1u : 0u; }
-static float    __fastcall gui_hit_test(void* p, uint64_t, const void*, void*, const void*, uint8_t) {
+static uint8_t  MTS_FASTCALL gui_is_vis_fast(void* p) { return static_cast<FakeGuiNode*>(p)->visible; }
+static uint8_t  MTS_FASTCALL gui_is_vis_custom(void* p) { return static_cast<FakeGuiNode*>(p)->visible; }
+static uint8_t  MTS_FASTCALL gui_cvis_fast(void* p) { return static_cast<FakeGuiNode*>(p)->children_vis; }
+static uint8_t  MTS_FASTCALL gui_ret_true(void*) { return 1u; }
+static uint8_t  MTS_FASTCALL gui_ret_false(void*) { return 0u; }
+static uint32_t MTS_FASTCALL gui_ret_zero32(void*) { return 0u; }
+static uint8_t  MTS_FASTCALL gui_sr_ptr(void* p) { return static_cast<FakeGuiNode*>(p)->render_res != 0u ? 1u : 0u; }
+static float    MTS_FASTCALL gui_hit_test(void* p, uint64_t, const void*, void*, const void*, uint8_t) {
     return static_cast<FakeGuiNode*>(p)->hit_ret;
 }
 static mts::S6SiblingMirrorTable* g_reentrant_tbl    = nullptr;
 static void*                      g_reentrant_parent = nullptr;
 static uint32_t                   g_reentrant_hits   = 0u;
-static float __fastcall gui_hit_test_reentrant(void* p, uint64_t a2, const void* a3, void* a4, const void* a5, uint8_t a6) {
+static float MTS_FASTCALL gui_hit_test_reentrant(void* p, uint64_t a2, const void* a3, void* a4, const void* a5, uint8_t a6) {
     if (g_reentrant_tbl && g_reentrant_parent && ++g_reentrant_hits == 5u) {
         mts::s6_mirror_invalidate_parent(*g_reentrant_tbl, g_reentrant_parent, false);
     }
@@ -433,10 +434,10 @@ static void vanilla_collect_ref(
     if (!first_node) return;
     for (FakeGuiNode* n = first_node; n != nullptr; n = n->next) {
         auto* vt = n->vtable;
-        uint8_t vis = reinterpret_cast<uint8_t(__fastcall*)(void*)>(vt[0x78 / 8])(n);
+        uint8_t vis = reinterpret_cast<uint8_t(MTS_FASTCALL*)(void*)>(vt[0x78 / 8])(n);
         bool cvis = false;
         if (n->child != nullptr) {
-            cvis = reinterpret_cast<uint8_t(__fastcall*)(void*)>(vt[0x2b8 / 8])(n) != 0u;
+            cvis = reinterpret_cast<uint8_t(MTS_FASTCALL*)(void*)>(vt[0x2b8 / 8])(n) != 0u;
         }
         if (!vis && !cvis) continue;
 
@@ -464,8 +465,8 @@ static void vanilla_collect_ref(
                 n->has_scissor = 1u;
                 std::memcpy(n->scissor, r, 16);
             }
-            if (reinterpret_cast<uint8_t(__fastcall*)(void*)>(vt[0x60 / 8])(n)) {
-                (void)reinterpret_cast<uint32_t(__fastcall*)(void*)>(vt[0x48 / 8])(n);
+            if (reinterpret_cast<uint8_t(MTS_FASTCALL*)(void*)>(vt[0x60 / 8])(n)) {
+                (void)reinterpret_cast<uint32_t(MTS_FASTCALL*)(void*)>(vt[0x48 / 8])(n);
                 void* p = n;
                 if (out_render->size < out_render->cap) out_render->data[out_render->size++] = p;
                 else fake_carray_push_slow(out_render, &p);
@@ -499,7 +500,7 @@ static void vanilla_collect_ref(
                     if (out_hover->size < out_hover->cap) out_hover->data[out_hover->size++] = p;
                     else fake_carray_push_slow(out_hover, &p);
                 } else if (!clipped) {
-                    float res = reinterpret_cast<float(__fastcall*)(void*, uint64_t, const void*, void*, const void*, uint8_t)>(
+                    float res = reinterpret_cast<float(MTS_FASTCALL*)(void*, uint64_t, const void*, void*, const void*, uint8_t)>(
                         vt[0x90 / 8])(n, 0, nullptr, nullptr, nullptr, clipped);
                     if (!(res == 0.0f)) {
                         void* p = n;
@@ -836,10 +837,10 @@ static_assert(offsetof(FakeGuiElem, want_focus) == 0x0b);
 static_assert(offsetof(FakeGuiElem, cur_state)  == 0x10);
 static_assert(offsetof(FakeGuiElem, prev_state) == 0x11);
 
-static void    __fastcall elem_noop_v38(void*, void*) {}
-static void    __fastcall elem_active_v38(void* p, void*) { ++static_cast<FakeGuiElem*>(p)->update_hits; }
-static uint8_t __fastcall elem_false_vd0(void*) { return 0u; }
-static uint8_t __fastcall elem_true_vd0(void*)  { return 1u; }
+static void    MTS_FASTCALL elem_noop_v38(void*, void*) {}
+static void    MTS_FASTCALL elem_active_v38(void* p, void*) { ++static_cast<FakeGuiElem*>(p)->update_hits; }
+static uint8_t MTS_FASTCALL elem_false_vd0(void*) { return 0u; }
+static uint8_t MTS_FASTCALL elem_true_vd0(void*)  { return 1u; }
 
 static void test_s6r3_gui_update_elements() {
     uintptr_t vt_noop_nofocus[0xe0 / 8] = {};

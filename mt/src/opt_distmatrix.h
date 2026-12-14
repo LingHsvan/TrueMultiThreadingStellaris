@@ -209,6 +209,17 @@ bool solve_apsp_csr_parallel(
     uint32_t         requested_threads,
     CsrSolveMetrics* out_metrics = nullptr);
 
+struct DistMatrixPoolLayout {
+    size_t pool_slots_off        = distmatrix_rva::kPoolSlotsOffset;
+    size_t pool_cap_off          = distmatrix_rva::kPoolCapacityOffset;
+    size_t gal_obj_handle_off    = distmatrix_rva::kGalObjHandleOffset;
+    size_t gal_obj_hl_data_off   = distmatrix_rva::kGalObjHyperlanesDataOffset;
+    size_t gal_obj_hl_count_off  = distmatrix_rva::kGalObjHyperlanesCountOffset;
+    size_t hl_stride             = distmatrix_rva::kHyperlaneStride;
+    size_t hl_target_off         = distmatrix_rva::kHyperlaneTargetHandleOffset;
+    size_t hl_weight_off         = distmatrix_rva::kHyperlaneWeightOffset;
+};
+
 // Extract and validate a flat CSR graph from Stellaris's exact CEntityPool / CGalacticObject
 // memory layout (+0x18 slots, +0x20 cap, +0x24 max_id, +0x08 handle, +0x650 edges, +0x65c count).
 // Returns false with *out_fail_reason set if any precondition fails (triggering safe fallback).
@@ -220,6 +231,17 @@ bool extract_and_validate_csr_from_pool(
     CsrGraph*                 out_graph,
     uint32_t*                 out_active_systems,
     const char**              out_fail_reason);
+
+// Layout-parameterized CSR extractor shared between Windows v4.6.2 and macOS Cygnus v4.5.2.
+bool extract_and_validate_csr_with_layout(
+    const uint8_t*              pool,
+    void*                       null_obj,
+    int32_t                     num_nodes,
+    const std::vector<void*>&   systems,
+    const DistMatrixPoolLayout& layout,
+    CsrGraph*                   out_graph,
+    uint32_t*                   out_active_systems,
+    const char**                out_fail_reason);
 
 // Parse MTS_DISTMATRIX_VERIFY environment value:
 //   unset / "" / "0" / "false" / "off" -> 0 (disabled)

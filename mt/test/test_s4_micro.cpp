@@ -1,3 +1,4 @@
+#include "test_pal.h"
 #include "hook.h"
 #include "mt_module.h"
 #include "opt_s4_micro.h"
@@ -8,11 +9,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
 #include <emmintrin.h>
+#endif
 #include <fstream>
 #include <random>
 #include <vector>
-#include <windows.h>
 
 namespace {
 
@@ -28,6 +30,7 @@ void check(bool cond, const char* msg) {
     }
 }
 
+#ifdef _WIN32
 bool read_pe_rva_bytes(const char* exe_path, uint32_t rva, uint8_t* out, size_t len) {
     std::ifstream f(exe_path, std::ios::binary);
     if (!f) return false;
@@ -210,6 +213,7 @@ void test_murmur3_exact() {
 
     VirtualFree(exec_mem, 0, MEM_RELEASE);
 }
+#endif // _WIN32
 
 // ============================================================================
 // [Test 3] S4M1 Sin_QuarterTurn LUT & Fixed-Point Math vs REAL stellaris.exe 0x01d0cbf0
@@ -219,6 +223,7 @@ void test_sin_lut_and_math() {
     std::vector<int32_t> lut(mts::kS4SinLutSize, 0);
     mts::s4_build_sin_quarter_lut(lut.data());
 
+#ifdef _WIN32
     uint8_t* exec_mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     check(exec_mem != nullptr, "VirtualAlloc RWX for real Sin_QuarterTurn");
     if (exec_mem) {
@@ -244,6 +249,7 @@ void test_sin_lut_and_math() {
         }
         VirtualFree(exec_mem, 0, MEM_RELEASE);
     }
+#endif // _WIN32
 
     // isqrt64 exactness
     int sq_mm = 0;
@@ -440,6 +446,7 @@ void test_robin_hood_probe() {
 // ============================================================================
 // [Test 6] PE64 Byte-for-Byte Verification of ALL 7 opt_s4_micro Sites
 // ============================================================================
+#ifdef _WIN32
 void test_pe64_verify_table() {
     std::printf("[Test 6] PE64 byte-for-byte verification of all 7 opt_s4_micro sites...\n");
     const mts::S4MicroHookVerifyEntry* entries = nullptr;
@@ -523,19 +530,31 @@ void test_live_detour_alignment() {
         check(restored_val == 67ULL, "restored dummy_target_fn(10,20) == 67");
     }
 }
+#endif // _WIN32
 
 } // namespace
 
 int main() {
     std::printf("=== Stage 4 opt_s4_micro Standalone Verification Suite ===\n");
+#ifdef _WIN32
     test_crandom_exact();
     test_murmur3_exact();
+#else
+    check((mts::s4_crandom_eval_exact(42u, 0u) & 0x80000000u) == 0u, "CRandom fits in 31 bits");
+    check(mts::s4_crandom_eval_exact(42u, 0u) != mts::s4_crandom_eval_exact(42u, 1u), "CRandom distinct counters");
+    const uint32_t m_a[] = { 1u, 2u, 3u, 4u };
+    const uint32_t m_b[] = { 1u, 2u, 3u, 5u };
+    check(mts::s4_murmur3_u32_exact(nullptr, 0) == 0u, "Murmur3(nullptr, 0) == 0");
+    check(mts::s4_murmur3_u32_exact(m_a, 4) != mts::s4_murmur3_u32_exact(m_b, 4), "Murmur3 distinguishes inputs");
+#endif
     test_sin_lut_and_math();
     test_hangar_avx2_and_math();
     test_robin_hood_probe();
+#ifdef _WIN32
     test_pe64_verify_table();
     test_disabled_contract();
     test_live_detour_alignment();
+#endif
     std::printf("\n=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

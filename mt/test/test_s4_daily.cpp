@@ -2,10 +2,9 @@
 #define NOMINMAX
 #endif
 
+#include "test_pal.h"
 #include "hook.h"
 #include "opt_s4_daily.h"
-
-#include <windows.h>
 
 #include <algorithm>
 #include <chrono>
@@ -34,6 +33,7 @@ void check_impl(bool cond, const char* expr, int line) {
 // ============================================================================
 // Helper: Read raw bytes at RVA from PE64 file on disk (read-only)
 // ============================================================================
+#ifdef _WIN32
 bool read_pe_rva(const char* path, uint32_t rva, uint8_t* out_buf, size_t len) {
     FILE* f = nullptr;
     if (fopen_s(&f, path, "rb") != 0 || !f) return false;
@@ -74,6 +74,7 @@ bool read_pe_rva(const char* path, uint32_t rva, uint8_t* out_buf, size_t len) {
     std::fclose(f);
     return false;
 }
+#endif // _WIN32
 
 // ============================================================================
 // Test 1: S4D2 Robin-Hood Empty-Skip + AVX2 Drain Correctness & Speedup
@@ -416,6 +417,7 @@ void test_s4d1_worker_pool() {
     CHECK(mts::run_s4_daily_pool_selftest(1u, 8u, 64u));
 }
 
+#ifdef _WIN32
 // ============================================================================
 // Test 6: PE64 Static Byte Verification Against stellaris.exe (All 12 Sites!)
 // ============================================================================
@@ -467,6 +469,7 @@ void test_pe64_signatures() {
     mts::append_opt_s4_daily_json(jbuf, sizeof(jbuf), &jpos);
     CHECK(std::strstr(jbuf, "\"enabled\": false") != nullptr);
 }
+#endif // _WIN32
 
 } // namespace
 
@@ -477,7 +480,9 @@ int main() {
     test_s4d5_sector_reach_bfs();
     test_s4d6_multi_mod_and_fixed_mul();
     test_s4d1_worker_pool();
+#ifdef _WIN32
     test_pe64_signatures();
+#endif
 
     std::printf("\n=== test_s4_daily Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

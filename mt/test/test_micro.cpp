@@ -1,3 +1,4 @@
+#include "test_pal.h"
 #include "hook.h"
 #include "mt_module.h"
 #include "opt_micro.h"
@@ -8,11 +9,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
 #include <emmintrin.h>
+#endif
 #include <fstream>
 #include <random>
 #include <vector>
-#include <windows.h>
 
 namespace {
 
@@ -59,6 +61,7 @@ int64_t vanilla_cos(int64_t angle) {
     return vanilla_sin(angle + 0x26598LL);
 }
 
+#ifdef _WIN32
 bool read_pe_rva_bytes(const char* exe_path, uint32_t rva, uint8_t* out, size_t len);
 
 bool is_v462_stellaris_pe(const char* exe_path) {
@@ -80,6 +83,7 @@ const char* resolve_v462_stellaris_exe() {
     if (is_v462_stellaris_pe(kDefaultExe)) return kDefaultExe;
     return nullptr;
 }
+#endif // _WIN32
 
 void test_sin_lut() {
     std::printf("[Test 1] Exhaustive Sin_QuarterTurn LUT (157,081 entries) + Sin/Cos parity & speed...\n");
@@ -100,6 +104,7 @@ void test_sin_lut() {
           "sin_quarter_taylor(157080) ~= 100452 (3-term Stellaris Taylor)");
     std::printf("  sin_quarter(157080) exact value = %d\n", lut[157080]);
 
+#ifdef _WIN32
     // Execute REAL stellaris.exe machine code for 0x01d0cbf0..0x01d0cf1b (0x32b bytes, 100% PIC, 0 external refs!)
     // and cross-verify EVERY SINGLE ONE of the 157,081 LUT entries + 50,022 full-domain Sin/Cos values!
     uint8_t* real_trig = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
@@ -143,6 +148,7 @@ void test_sin_lut() {
         }
         VirtualFree(real_trig, 0, MEM_RELEASE);
     }
+#endif
 
     // Verify full-domain Sin & Cos wrapping across multi-turn negative & positive angles + boundaries
     int wrap_mm = 0;
@@ -259,6 +265,7 @@ void test_fixed_math_and_angle_step() {
     const int64_t wrap_step = mts::compute_angle_step_exact(-300000, 300000, 50000, kTwoPi, kTurnDiv);
     check(wrap_step > 0 && wrap_step <= 28318, "angle wrap takes shortest path across +-pi");
 
+#ifdef _WIN32
     // Cross-verify fixed_mul_exact & fixed_div_exact against REAL stellaris.exe 0x003e2220 & 0x003e2390 machine code!
     uint8_t* real_math = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     check(real_math != nullptr, "VirtualAlloc RWX for real stellaris.exe fixed math cross-check");
@@ -309,6 +316,7 @@ void test_fixed_math_and_angle_step() {
         }
         VirtualFree(real_math, 0, MEM_RELEASE);
     }
+#endif
 }
 
 void test_robin_hood_map_probe() {
@@ -376,6 +384,7 @@ void test_robin_hood_map_probe() {
     check(miss_ok == 500, "All 500 absent keys cleanly return nullptr");
 }
 
+#ifdef _WIN32
 bool read_pe_rva_bytes(const char* exe_path, uint32_t rva, uint8_t* out, size_t len) {
     std::ifstream f(exe_path, std::ios::binary);
     if (!f) return false;
@@ -499,6 +508,7 @@ void test_disabled_mode_and_json() {
     }
     mts::shutdown_opt_micro(false);
 }
+#endif // _WIN32
 
 } // namespace
 
@@ -508,8 +518,10 @@ int main() {
     test_isqrt64();
     test_fixed_math_and_angle_step();
     test_robin_hood_map_probe();
+#ifdef _WIN32
     test_pe64_signatures();
     test_disabled_mode_and_json();
+#endif
 
     std::printf("\n=== test_micro Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

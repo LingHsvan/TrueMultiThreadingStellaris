@@ -4,6 +4,7 @@
 // Exercises the REAL opt_allocator detour handlers installed via mts_install_detour
 // (mt/src/hook.cpp) onto live Win32 GetProcessHeap()-backed target functions.
 
+#include "test_pal.h"
 #include "hook.h"
 #include "mt_module.h"
 #include "opt_allocator.h"
@@ -19,12 +20,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <psapi.h>
 #include <thread>
 #include <vector>
-#include <windows.h>
 
+#ifdef _WIN32
+#include <psapi.h>
 #pragma comment(lib, "psapi.lib")
+#endif
 
 namespace {
 
@@ -58,6 +60,7 @@ static void test_logf(const char* fmt, ...) {
 // (>= 8 bytes) so MSVC neither inlines nor ICF-merges them, and mts_install_detour
 // patches them cleanly via 5B near-slab E9 rel32.
 
+#ifdef _WIN32
 static HANDLE g_sim_heap = nullptr;
 static volatile uint32_t g_noicf_tag = 0;
 
@@ -840,6 +843,7 @@ static void run_allocator_benchmark() {
     const double med_speedup = (mi_med_ms > 0.0) ? (lfh_med_ms / mi_med_ms) : 0.0;
     std::printf("  --> Medium-block (24-64KiB) Speedup vs Win32 Heap (8T): %.2fx\n", med_speedup);
 }
+#endif // _WIN32
 
 } // namespace
 
@@ -850,9 +854,114 @@ int main() {
                 mi_version() / 100, (mi_version() % 100) / 10, mi_version() % 10);
     std::printf("===================================================================\n");
 
+#ifdef _WIN32
     test_stellaris_prologue_decoding();
     test_cross_heap_and_multithreaded_stress();
     run_allocator_benchmark();
+#else
+    // Portable & Apple Silicon mimalloc v2.2.7 verification:
+    //  - MI_SHARED_LIB + MI_SKIP_COLLECT_ON_EXIT=1 + mi_option_destroy_on_exit disabled
+    //  - 8-thread cross-heap allocation/deallocation via mi_is_in_heap_region dual-heap routing
+    mi_option_set(mi_option_destroy_on_exit, 0);
+
+    auto dual_free = [](void* p) {
+        if (!p) return;
+        if (mi_is_in_heap_region(p)) {
+            mi_free(p);
+        } else {
+            std::free(p);
+        }
+    };
+    auto dual_realloc = [&](void* p, size_t new_sz) -> void* {
+        if (!p) return mi_malloc(new_sz);
+        if (new_sz == 0) { dual_free(p); return nullptr; }
+        if (mi_is_in_heap_region(p)) return mi_realloc(p, new_sz);
+        return std::realloc(p, new_sz);
+    };
+
+    // Single-thread dual-heap sanity & usable_size checks
+    void* p_mi = mi_malloc(128);
+    void* p_sys = std::malloc(128);
+    CHECK(p_mi != nullptr && p_sys != nullptr, "allocations non-null");
+    CHECK(mi_is_in_heap_region(p_mi), "mi_malloc pointer recognized by mi_is_in_heap_region");
+    CHECK(!mi_is_in_heap_region(p_sys), "system malloc pointer NOT falsely in mi_heap_region");
+    CHECK(mi_usable_size(p_mi) >= 128u, "mi_usable_size >= 128");
+    std::memset(p_mi, 0xA5, 128);
+    p_mi = dual_realloc(p_mi, 512);
+    CHECK(p_mi != nullptr && mi_is_in_heap_region(p_mi), "reallocated mi pointer stays in heap region");
+    for (size_t i = 0; i < 128; ++i) {
+        if (static_cast<uint8_t*>(p_mi)[i] != 0xA5u) {
+            CHECK(false, "dual_realloc corrupted prefix byte %zu", i);
+            break;
+        }
+    }
+    p_sys = dual_realloc(p_sys, 256);
+    CHECK(p_sys != nullptr && !mi_is_in_heap_region(p_sys), "reallocated sys pointer stays on system heap");
+    dual_free(p_mi);
+    dual_free(p_sys);
+
+    // Alignment tests (128B Apple Silicon cache line + 16 KiB VM page)
+    void* a128 = mi_malloc_aligned(333, 128);
+    void* a16k = mi_malloc_aligned(4096, 16384);
+    CHECK(a128 && (reinterpret_cast<uintptr_t>(a128) & 127u) == 0u, "128B alignment");
+    CHECK(a16k && (reinterpret_cast<uintptr_t>(a16k) & 16383u) == 0u, "16 KiB page alignment");
+    dual_free(a128);
+    dual_free(a16k);
+
+    // 8-thread cross-heap transfer stress test (mimalloc + system malloc interleaved)
+    constexpr int kThreads = 8;
+    constexpr int kItemsPerThread = 2000;
+    struct CrossItem {
+        void*    ptr;
+        size_t   sz;
+        uint8_t  tag;
+        bool     is_mi;
+    };
+    std::vector<CrossItem> transfer_table(static_cast<size_t>(kThreads * kItemsPerThread));
+    std::atomic<int> prod_done{0};
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < kItemsPerThread; ++i) {
+                const size_t idx = static_cast<size_t>(t * kItemsPerThread + i);
+                const size_t sz = static_cast<size_t>(24 + ((i * 73 + t * 19) & 1023));
+                const bool use_mi = ((i + t) % 4) != 0;
+                const uint8_t tag = static_cast<uint8_t>((t * 31 + i) & 0xFF);
+                void* p = use_mi ? (((i & 3) == 1) ? mi_calloc(1, sz) : mi_malloc(sz))
+                                 : std::malloc(sz);
+                std::memset(p, tag, sz);
+                transfer_table[idx] = { p, sz, tag, use_mi };
+            }
+            prod_done.fetch_add(1, std::memory_order_release);
+            while (prod_done.load(std::memory_order_acquire) < kThreads) {
+                mts::mts_cpu_relax();
+            }
+            // Free items allocated by thread (t + 1) % kThreads across thread boundaries!
+            const int src_t = (t + 1) % kThreads;
+            for (int i = 0; i < kItemsPerThread; ++i) {
+                const auto& item = transfer_table[static_cast<size_t>(src_t * kItemsPerThread + i)];
+                const bool detected_mi = mi_is_in_heap_region(item.ptr);
+                if (detected_mi != item.is_mi) {
+                    CHECK(false, "cross-thread mi_is_in_heap_region mismatch");
+                    break;
+                }
+                const auto* bytes = static_cast<const uint8_t*>(item.ptr);
+                if (bytes[0] != item.tag || bytes[item.sz - 1] != item.tag) {
+                    CHECK(false, "cross-thread payload corruption");
+                    break;
+                }
+                dual_free(item.ptr);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+
+    // Verify clean exit sentinel works without touching arenas during teardown
+    mi_option_set(mi_option_destroy_on_exit, 2);
+    CHECK(mi_option_get(mi_option_destroy_on_exit) == 2, "mi_option_destroy_on_exit==2 before exit");
+#endif
 
     if (g_failures == 0) {
         std::printf("\n[ALL PASS] test_allocator passed with 0 failures!\n");

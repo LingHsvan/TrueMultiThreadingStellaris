@@ -216,7 +216,7 @@ struct S6CullIconsScratch {
 struct S6CullIconsCallbacks {
     uintptr_t fn_should_cull_fast = 0; // 0x017a1370 (movzx eax, [rcx+0x10])
     uintptr_t fn_gal_group_fast   = 0; // 0x002c7c80 (mov eax, 5)
-    void (__fastcall* apply_cluster)(S6IconCluster*) = nullptr;
+    void (MTS_FASTCALL* apply_cluster)(S6IconCluster*) = nullptr;
 };
 
 struct S6CullIconsMetrics {
@@ -245,7 +245,7 @@ struct S6GuiCollectCallbacks {
     uint32_t*   visible_counter     = nullptr;
     const void* hit_const_a         = nullptr; // 0x03367290
     const void* hit_const_b         = nullptr; // 0x033672d0 (12B)
-    void (__fastcall* push_back_slow)(void* arr, void** elem) = nullptr;
+    void (MTS_FASTCALL* push_back_slow)(void* arr, void** elem) = nullptr;
 };
 
 struct S6GuiCollectMetrics {

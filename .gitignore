@@ -1,6 +1,7 @@
 # Build outputs & binaries
 /build/
 mt/build/
+mt/build_macos/
 /dist/
 *.obj
 *.o

@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 
+#include "test_pal.h"
 #include "../src/opt_ai.h"
 
 #include <algorithm>
@@ -17,7 +18,6 @@
 #include <thread>
 #include <tuple>
 #include <vector>
-#include <windows.h>
 
 namespace {
 
@@ -34,14 +34,7 @@ void check_cond(bool cond, const char* msg) {
 }
 
 static inline double now_ms() {
-    static LARGE_INTEGER freq = []() {
-        LARGE_INTEGER f{};
-        QueryPerformanceFrequency(&f);
-        return f;
-    }();
-    LARGE_INTEGER t{};
-    QueryPerformanceCounter(&t);
-    return static_cast<double>(t.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+    return static_cast<double>(test_qpc_now()) * 1000.0 / static_cast<double>(test_qpc_freq());
 }
 
 // Reference single-pair Dijkstra matching vanilla 0x00841cf0 / 0x008427c0 / 0x00843d20 exactly.
@@ -122,6 +115,7 @@ mts::AiDistResult reference_dijkstra(
     return { mts::ai_rva::kUnreachableDist, mts::ai_rva::kUnreachableHops, 0u, 0u };
 }
 
+#ifdef _WIN32
 // Convert RVA to file offset in PE64 binary
 bool read_pe_rva(const char* exe_path, uint32_t rva, uint8_t* out_buf, size_t len) {
     std::ifstream f(exe_path, std::ios::binary);
@@ -179,6 +173,7 @@ void test1_pe_signatures() {
         check_cond(ok_cmp, entries[i].name);
     }
 }
+#endif // _WIN32
 
 void test2_fixed_point_costs() {
     std::printf("[Test 2] Verifying exact 0x00854040 hyperlane & bypass cost arithmetic...\n");
@@ -844,6 +839,7 @@ void test7_lpt_tpt1_verify_and_json() {
     check_cond(mts::parse_ai_verify_limit(L"all") == UINT64_MAX, "verify all");
     check_cond(mts::parse_ai_verify_limit(L"500") == 500u, "verify 500");
 
+#ifdef _WIN32
     const mts::AiStatsSnapshot st = mts::get_opt_ai_stats();
     check_cond(!st.enabled && !st.installed, "default uninitialized get_opt_ai_stats()");
 
@@ -851,13 +847,16 @@ void test7_lpt_tpt1_verify_and_json() {
     size_t jpos = 0u;
     mts::append_opt_ai_json(jbuf, sizeof(jbuf), &jpos);
     check_cond(std::strcmp(jbuf, "{\"enabled\": false}") == 0, "append_opt_ai_json disabled output matches dllmain contract");
+#endif
 }
 
 } // namespace
 
 int main() {
     std::printf("=== MultiThreadStellaris Stage 3B opt_ai (Sparse CSR + Hybrid Bidir/Resumable) Unit & Perf Tests ===\n");
+#ifdef _WIN32
     test1_pe_signatures();
+#endif
     test2_fixed_point_costs();
     test3_adversarial_tiebreak_and_exhaustive_120();
     test4_overlord_900_relays_bidir_and_resumable();

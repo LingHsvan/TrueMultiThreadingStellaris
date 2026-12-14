@@ -64,8 +64,11 @@ constexpr uint32_t kTlsWorkerFlag          = 0x10658u;
 
 // Lock-free segregated 64B/128B/256B per-thread slab pool backed by a single
 // contiguous lazy-committed virtual arena + ABA-free x64 SLIST_HEADER batching.
+#ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4324)
+#endif
+#ifdef _WIN32
 class LockFreeTaskSlab {
 public:
     static constexpr size_t   kClassCount      = 3;
@@ -148,7 +151,10 @@ private:
     SizeClass      classes_[kClassCount]    = {};
     ThreadCache*   threads_                 = nullptr; // VirtualAlloc'd aligned array of kMaxThreads
 };
+#endif // _WIN32
+#ifdef _MSC_VER
 #pragma warning(pop)
+#endif
 
 // Zen-calibrated SpinWaitTask implementation (exact exit condition: (uint8_t)(state - 2) <= 1).
 // Returns number of SwitchToThread() fallback yields executed (for telemetry & unit tests).
@@ -171,9 +177,9 @@ struct MidTickRenderGate {
 
 // Smart WaitSlot wakeup callback table (for production CRT sync & unit-test mocks).
 struct WakeSyncCallbacks {
-    int (__cdecl* mtx_lock)(void*)   = nullptr;
-    int (__cdecl* mtx_unlock)(void*) = nullptr;
-    int (__cdecl* cnd_signal)(void*) = nullptr;
+    int (MTS_CDECL* mtx_lock)(void*)   = nullptr;
+    int (MTS_CDECL* mtx_unlock)(void*) = nullptr;
+    int (MTS_CDECL* cnd_signal)(void*) = nullptr;
 };
 
 struct WakeSmartStats {

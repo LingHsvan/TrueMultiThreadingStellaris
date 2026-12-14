@@ -27,6 +27,10 @@ struct CpuTopologyInfo {
     bool        is_asymmetric_vcache       = false;
     uint64_t    vcache_ccd_mask            = 0;
     uint64_t    other_ccd_mask             = 0;
+    uint32_t    perf_cores                 = 0;
+    uint32_t    efficiency_cores           = 0;
+    uint32_t    cacheline_size             = 64;
+    uint32_t    page_size                  = 4096;
 };
 
 struct StellarisPoolInfo {
