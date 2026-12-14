@@ -95,6 +95,14 @@ $suiteTable = @{
         Defines  = @()
         Libs     = @("kernel32.lib", "user32.lib")
     }
+    "test_mem_diag" = @{
+        TestSrc  = "test\test_mem_diag.cpp"
+        Asm      = $false
+        Mimalloc = $true
+        Sources  = @("src\hook.cpp", "src\mem_diag.cpp")
+        Defines  = @()
+        Libs     = @("kernel32.lib", "user32.lib", "advapi32.lib", "bcrypt.lib")
+    }
     "test_target_detect" = @{
         TestSrc  = "test\test_target_detect.cpp"
         Asm      = $true

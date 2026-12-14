@@ -68,7 +68,7 @@ if exist "%ROOT%third_party\mimalloc\src\static.c" (
     echo [3/7] WARNING: third_party\mimalloc\src\static.c not found yet
 )
 
-echo [4/7] Compiling stellaris_mt C++20 universal core, v4.6.2 (20 modules) and v3.14 (9 modules) (/O2 /MT /W4 /std:c++20)...
+echo [4/7] Compiling stellaris_mt C++20 universal core, v4.6.2 (16 top-level / 25 optimization submodules) and v3.14 (9 modules) (/O2 /MT /W4 /std:c++20)...
 cl /nologo /c /O2 /Oi /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /DMI_STATIC_LIB /DMI_BUILD_RELEASE /DMI_DEBUG=0 ^
     /DMTS_ENABLE_OPT_AI /DMTS_ENABLE_OPT_DAILY /DMTS_ENABLE_OPT_MICRO ^
@@ -184,7 +184,7 @@ if errorlevel 1 exit /b 1
 copy /Y "%BUILD%\stellaris_mt.dll" "%BUILD%\version.dll" >nul
 if exist "%BUILD%\stellaris_mt.ini" del /Q "%BUILD%\stellaris_mt.ini" >nul 2>&1
 
-echo [6/7] Building standalone self-test executables (34 suites)...
+echo [6/7] Building standalone self-test executables (35 suites)...
 cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /I"%ROOT%src" /Fo"%OBJ%\\" /Fe"%BUILD%\test_hook.exe" ^
     "%ROOT%test\test_hook.cpp" ^
@@ -197,6 +197,18 @@ cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMA
     "%OBJ%\probe.obj" ^
     /link kernel32.lib user32.lib
 if errorlevel 1 exit /b 1
+
+if exist "%ROOT%test\test_mem_diag.cpp" (
+    cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+        /DMI_STATIC_LIB /DMI_BUILD_RELEASE /DMI_DEBUG=0 ^
+        /I"%ROOT%src" !MIMALLOC_INC! /Fo"%OBJ%\\" /Fe"%BUILD%\test_mem_diag.exe" ^
+        "%ROOT%test\test_mem_diag.cpp" ^
+        "%OBJ%\hook.obj" ^
+        "%OBJ%\mem_diag.obj" ^
+        !MIMALLOC_OBJ! ^
+        /link kernel32.lib user32.lib advapi32.lib bcrypt.lib
+    if errorlevel 1 exit /b 1
+)
 
 if exist "%ROOT%test\test_target_detect.cpp" (
     cl /nologo /O2 /EHsc /MT /W4 /std:c++20 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
@@ -585,6 +597,6 @@ echo.
 echo [OK] Universal (v4.6.2 + v3.14.1592653) Build Succeeded:
 echo   DLL  : %BUILD%\version.dll (and %BUILD%\stellaris_mt.dll)
 echo   TOOL : %BUILD%\rip_profiler.exe
-echo   TESTS: 34 suites (test_hook, test_target_detect, 26 v4.6.2 suites, 6 v3.14 suites)
+echo   TESTS: 35 suites (test_hook, test_mem_diag, test_target_detect, 26 v4.6.2 suites, 6 v3.14 suites)
 endlocal
 exit /b 0

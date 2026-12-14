@@ -8,6 +8,29 @@
 
 namespace mts {
 
+struct MemDiagLargeBlockInfo {
+    uintptr_t base         = 0;
+    uint64_t  commit_bytes = 0;
+    uint64_t  span_bytes   = 0;
+    DWORD     protect      = 0;
+};
+
+struct MemDiagDllLargeAttribution {
+    char     dll_name[48] = {};
+    double   active_mb    = 0.0;
+    uint64_t active_bytes = 0;
+    uint32_t active_count = 0;
+};
+
+struct MemDiagPurgeDelta {
+    double pre_priv_mb   = 0.0;
+    double post_priv_mb  = 0.0;
+    double freed_priv_mb = 0.0;
+    double pre_mi_mb     = 0.0;
+    double post_mi_mb    = 0.0;
+    double freed_mi_mb   = 0.0;
+};
+
 struct MemDiagSnapshot {
     // System physical RAM & system-wide commit limit (GlobalMemoryStatusEx)
     uint64_t phys_total_mb               = 0;
@@ -47,9 +70,22 @@ struct MemDiagSnapshot {
     double   rwx_slabs_commit_mb         = 0.0;
     uint32_t rwx_slabs_count             = 0;
 
-    double   other_large_ge16m_commit_mb = 0.0;
+    // Non-mimalloc / non-NT-Heap >= 16 MiB private commit split:
+    //   - gpu_wc_commit_mb: PAGE_WRITECOMBINE / PAGE_NOCACHE committed pages (GPU driver mapped buffers)
+    //   - other_large_ge16m_commit_mb: remaining normal RW/RO/RX >= 16 MiB private committed pages
+    double                gpu_wc_commit_mb            = 0.0;
+    uint32_t              gpu_wc_count                = 0;
+    double                other_large_ge16m_commit_mb = 0.0;
+    uint32_t              large_ge16m_count           = 0;
+    uint32_t              large_ge16m_top_count       = 0;
+    MemDiagLargeBlockInfo large_ge16m_top4[4]         = {};
+
     double   other_med_1_15m_commit_mb   = 0.0;
     double   other_small_lt1m_commit_mb  = 0.0;
+
+    // MTS_MEM_DIAG=1 caller-DLL attribution for live VirtualAlloc/VirtualAllocEx >= 16 MiB blocks
+    uint32_t                   large16m_dll_count = 0;
+    MemDiagDllLargeAttribution large16m_by_dll[8] = {};
 
     // stellaris_mt internal PE & near-slab metadata
     size_t   hook_slabs_count            = 0;
@@ -63,11 +99,22 @@ using MemDiagModuleSummaryFn = void (*)(char* buf, size_t cap) noexcept;
 using MemDiagPurgeFn         = void (*)() noexcept;
 
 // Capture a complete point-in-time VirtualQuery + Commit Charge snapshot of the current process.
-// PureKERNEL32 implementation (zero PSAPI.dll import table entry).
+// Pure KERNEL32 implementation (zero PSAPI.dll import table entry).
 MemDiagSnapshot mem_diag_capture_snapshot(HMODULE dll_mod = nullptr) noexcept;
 
 // Inspect the static PE .tls template size (per-thread bytes) of any loaded PE64 module.
 size_t mem_diag_query_module_tls_bytes(HMODULE mod, size_t* out_image_bytes = nullptr) noexcept;
+
+// Compute exact pre/post commit & mimalloc arena purge deltas (in MiB).
+MemDiagPurgeDelta mem_diag_compute_purge_delta(
+    const MemDiagSnapshot& pre_snap,
+    const MemDiagSnapshot& post_snap) noexcept;
+
+// Execute a HIGH_COMMIT_GUARD cycle (pre_snap -> purge_cb -> post_snap -> delta & snapshot logs).
+MemDiagPurgeDelta mem_diag_run_high_commit_guard() noexcept;
+
+// Query whether MTS_MEM_DIAG=1 VirtualAlloc >= 16 MiB caller-attribution hooks are active.
+bool mem_diag_is_va_attribution_active() noexcept;
 
 // Initialize MTS_MEM_DIAG periodic logger and automatic >=85% system-commit guard.
 void mem_diag_init(

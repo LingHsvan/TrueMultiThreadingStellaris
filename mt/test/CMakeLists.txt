@@ -66,9 +66,13 @@ if(WIN32)
         set(_MTS_SUITE_DEFS_${suite_name} ${_SW_DEFS})
     endmacro()
 
-    # Core Hook Engine, INI Loader, MemDiag & Dual-Target Detection (2)
+    # Core Hook Engine, INI Loader, MemDiag & Dual-Target Detection (3)
     mts_map_win_suite(test_hook
         OBJS mts_obj_trampoline mts_obj_config mts_obj_hook mts_obj_mem_diag mts_obj_topology mts_obj_target_detect mts_obj_probe
+    )
+    mts_map_win_suite(test_mem_diag
+        OBJS mts_obj_hook mts_obj_mem_diag mts_mimalloc
+        LIBS kernel32 user32 advapi32 bcrypt
     )
     mts_map_win_suite(test_target_detect
         OBJS mts_obj_trampoline mts_obj_config mts_obj_hook mts_obj_mem_diag mts_obj_topology mts_obj_target_detect mts_obj_probe
