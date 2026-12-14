@@ -12,6 +12,7 @@
 #include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <mach/machine.h>
 #include <pthread.h>
 #endif
 
@@ -1189,6 +1190,15 @@ bool mac_extract_macho_uuid(const void* mach_header_64_ptr, uint8_t out_uuid[16]
     }
     const auto* hdr = static_cast<const struct mach_header_64*>(mach_header_64_ptr);
     if (hdr->magic != MH_MAGIC_64) {
+        return false;
+    }
+    // Hard gate: only accept native arm64 slices; reject x86_64 and arm64e (PAC) slices.
+    if (hdr->cputype != CPU_TYPE_ARM64) {
+        return false;
+    }
+    const uint32_t subtype_raw =
+        static_cast<uint32_t>(hdr->cpusubtype) & ~static_cast<uint32_t>(CPU_SUBTYPE_MASK);
+    if (subtype_raw == static_cast<uint32_t>(CPU_SUBTYPE_ARM64E)) {
         return false;
     }
     if (hdr->ncmds == 0 || hdr->sizeofcmds == 0 || hdr->sizeofcmds > (16u * 1024u * 1024u)) {

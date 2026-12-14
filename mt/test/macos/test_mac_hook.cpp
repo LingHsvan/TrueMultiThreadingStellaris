@@ -686,6 +686,24 @@ static void test_macho_uuid_gate() {
     bad_magic.hdr.magic = 0xDEADBEEFu;
     TEST_CHECK(!mac_extract_macho_uuid(&bad_magic, extracted),
                "wrong Mach-O magic must be rejected");
+
+    // Non-arm64 slice (e.g. x86_64) must be rejected
+    FakeMachO bad_cputype = good;
+    bad_cputype.hdr.cputype = CPU_TYPE_X86_64;
+    TEST_CHECK(!mac_extract_macho_uuid(&bad_cputype, extracted),
+               "non-arm64 cputype must be rejected");
+
+    // arm64e (pointer-authenticated ABI) slice must be rejected both with and without capability flags
+    FakeMachO bad_arm64e = good;
+    bad_arm64e.hdr.cpusubtype = CPU_SUBTYPE_ARM64E;
+    TEST_CHECK(!mac_extract_macho_uuid(&bad_arm64e, extracted),
+               "arm64e cpusubtype must be rejected");
+
+    FakeMachO bad_arm64e_pac = good;
+    bad_arm64e_pac.hdr.cpusubtype =
+        static_cast<cpu_subtype_t>(static_cast<uint32_t>(CPU_SUBTYPE_ARM64E) | 0x80000000u);
+    TEST_CHECK(!mac_extract_macho_uuid(&bad_arm64e_pac, extracted),
+               "arm64e ptrauth cpusubtype must be rejected");
 }
 
 static void test_topology_and_timer() {
