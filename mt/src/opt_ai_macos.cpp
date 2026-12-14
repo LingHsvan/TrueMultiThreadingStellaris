@@ -971,6 +971,10 @@ static AiDistResult handle_bypass_dist_query(
     if (!country_v || !src_v || !dst_v) {
         return orig_fn(country_v, src_v, dst_v, path_type);
     }
+    if (path_type != 0) {
+        if (AiThreadCache* tc = get_or_alloc_ai_tls()) ++tc->queries_fallback;
+        return orig_fn(country_v, src_v, dst_v, path_type);
+    }
 
     const auto*    country = static_cast<const uint8_t*>(country_v);
     AiThreadCache* tc      = get_or_alloc_ai_tls();
