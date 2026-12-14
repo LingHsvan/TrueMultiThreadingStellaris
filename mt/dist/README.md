@@ -46,17 +46,22 @@ Delete `version.dll` and `stellaris_mt.ini` (and optional `stellaris_mt.log`) fr
 
 ### Stellaris v4.6.2 (`9281`) — 3-Way `1920×1080` Foreground Visible Benchmarks (`Vanilla` vs `v1.0.0` vs `v1.2.0`, `tpt=1`)
 
-| Scenario & Metric (`1920×1080` Foreground, `tpt=1`) | Vanilla v4.6.2 | `stellaris_mt` v1.0.0 | `stellaris_mt` v1.2.0 | `v1.2.0` Improvement |
+| Regime, Scenario & Metric (`1920×1080` Foreground, `tpt=1`) | Vanilla v4.6.2 | `stellaris_mt` v1.0.0 | `stellaris_mt` v1.2.0 | Speedup / Delta |
 |---|---:|---:|---:|---:|
-| **1,000-Star `Huge` (`2.5×` Hyperlanes, `695` Portals) — `RecalcCachedData`** | `6.12 s` | `31.70 s` *(G=512 cap)* | **`2.18 s`** | **`2.81×` vs Vanilla / `14.54×` vs `v1.0.0`** |
-| **1,000-Star `Huge` (`2.5×` Hyperlanes, `695` Portals) — `90d` Live Sim** | `43.66 s` (`485.1 ms/d`) | `58.47 s` (`649.7 ms/d`) | **`29.58 s` (`328.7 ms/d`)** | **`1.48×` vs Vanilla / `1.98×` vs `v1.0.0`** |
-| **1,000-Star `Huge` — Peak Physical RAM / Virtual Commit** | `4,890` / `6,644 MB` | `5,319` / `10,983 MB` | **`5,084` / `7,172 MB`** | **`-3.81 GB` Commit vs `v1.0.0`** |
-| **5,000-Star Mega (`2.5×` Hyperlanes = `25,644` Edges, `1,257` Portals) — `RecalcCachedData`** | `219.34 s` | `1,123.36 s` | **`5.47 s`** | **`40.10×` vs Vanilla / `205.37×` vs `v1.0.0`** |
-| **5,000-Star Mega (`2.5×` Hyperlanes) — Pure Save Load (`Launch -> Playable`)** | `376.00 s` (`400.49 s`) | `1,141.65 s` (`1,164.11 s`) | **`23.33 s` (`47.15 s`)** | **`16.12×` load (`8.49×` boot) vs Vanilla** |
-| **5,000-Star Mega (`2.5×` Hyperlanes) — `60d` Live Sim** | `169.20 s` (`2,819.9 ms/d`) | `> 279.14 s` *(timeout)* | **`83.39 s` (`1,389.8 ms/d`)** | **`2.03×` vs Vanilla (`85.6×` fewer sim page faults)** |
-| **5,000-Star Mega — Peak Physical RAM / Virtual Commit** | `5,369` / `8,613 MB` | `7,142` / `13,057 MB` | **`6,528` / `9,111 MB`** | **`-3.95 GB` Commit vs `v1.0.0`** |
-| **6,302-Ship Single-System Battle (`10d`) — Galaxy View (`sys=-1`)** | `73.53 s` | `222.70 s` | **`16.30 s`** | **`4.51×` vs Vanilla / `13.66×` vs `v1.0.0`** |
-| **6,302-Ship Single-System Battle (`10d`) — 3D Battle View (`sys=125`)** | `142.67 s` | `276.02 s` | **`71.00 s`** | **`2.01×` vs Vanilla / `3.89×` vs `v1.0.0`** |
+| **[Std `1.0×`] 800-Star Player Save (`9,624` PopGroups, `8,365` Fleets) — Pure Load** | `16.31 s` | `20.08 s` *(G=608>512)* | **`8.86 s`** | **`1.84×` vs Vanilla / `2.27×` vs `v1.0.0`** |
+| **[Std `1.0×`] 800-Star Player Save — `90d` Live Sim (`PeakPagefileUsage`)** | `78.34 s` (`7,914 MB`) | **`60.99 s`** (`12,314 MB`) | **`51.25 s` (`8,102 MB`)** | **`v1.0.0` `1.28×` / `v1.2.0` `1.53×` (`-4.11 GB` Commit)** |
+| **[Std `1.0×`] 5,000-Star Mega (`17,764` Edges, `25` Portals `<512`) — Pure Load** | `456.10 s` | **`18.68 s`** | **`20.88 s`** | **`v1.0.0` `24.42×` / `v1.2.0` `21.84×` vs Vanilla** |
+| **[Std `1.0×`] 5,000-Star Mega — `60d` Live Sim *(Default / `Fast 30Hz`)*** | `72.26 s` | **`34.83 s`** *(no `S5A8` UI)* | **`53.38 s` / `17.64 s`** | **`v1.0.0` `2.07×` / `v1.2.0` `1.35×` (`4.10×` @ `30Hz`)** |
+| **[Std `1.0×`] 5,000-Star Mega — Peak Physical RAM / Virtual Commit** | `4,462` / `8,166 MB` | `6,569` / `12,719 MB` | **`6,361` / `8,727 MB`** | **`-3.90 GB` Commit vs `v1.0.0` (`36.9×` fewer sim PFs)** |
+| **[Extreme `2.5×`] 1,000-Star `Huge` (`3,822` Edges, `695` Portals) — `RecalcCachedData`** | `6.12 s` | `31.70 s` *(G=512 cap)* | **`2.18 s`** | **`2.81×` vs Vanilla / `14.54×` vs `v1.0.0`** |
+| **[Extreme `2.5×`] 1,000-Star `Huge` (`695` Portals) — `90d` Live Sim (`Commit`)** | `43.66 s` (`6,644 MB`) | `58.47 s` (`10,983 MB`) | **`29.58 s` (`7,172 MB`)** | **`1.48×` vs Vanilla / `1.98×` (`-3.81 GB` Commit) vs `v1.0.0`** |
+| **[Extreme `2.5×`] 5,000-Star Mega (`25,644` Edges, `1,257` Portals) — `RecalcCachedData`** | `219.34 s` | `1,123.36 s` | **`5.47 s`** | **`40.10×` vs Vanilla / `205.37×` vs `v1.0.0`** |
+| **[Extreme `2.5×`] 5,000-Star Mega (`1,257` Portals) — Pure Save Load** | `376.00 s` | `1,141.65 s` | **`23.33 s`** | **`16.12×` load (`8.49×` boot) vs Vanilla** |
+| **[Extreme `2.5×`] 5,000-Star Mega (`1,257` Portals) — `60d` Live Sim (`Commit`)** | `169.20 s` (`8,613 MB`) | `> 279.14 s` (`13,057 MB`) | **`83.39 s` (`9,111 MB`)** | **`2.03×` vs Vanilla (`-3.95 GB` Commit vs `v1.0.0`)** |
+| **[Doomstack] 6,302-Ship Single-System Battle (`96` Fleets, `10d`) — Galaxy View** | `73.53 s` | `222.70 s` *(`<128` fleet cliff)* | **`16.30 s`** | **`4.51×` vs Vanilla / `13.66×` vs `v1.0.0`** |
+| **[Doomstack] 6,302-Ship Single-System Battle (`96` Fleets, `10d`) — 3D Battle View** | `142.67 s` | `276.02 s` | **`71.00 s`** | **`2.01×` vs Vanilla / `3.89×` vs `v1.0.0`** |
+
+> *Why `v1.0.0` vs `v1.2.0` differs across regimes*: `v1.0.0` already delivered **`1.28×–2.07×` faster live simulation** and **`24.42×` faster 5,000-star loading** on standard `1.0×` hyperlane galaxies with `<512` portals and distributed fleets, but hit three early architectural limits on extreme stress saves — (1) a hard `G=512` dense portal matrix cap (`695–1,257` portals in `2.5×` relay networks), (2) a `fleet_count >= 128` parallelism gate that fell back to 1 thread when `6,302` ships converged into `96 < 128` fleets in one solar system, and (3) `mimalloc` `eager_commit=1` (`+3.9–4.1 GB` virtual commit). `v1.2.0` eliminates all three via `<320 KB` zero-cap Sparse CSR, ship-weighted dynamic work-stealing + Stage 9 (`S9A`–`S9D`) combat kernels, and demand-committed 64 KiB slices + `MEM_DECOMMIT`.
 
 - **16 Top-Level v4.6.2 Modules (25 Optimization Submodules, 205 Verified Sites)**:
   - **Stage 3A–5 (`opt_distmatrix`, `opt_allocator`, `opt_scheduler`, `opt_ai`, `opt_daily`, `opt_micro`, `opt_s4_daily`, `opt_s4_micro`, `opt_s4_ai`, `opt_s5_daily`)**: 16T CSR galactic distance matrix; `mimalloc` v2.2.7 demand-commit + `MEM_DECOMMIT` allocator; Clausewitz `WakeFix` + lock-free `TaskSlab` + TTAS + auto X3D / Dual-CCD / Intel P+E topology placement; `<320 KB` L1/L2-resident Forward/Reverse Sparse CSR + Bidirectional/Resumable Dijkstra (zero portal cap); iterative `CTrigger` AST + `.rdata` UAF sanitizer; zero-RFO `CModifier` fusion & sparse incremental `CloakDetect`.

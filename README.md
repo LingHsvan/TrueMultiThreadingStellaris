@@ -20,9 +20,43 @@ Plug-and-play universal single-binary C++20 runtime performance & multi-threadin
 
 ## Verified A/B Benchmark Highlights (`Vanilla` vs `v1.0.0` vs `v1.2.0`)
 
-All primary v4.6.2 benchmarks below were measured back-to-back on **AMD Ryzen 7 5800X3D (8C/16T, 96 MB 3D V-Cache)** + **RTX 4080** in **`1920×1080` foreground visible D3D11 rendering (`ticks_per_turn=1`)** using each release's **untouched out-of-the-box `stellaris_mt.ini`** (unthrottled native FPS; optional `MTS_RENDER_FAST_HZ=30` disabled):
+All primary v4.6.2 benchmarks below were measured back-to-back on **AMD Ryzen 7 5800X3D (8C/16T, 96 MB 3D V-Cache)** + **RTX 4080** in **`1920×1080` foreground visible D3D11 rendering (`ticks_per_turn=1`)** using each release's **untouched out-of-the-box `stellaris_mt.ini`** (unthrottled native FPS unless explicitly noted). To reflect both normal playthroughs and worst-case late-game bottlenecks, benchmarks are split into **Part A (Standard `1.0×` Hyperlane Playthroughs)** and **Part B (Extreme Stress Regimes: `2.5×` Hyperlanes + `695–1,257` Active Portals & `6,302`-Ship Single-System Doomstack Combat)**:
 
-### 1. Standard 1,000-Star `Huge` Late-Game Galaxy (`2.5×` Hyperlanes + Full Hyper-Relay Network, v4.6.2 `9281`)
+### Part A — Standard-Density Playthroughs (`1.0×` Hyperlanes: Normal Player Galaxies & `< 512`-Portal Mega-Galaxies)
+
+#### A1. Real Player 800-Star `Large` Late-Game Playthrough (`1.0×` Hyperlanes, Heavy `9,624` `CPopGroup`s & `8,365` Distributed Fleets, v4.6.2 `9281`)
+
+Real player Year-`2380` late-game save (`801` star systems [`799` active], **`1.0×` standard hyperlanes = `2,296` directed edges / `avg_deg = 2.87`**, `608` active portals, `82` countries, `564` multi-species colonies, **`9,624` `CPopGroup`s**, **`8,365` distributed fleets**, `15,090` ships, `1,228` active skirmishes), `2380.07.09 -> 2380.10.10` (`90 days` / 3 monthly crossovers):
+
+| Metric (`1920×1080` Foreground, `tpt=1`, `90d`) | Vanilla v4.6.2 | `stellaris_mt` v1.0.0 | `stellaris_mt` v1.2.0 | Speedup (`v1.0.0` / `v1.2.0` vs Vanilla) |
+|---|---:|---:|---:|---:|
+| **`RecalcCachedData` (Load Cache Rebuild)** | `7.68 s` | `14.11 s` *(borderline `G=608 > 512`)* | **`3.03 s`** | `0.54×` / **`2.53×` (`4.66×` vs `v1.0.0`)** |
+| **Pure Save Load (`Launch -> Playable` total)** | `16.31 s` (`38.81 s`) | `20.08 s` (`41.66 s`) | **`8.86 s` (`29.18 s`)** | `0.81×` / **`1.84×` (`2.27×` vs `v1.0.0`)** |
+| **90-Day Live `1080p` Sim Wall Time** | `78.34 s` | **`60.99 s`** | **`51.25 s`** | **`1.28×` (`v1.0.0`)** / **`1.53×` (`v1.2.0`)** |
+| **Average Sim Speed / Throughput** | `870.4 ms/day` (`1.15 d/s`) | `677.6 ms/day` (`1.48 d/s`) | **`569.4 ms/day` (`1.76 d/s`)** | **`+28.5%` (`v1.0.0`)** / **`+52.9%` (`v1.2.0`)** |
+| **Peak Physical RAM (`PeakWS`)** | `5,660 MB` | `5,790 MB` | **`5,133 MB`** | **`-527 MB` vs Vanilla / `-657 MB` vs `v1.0.0`** |
+| **Peak Virtual Commit (`PeakPagefileUsage`)** | `7,914 MB` | `12,314 MB` | **`8,102 MB`** | **`-4.11 GB` (`-34.2%`) vs `v1.0.0`** |
+
+#### A2. Standard 5,000-Star Mega-Galaxy (`1.0×` Hyperlanes, `25` Portals `< 512` Cap, `15,139` Distributed Fleets, v4.6.2 `9281`)
+
+Standard-density 5,000-star galaxy (`4,971` star systems [`4,970` active], **`1.0×` standard hyperlanes = `17,764` directed edges / `avg_deg = 3.57`**, **`25` active portals `< 512` cap**, `35` playable empires / `176` countries, `596` colonies, `1,733` `CPopGroup`s, **`15,139` distributed fleets**, `21,547` ships), `2300.01.01 -> 2300.03.02` (`60 days` / 2 monthly crossovers):
+
+| Metric (`1920×1080` Foreground, `tpt=1`, `60d`) | Vanilla v4.6.2 | `stellaris_mt` v1.0.0 | `stellaris_mt` v1.2.0 Default *(+`Fast 30Hz`)* | Speedup (`v1.0.0` / `v1.2.0` vs Vanilla) |
+|---|---:|---:|---:|---:|
+| **`RecalcCachedData` (Load Cache Rebuild)** | `162.80 s` (`2m 43s`) | **`3.84 s`** | **`3.68 s`** *(`3.10 s`)* | **`42.40×` (`v1.0.0`)** / **`44.29×`–`52.52×` (`v1.2.0`)** |
+| **Pure Save Load (`Launch -> Playable` total)** | `456.10 s` (`477.98 s`) | **`18.68 s` (`41.15 s`)** | **`20.88 s` (`45.76 s`)** | **`24.42×` (`v1.0.0`)** / **`21.84×` (`v1.2.0`)** |
+| **60-Day Live `1080p` Sim Wall Time** | `72.26 s` | **`34.83 s`** *(no `S5A8` UI frames)* | **`53.38 s`** *(**`17.64 s`** @ `Fast 30Hz`)* | **`2.07×` (`v1.0.0`)** / **`1.35×` (`4.10×` @ `30Hz`)** |
+| **Average Sim Speed / Throughput** | `1,204.4 ms/day` (`0.83 d/s`) | `580.5 ms/day` (`1.72 d/s`) | **`889.8 ms/day`** *(**`294.1 ms/day`** @ `30Hz`)* | **`36.9×`–`50.6×` fewer sim page faults** |
+| **Peak Physical RAM (`PeakWS`)** | `4,462 MB` | `6,569 MB` | **`6,361 MB`** *(`5,702 MB`)* | **`-208` to `-867 MB` vs `v1.0.0`** |
+| **Peak Virtual Commit (`PeakPagefileUsage`)** | `8,166 MB` | `12,719 MB` | **`8,727 MB`** *(`8,680 MB`)* | **`-3.90 GB` (`-31.4%`) vs `v1.0.0`** |
+
+> **Note on 5,000-Star `1.0×` UI Responsiveness (`v1.0.0` vs `v1.2.0`)**: Within its original design envelope (`1.0×` hyperlanes, `G < 512` portals, `15,139` distributed fleets), `v1.0.0` already delivered **`24.4×` faster save loading** and **`2.07×` faster raw simulation** than Vanilla — however, `v1.0.0` rendered `0` mid-tick UI frames during `15,139`-fleet `CFleet::DailyUpdateSerial`, freezing camera input until each day finished. `v1.2.0`'s out-of-the-box default adds **`S5A8` 64-fleet `TryMidTickRender` checkpoints** (`236` interactive UI opportunities/day at unthrottled `60+ FPS`, `1.35×` faster than Vanilla without UI freezes), while uncommenting `MTS_RENDER_FAST_HZ = 30` reaches **`17.64 s` (`4.10×` vs Vanilla / `1.97×` vs `v1.0.0`)** and still restores instant `60–240 FPS` on any mouse or camera input.
+
+---
+
+### Part B — Extreme Late-Game Stress Regimes (`2.5×` Hyperlanes + `695–1,257` Active Portals `> 512` Cap, & `6,302`-Ship Single-System Doomstack)
+
+#### B1. 1,000-Star `Huge` `2.5×` Dense-Hyperlane + Full 695-Portal Hyper-Relay Network (v4.6.2 `9281`)
 
 Unmodded Stellaris **v4.6.2 (`9281`)**, `huge` galaxy (`975` star systems, **`3,822` directed hyperlanes / `avg_deg = 3.92` at `2.5×` density**, **`695` active portals**: `606` `100%`-connected Hyper-Relays forming `2,200` relay highway edges + `65` active Gateways + `24` Wormholes; `25` playable empires / `87` countries, `247` multi-species colonies, `1,791` `CPopGroup`s, `2,317` fleets, `29,393` ships, `26` active multi-front wars), Year `2450.01.12 -> 2450.04.12` (`90 days` / 3 monthly crossovers):
 
@@ -35,9 +69,7 @@ Unmodded Stellaris **v4.6.2 (`9281`)**, `huge` galaxy (`975` star systems, **`3,
 | **Peak Physical RAM (`PeakWS`)** | `4,890 MB` | `5,319 MB` | **`5,084 MB`** | **`-235 MB` vs `v1.0.0`** |
 | **Peak Virtual Commit (`PeakPagefileUsage`)** | `6,644 MB` | `10,983 MB` | **`7,172 MB`** | **`-3.81 GB` (`-34.7%`) vs `v1.0.0`** |
 
-> **Why `v1.2.0` leaps ahead on realistic `Huge` galaxies**: Once AI empires connect their borders with Hyper-Relays + Gateways (`695` active portals), `v1.0.0`'s dense portal matrix hit its `G=512` ceiling and allocated `+4.3 GB` of virtual commit. `v1.2.0` packs all `975` stars, `3,818` hyperlanes, and `662` pathfind portals into a **`48.8 KB` L1/L2-resident Sparse CSR graph built in `0.202 ms`** with zero portal cap.
-
-### 2. 5,000-Star `2.5×` Dense-Hyperlane + 1,257-Portal Mega-Galaxy Late-Game (v4.6.2 `9281`)
+#### B2. 5,000-Star `2.5×` Dense-Hyperlane + 1,257-Portal Mega-Galaxy Late-Game (v4.6.2 `9281`)
 
 Stellaris **v4.6.2 (`9281`)**, 5,000-star mega-galaxy (`4,969` star systems, `52,443` planets, `4,976` starbases, **`25,644` directed hyperlanes / `avg_deg = 5.16` at `2.5×` density**, **`1,257` active portals**: `1,123` `100%`-connected Hyper-Relays forming `4,834` relay highway edges + `110` active Gateways + `24` Wormholes; `35` playable empires / `177` countries, `717` multi-species colonies, `5,140` `CPopGroup`s, `7,592` fleets, `56,669` ships, `38` active wars), Year `2450.01.12 -> 2450.03.12` (`60 days` / 2 monthly crossovers):
 
@@ -52,7 +84,7 @@ Stellaris **v4.6.2 (`9281`)**, 5,000-star mega-galaxy (`4,969` star systems, `52
 
 - **Sparse CSR Scaling on 5,000 Stars**: `v1.2.0` builds the entire `N=4,969, E=25,644, G=1,234` galactic + relay/gateway graph in **`1.310 ms`** using just **`320.1 KB`** (comfortably inside L2 cache), while cutting simulation OS page faults from `4,387,936` (Vanilla) to **`51,279`** (**`85.6×` reduction**). *(Enabling optional `MTS_RENDER_FAST_HZ=30` in `stellaris_mt.ini` further accelerates hands-off 5,000-star `tpt=1` simulation to **`3.3×–4.3×`** vs Vanilla; continuous 80-year evolution `2220 -> 2300` passed `5.05B` `mimalloc` allocations with **`0` crashes**.)*
 
-### 3. Massive 6,302-Ship Single-System Fleet Battle (`1920×1080` Foreground, `tpt=1`, 10 Days, v4.6.2 `9281`)
+#### B3. Massive 6,302-Ship Single-System Fleet Battle (`1920×1080` Foreground, `tpt=1`, 10 Days, v4.6.2 `9281`)
 
 `6,302` late-game warships (`96` fleets) + `~6,400` active missiles engaged simultaneously in a single solar system (`sys=125`, `2400.01.02 -> 2400.01.12`, `10 days`):
 
@@ -63,7 +95,16 @@ Stellaris **v4.6.2 (`9281`)**, 5,000-star mega-galaxy (`4,969` star systems, `52
 | **3D Battle View (`sys=125`) — 10-Day Sim Time** | `142.67 s` (`14.27 s/d`) | `276.02 s` (`27.60 s/d`) | **`71.00 s` (`7.10 s/d`)** | **`2.01×` vs Vanilla / `3.89×` vs `v1.0.0`** |
 | **3D Battle View (`sys=125`) — Peak RAM / Commit** | `5,699` / `8,549 MB` | `7,689` / `13,465 MB` | **`5,783` / `9,548 MB`** | **`-1.91 GB` RAM / `-3.92 GB` Commit vs `v1.0.0`** |
 
-### 4. Historical 100-Year Modded Endurance Benchmark — Stellaris v4.6.1 (`25d2` Historical Baseline, 10 Heavy Mods)
+> **Why `v1.0.0` Accelerated Standard `1.0×` Galaxies (Part A) Yet Regressed on Extreme Stress Regimes (Part B) — and How `v1.2.0` Solved All Three**:
+> 1. **`G=512` Dense Portal Cap $\rightarrow$ `<320 KB` Zero-Cap Sparse CSR (`opt_ai`)**: `v1.0.0`'s dense `GalaxyPortalGraph` accelerated `<512`-portal galaxies by `24.4×` (A2), but hit a hard `G=512` ceiling and L3/mutex fallback once `2.5×` hyperlanes + full AI Hyper-Relay networks pushed portals to `695`–`1,257` (B1–B2). `v1.2.0` packs all hyperlanes and portals into a `<49–320 KB` L1/L2-resident Forward/Reverse Sparse CSR graph (`0.20–1.31 ms` build) with zero portal cap.
+> 2. **`fleet_count < 128` Single-Thread Cliff $\rightarrow$ Ship-Weighted LPT & Stage 9 Combat (`opt_s4_micro` + `opt_s9_combat`)**: `v1.0.0` parallelized combat/micro batches only when `fleet_count >= 128`, scaling well across `8,365–15,139` distributed fleets (`4.64` effective cores in A1), **but** collapsing to `1` thread (`1.13` effective cores vs Vanilla's `6.40` task-pool cores) when `6,302` ships converged into `96 < 128` doomstack fleets inside one system (B3). `v1.2.0` eliminates the `128`-fleet cliff with ship-weighted dynamic work-stealing and adds **Stage 9 (`S9A`–`S9D`)** Phase-4 target-cache dedup, `<512 KB` 64B weapon target hot-tables, `_mul128` damage math, and frozen-subtick `MidTickRender` dedup (`222.70 s -> 16.30 s`, **`13.66×` faster**).
+> 3. **Eager `32 MiB` Segment Pre-Commit $\rightarrow$ Demand-Committed `64 KiB` Slices (`opt_allocator`)**: `v1.0.0` ran `mimalloc` with `eager_commit=1` (`+3.9–4.4 GB` extra virtual commit across every save, triggering OS `Memory Compression` CPU contention); `v1.2.0` switches to demand-committed 64 KiB slices + `MEM_DECOMMIT` + `<5 KB` static `.tls`, cutting commit by `3.8–4.1 GB` vs `v1.0.0`.
+
+---
+
+### Part C — Modded 100-Year Endurance & Stellaris v3.14 (`b9c5`) Benchmarks
+
+#### C1. Historical 100-Year Modded Endurance Benchmark — Stellaris v4.6.1 (`25d2` Historical Baseline, 10 Heavy Mods)
 
 Stellaris **v4.6.1 (`25d2`)**, `-rng_seed=42`, `2200 -> 2300`, 1080p visible window, `tpt=1`, with 10 heavy v4.6+ Steam Workshop mods active simultaneously (**Gigastructural Engineering 4.6**, **NSC3**, **UI Overhaul Dynamic**, **Dark Blue UI Remake + Patch**, **Core Framework of Kasako**, **Better Performance & Utilities**, **31 Tradition + 32 AP Slots**, **Universal Game Rules Patch**, **Beautiful Universe v2.0**; `medium` 600-star galaxy, 12 empires):
 
@@ -76,7 +117,7 @@ Stellaris **v4.6.1 (`25d2`)**, `-rng_seed=42`, `2200 -> 2300`, 1080p visible win
 | **OS Page Faults** | `4,542,792` | **`2,579,394`** | **`-43.2%`** |
 | **Stability & Errors** | `0` crashes (`12,267` mod log lines) | **`0` crashes** (1.83B allocs, 11.2B triggers) | **100% crash-free** |
 
-### 5. Stellaris v3.14.1592653 "Circinus" (`b9c5`) — 2,500-Star & 1,000-Star Late-Game A/B Benchmarks
+#### C2. Stellaris v3.14.1592653 "Circinus" (`b9c5`) — 2,500-Star & 1,000-Star Late-Game A/B Benchmarks
 
 Native Stellaris **v3.14.1592653 (`b9c5`)** (universal `version.dll`, 9 v3.14 modules, Year `2450 -> 2451` late-game galaxies):
 
