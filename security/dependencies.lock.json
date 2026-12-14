@@ -25,6 +25,13 @@
         }
       ],
       "allowed_local_patches": [],
+      "gitignored_non_build_dirs": [
+        "bin",
+        "doc",
+        "docs",
+        "ide",
+        "test"
+      ],
       "file_count": 63,
       "files": [
         {

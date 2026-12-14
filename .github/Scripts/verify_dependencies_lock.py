@@ -64,21 +64,27 @@ def _validate_rel_posix_path(rel_path: str) -> None:
         raise DependencyLockError(f"Directory traversal or redundant segment in lockfile path: {rel_path!r}")
 
 
-def _collect_disk_files(dep_abs_dir: str) -> Set[str]:
+def _collect_disk_files(dep_abs_dir: str, ignored_top_dirs: Optional[Set[str]] = None) -> Set[str]:
     if os.path.islink(dep_abs_dir):
         raise DependencyLockError(f"Locked dependency directory is a symlink (forbidden): {dep_abs_dir}")
     if not os.path.isdir(dep_abs_dir):
         raise DependencyLockError(f"Locked dependency directory does not exist: {dep_abs_dir}")
 
+    skip_top = ignored_top_dirs or set()
     found: Set[str] = set()
     for root, dirs, files in os.walk(dep_abs_dir, followlinks=False):
+        kept_dirs: List[str] = []
         for d in dirs:
             full_d = os.path.join(root, d)
+            rel_d = os.path.relpath(full_d, dep_abs_dir).replace("\\", "/")
             if os.path.islink(full_d):
-                rel_d = os.path.relpath(full_d, dep_abs_dir).replace("\\", "/")
                 raise DependencyLockError(
                     f"Symlinked directory forbidden inside third-party tree: {rel_d}"
                 )
+            if root == dep_abs_dir and d in skip_top:
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
         for fn in files:
             full_f = os.path.join(root, fn)
             rel_f = os.path.relpath(full_f, dep_abs_dir).replace("\\", "/")
@@ -292,8 +298,24 @@ def load_and_verify_dependencies_lock(
                 )
             expected_entries[f_path] = f_entry
 
+        ignored_top_dirs: Set[str] = set()
+        raw_ignored = dep.get("gitignored_non_build_dirs", [])
+        if not isinstance(raw_ignored, list):
+            raise DependencyLockError(f"Dependency '{dep_id}' gitignored_non_build_dirs must be a list.")
+        for ig in raw_ignored:
+            if not isinstance(ig, str) or "/" in ig or "\\" in ig or ig in ("", ".", "..", "src", "include"):
+                raise DependencyLockError(
+                    f"Invalid or forbidden gitignored_non_build_dirs entry {ig!r} for '{dep_id}' "
+                    "(build directories 'src' and 'include' can never be ignored)."
+                )
+            ignored_top_dirs.add(ig)
+
+        in_ci = os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true"
         dep_abs_dir = os.path.join(repo_root_abs, *dep_rel_path.split("/"))
-        disk_files = _collect_disk_files(dep_abs_dir)
+        disk_files = _collect_disk_files(
+            dep_abs_dir,
+            ignored_top_dirs=(set() if in_ci else ignored_top_dirs),
+        )
         expected_paths = set(expected_entries.keys())
 
         missing_files = sorted(expected_paths - disk_files)
