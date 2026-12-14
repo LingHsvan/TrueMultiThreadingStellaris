@@ -79,7 +79,6 @@ function(mts_add_kernel_test name src)
 endfunction()
 
 mts_add_kernel_test(test_distmatrix test/test_distmatrix.cpp)
-mts_add_kernel_test(test_ai         test/test_ai.cpp)
 mts_add_kernel_test(test_daily      test/test_daily.cpp)
 mts_add_kernel_test(test_micro      test/test_micro.cpp)
 mts_add_kernel_test(test_s4_daily   test/test_s4_daily.cpp)
@@ -87,6 +86,28 @@ mts_add_kernel_test(test_s4_micro   test/test_s4_micro.cpp)
 mts_add_kernel_test(test_s4_ai      test/test_s4_ai.cpp)
 mts_add_kernel_test(test_s5_daily   test/test_s5_daily.cpp)
 mts_add_kernel_test(test_s6_render  test/test_s6_render.cpp)
+
+if(APPLE)
+    add_executable(test_ai test/test_ai.cpp src/opt_ai_macos.cpp)
+    target_include_directories(test_ai PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/test
+    )
+    target_link_libraries(test_ai PRIVATE stellaris_mt_hook stellaris_mt_pal)
+    target_compile_options(test_ai PRIVATE -O2 -Wall -Wextra -Wno-unused-function -Wno-missing-field-initializers)
+    add_test(NAME test_ai COMMAND test_ai)
+
+    add_executable(test_scheduler test/test_scheduler.cpp src/opt_scheduler_macos.cpp)
+    target_include_directories(test_scheduler PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/test
+    )
+    target_link_libraries(test_scheduler PRIVATE stellaris_mt_hook stellaris_mt_pal)
+    target_compile_options(test_scheduler PRIVATE -O2 -Wall -Wextra -Wno-unused-function -Wno-missing-field-initializers)
+    add_test(NAME test_scheduler COMMAND test_scheduler)
+else()
+    mts_add_kernel_test(test_ai test/test_ai.cpp)
+endif()
 
 if(APPLE)
     add_library(test_allocator_interpose SHARED src/opt_allocator_macos.cpp)
@@ -157,6 +178,8 @@ if(APPLE)
         src/hook_arm64.cpp
         src/opt_allocator_macos.cpp
         src/opt_distmatrix_macos.cpp
+        src/opt_ai_macos.cpp
+        src/opt_scheduler_macos.cpp
         src/kernels/kernel_distmatrix.cpp
         src/dylib_main_macos.cpp
     )

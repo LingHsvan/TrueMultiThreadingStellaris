@@ -141,6 +141,26 @@ def extract_opt_module_hooks(src_path: str):
                 seen.add(key)
                 entries.append((name, rva, sig, "detour"))
 
+    # Collect local target-address aliases like `const uintptr_t target_addr = ctx.exe_base + ns::kFoo;`
+    target_vars = {}
+    for m in re.finditer(r'\b(?:const\s+)?uintptr_t\s+(\w+)\s*=\s*[^;]*?\+\s*(?:[\w:]+::)?(\w+)\s*;', clean):
+        var_name = m.group(1)
+        tok = m.group(2)
+        rva_val = int(tok, 16) if tok.startswith("0x") else const_rvas.get(tok)
+        if rva_val and 0x1000 <= rva_val < 0x03900000:
+            target_vars[var_name] = rva_val
+
+    # Pattern B2: indirect calls to mts_install_detour("name", target_var, ..., sig, ...)
+    for m in re.finditer(r'mts_install_detour\s*\(\s*"([^"]+)"\s*,\s*(\w+)\s*,[^,]+,[^,]+,\s*(?:[\w:]+::)?(\w+)', clean):
+        name = m.group(1)
+        rva = target_vars.get(m.group(2))
+        sig = const_sigs.get(m.group(3))
+        if rva and 0x1000 <= rva < 0x03900000:
+            key = (rva, name)
+            if key not in seen:
+                seen.add(key)
+                entries.append((name, rva, sig, "detour"))
+
     # Pattern C: direct calls to mts_apply_code_patch("name", ctx.exe_base + RVA, expected_sig, ...)
     for m in re.finditer(r'mts_apply_code_patch\s*\(\s*"([^"]+)"\s*,\s*[^,]*?\+\s*(?:[\w:]+::)?(\w+)\s*,\s*(?:[\w:]+::)?(\w+)', clean):
         name = m.group(1)
@@ -171,12 +191,6 @@ V452_MACOS_TEXT_VMSIZE = 0x02FF8000
 V452_MACOS_DEFAULT_BIN = os.path.expanduser(
     "~/Library/Application Support/Steam/steamapps/common/Stellaris/stellaris.app/Contents/MacOS/stellaris.orig"
 )
-V452_MACOS_DISTMATRIX_HOOK = (
-    "BuildHyperlaneDistances",
-    0x00576DD0,
-    bytes([0xE9, 0x23, 0xB9, 0x6D, 0xFC, 0x6F, 0x01, 0xA9,
-           0xFA, 0x67, 0x02, 0xA9, 0xF8, 0x5F, 0x03, 0xA9]),
-)
 
 
 def _select_arm64_macho(fat_or_thin):
@@ -199,7 +213,7 @@ def verify_macho_main(args) -> int:
         print("  [FAIL] capstone ARM64 support not available")
         return 1
 
-    bin_path = args.bin or V452_MACOS_DEFAULT_BIN
+    bin_path = args.bin or os.environ.get("MTS_TEST_STELLARIS_BIN") or V452_MACOS_DEFAULT_BIN
     if not os.path.exists(bin_path):
         alt = bin_path[:-5] if bin_path.endswith(".orig") else bin_path
         if os.path.exists(alt):
@@ -260,39 +274,99 @@ def verify_macho_main(args) -> int:
             errors += 1
         fn_set = set(fns)
 
-    print("\n=== [2] ARM64 Hook Prologue Signature & Capstone Safety Check ===")
-    hook_name, rva, expected_sig = V452_MACOS_DISTMATRIX_HOOK
-    if (rva & 3) != 0:
-        print(f"  [FAIL] {hook_name} RVA 0x{rva:08x} is not 4-byte aligned")
-        errors += 1
-    if fn_set and rva not in fn_set:
-        print(f"  [FAIL] {hook_name} RVA 0x{rva:08x} not present in LC_FUNCTION_STARTS")
-        errors += 1
+    print("\n=== [2] ARM64 Hook Prologue Signature, Overlap & Capstone Safety Check ===")
+    macos_files = sorted(glob.glob(os.path.join(ROOT, "src", "opt_*_macos.cpp")))
+    raw_hooks = []
+    for fpath in macos_files:
+        for entry in extract_opt_module_hooks(fpath):
+            raw_hooks.append((os.path.basename(fpath), *entry))
 
-    va = text_seg.virtual_address + rva
-    actual = bytes(arm64.get_content_from_virtual_address(va, 16))
-    if actual != expected_sig:
-        print(f"  [FAIL] {hook_name} 16B signature mismatch @ 0x{rva:08x}: got {actual.hex()}")
+    # Deduplicate exact RVA entries extracted from both verify table and mts_install_detour calls,
+    # failing immediately if two patterns disagree on expected bytes for the same RVA.
+    by_rva = {}
+    for mod_name, hook_name, rva, sig, kind in raw_hooks:
+        if sig is None or len(sig) < 16 or (len(sig) % 4) != 0:
+            print(f"  [FAIL] {mod_name}:{hook_name} @ 0x{rva:08x} missing or non-16B-multiple signature")
+            errors += 1
+            continue
+        prev = by_rva.get(rva)
+        if prev is not None:
+            if prev[3] != sig:
+                print(f"  [FAIL] Signature mismatch within {mod_name}/{prev[0]} @ 0x{rva:08x}")
+                errors += 1
+            continue
+        by_rva[rva] = (mod_name, hook_name, rva, sig, kind)
+
+    hooks = sorted(by_rva.values(), key=lambda x: x[2])
+    if not hooks:
+        print("  [FAIL] No ARM64 hook sites extracted from src/opt_*_macos.cpp")
         errors += 1
     else:
-        print(f"  [PASS] {hook_name} @ 0x{rva:08x}: 16/16 prologue bytes match")
+        print(f"  Discovered {len(hooks)} unique ARM64 hook sites across {len(macos_files)} module(s)")
+
+    # Cross-module RVA range overlap check (stolen_len / patch_len)
+    for i in range(len(hooks)):
+        m1, n1, r1, s1, _ = hooks[i]
+        e1 = r1 + len(s1)
+        for j in range(i + 1, len(hooks)):
+            m2, n2, r2, s2, _ = hooks[j]
+            e2 = r2 + len(s2)
+            if r1 < e2 and r2 < e1:
+                print(f"  [FAIL] ARM64 RVA overlap: {m1}:{n1} [0x{r1:08x}..0x{e1:08x}) vs {m2}:{n2} [0x{r2:08x}..0x{e2:08x})")
+                errors += 1
 
     cs = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
     cs.detail = True
-    insns = list(cs.disasm(actual, va))
-    if len(insns) != 4:
-        print(f"  [FAIL] Expected 4 ARM64 instructions in 16B prologue, decoded {len(insns)}")
-        errors += 1
-    else:
-        supported_pc_rel = {"b", "bl", "b.eq", "b.ne", "cbz", "cbnz", "tbz", "tbnz", "adr", "adrp", "ldr", "prfm"}
+    supported_pc_rel = {"b", "bl", "cbz", "cbnz", "tbz", "tbnz", "adr", "adrp", "ldr", "ldrsw", "prfm"}
+
+    matched_hooks = 0
+    for mod_name, hook_name, rva, expected_sig, _kind in hooks:
+        if (rva & 3) != 0:
+            print(f"  [FAIL] {mod_name}:{hook_name} RVA 0x{rva:08x} is not 4-byte aligned")
+            errors += 1
+            continue
+        if fn_set and rva not in fn_set:
+            print(f"  [FAIL] {mod_name}:{hook_name} RVA 0x{rva:08x} not present in LC_FUNCTION_STARTS")
+            errors += 1
+            continue
+
+        va = text_seg.virtual_address + rva
+        actual = bytes(arm64.get_content_from_virtual_address(va, len(expected_sig)))
+        if actual != expected_sig:
+            print(f"  [FAIL] {mod_name}:{hook_name} {len(expected_sig)}B signature mismatch @ 0x{rva:08x}: got {actual.hex()}")
+            errors += 1
+            continue
+
+        insns = list(cs.disasm(actual, va))
+        expected_insns = len(expected_sig) // 4
+        if len(insns) != expected_insns:
+            print(f"  [FAIL] {mod_name}:{hook_name} @ 0x{rva:08x}: expected {expected_insns} ARM64 insns, decoded {len(insns)}")
+            errors += 1
+            continue
+
+        site_ok = True
+        pc_notes = []
         for idx, ins in enumerate(insns):
-            if ins.mnemonic.startswith("ret"):
-                print(f"  [FAIL] Prologue instruction {idx} at 0x{ins.address:x} is RET ({ins.mnemonic} {ins.op_str})")
+            mnem = ins.mnemonic
+            if mnem.startswith("ret"):
+                print(f"  [FAIL] {mod_name}:{hook_name} insn {idx} at 0x{ins.address:x} is RET ({mnem} {ins.op_str})")
                 errors += 1
-            elif ins.mnemonic in supported_pc_rel:
-                print(f"  [NOTE] PC-rel/branch insn in stolen window: {ins.mnemonic} {ins.op_str}")
-        print("  [PASS] 16B prologue cleanly decodes 4 instructions: " +
-              " ; ".join(f"{ins.mnemonic} {ins.op_str}" for ins in insns))
+                site_ok = False
+            elif mnem.startswith("bc."):
+                print(f"  [FAIL] {mod_name}:{hook_name} unsupported ARMv8.8 BC.cond insn at 0x{ins.address:x} ({mnem} {ins.op_str})")
+                errors += 1
+                site_ok = False
+            elif mnem in ("ldr", "ldrsw"):
+                if "[" not in ins.op_str:
+                    pc_notes.append(f"{mnem} {ins.op_str}")
+            elif mnem.startswith("b.") or mnem in supported_pc_rel:
+                pc_notes.append(f"{mnem} {ins.op_str}")
+        if site_ok:
+            matched_hooks += 1
+            note_str = f" [reloc: {', '.join(pc_notes)}]" if pc_notes else ""
+            print(f"  [PASS] {mod_name:<24} {hook_name:<38} @ 0x{rva:08x} ({len(expected_sig)}B){note_str}")
+
+    print(f"  Summary: {matched_hooks}/{len(hooks)} ARM64 hook site(s) verified")
 
     if args.dylib:
         print(f"\n=== [3] Dylib Dependency & LC_LOAD_DYLIB Whitelist Check ({args.dylib}) ===")

@@ -1,8 +1,10 @@
 #include "config.h"
 #include "hook.h"
 #include "mt_module.h"
+#include "opt_ai.h"
 #include "opt_allocator.h"
 #include "opt_distmatrix.h"
+#include "opt_scheduler.h"
 #include "pal/pal_env.h"
 #include "pal/pal_sync.h"
 #include "pal/pal_time.h"
@@ -161,6 +163,11 @@ void mts_dylib_init() {
     ctx.perf_cores           = topo.perf_cores;
     ctx.efficiency_cores     = topo.efficiency_cores;
 
+    const mts::OptModuleResult r_sched = mts::init_opt_scheduler(ctx);
+    dylib_logf("Module %-12s enabled=%d installed=%d hooks_ok=%u hooks_failed=%u | %s",
+               r_sched.name, r_sched.enabled ? 1 : 0, r_sched.installed ? 1 : 0,
+               r_sched.hooks_ok, r_sched.hooks_failed, r_sched.summary);
+
     const mts::OptModuleResult r_alloc = mts::init_opt_allocator(ctx);
     dylib_logf("Module %-12s enabled=%d installed=%d hooks_ok=%u hooks_failed=%u | %s",
                r_alloc.name, r_alloc.enabled ? 1 : 0, r_alloc.installed ? 1 : 0,
@@ -171,12 +178,21 @@ void mts_dylib_init() {
                r_dm.name, r_dm.enabled ? 1 : 0, r_dm.installed ? 1 : 0,
                r_dm.hooks_ok, r_dm.hooks_failed, r_dm.summary);
 
+    const mts::OptModuleResult r_ai = mts::init_opt_ai(ctx);
+    dylib_logf("Module %-12s enabled=%d installed=%d hooks_ok=%u hooks_failed=%u | %s",
+               r_ai.name, r_ai.enabled ? 1 : 0, r_ai.installed ? 1 : 0,
+               r_ai.hooks_ok, r_ai.hooks_failed, r_ai.summary);
+
     g_initialized_targets = true;
 }
 
 __attribute__((destructor))
 void mts_dylib_fini() {
     if (g_initialized_targets) {
+        char sched_json[1024] = {};
+        size_t spos = 0;
+        mts::append_opt_scheduler_json(sched_json, sizeof(sched_json), &spos);
+
         char alloc_json[1024] = {};
         size_t apos = 0;
         mts::append_opt_allocator_json(alloc_json, sizeof(alloc_json), &apos);
@@ -185,11 +201,19 @@ void mts_dylib_fini() {
         size_t dpos = 0;
         mts::append_opt_distmatrix_json(dm_json, sizeof(dm_json), &dpos);
 
+        char ai_json[2048] = {};
+        size_t aipos = 0;
+        mts::append_opt_ai_json(ai_json, sizeof(ai_json), &aipos);
+
+        dylib_logf("SHUTDOWN scheduler=%s", sched_json);
         dylib_logf("SHUTDOWN allocator=%s", alloc_json);
         dylib_logf("SHUTDOWN distmatrix=%s", dm_json);
+        dylib_logf("SHUTDOWN ai=%s", ai_json);
 
+        mts::shutdown_opt_ai(true);
         mts::shutdown_opt_distmatrix(true);
         mts::shutdown_opt_allocator(true);
+        mts::shutdown_opt_scheduler(true);
     }
     std::lock_guard<mts::MtsLock> g(g_log_lock);
     if (g_log_fp) {

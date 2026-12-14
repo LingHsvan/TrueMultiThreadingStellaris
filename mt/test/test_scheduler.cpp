@@ -1,3 +1,5 @@
+#ifdef _WIN32
+
 #include "../src/hook.h"
 #include "../src/mt_module.h"
 #include "../src/opt_scheduler.h"
@@ -702,3 +704,489 @@ int main() {
     std::printf("\n=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
+
+#elif defined(__APPLE__)
+
+#include "../src/hook.h"
+#include "../src/mt_module.h"
+#include "../src/opt_scheduler.h"
+#include "test_pal.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <libkern/OSCacheControl.h>
+#include <mach-o/fat.h>
+#include <mach-o/loader.h>
+#include <pthread.h>
+#include <sched.h>
+#include <string>
+#include <sys/mman.h>
+#include <thread>
+#include <vector>
+
+namespace mts {
+bool run_scheduler_macos_policy_selftest();
+}
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define CHECK(cond, msg)                                                           \
+    do {                                                                           \
+        if (cond) {                                                                \
+            ++g_pass;                                                              \
+        } else {                                                                   \
+            ++g_fail;                                                              \
+            std::printf("  [FAIL] %s (line %d)\n", msg, __LINE__);                 \
+        }                                                                          \
+    } while (0)
+
+static inline uint32_t bswap32(uint32_t v) {
+    return ((v & 0x000000FFu) << 24) |
+           ((v & 0x0000FF00u) << 8)  |
+           ((v & 0x00FF0000u) >> 8)  |
+           ((v & 0xFF000000u) >> 24);
+}
+
+static bool extract_arm64_slice(const uint8_t* file_bytes,
+                                size_t         file_sz,
+                                size_t*        out_slice_off,
+                                size_t*        out_slice_sz) {
+    if (!file_bytes || file_sz < sizeof(uint32_t)) return false;
+    uint32_t magic = 0;
+    std::memcpy(&magic, file_bytes, sizeof(magic));
+    if (magic == FAT_MAGIC || magic == FAT_CIGAM) {
+        if (file_sz < sizeof(fat_header)) return false;
+        fat_header fh{};
+        std::memcpy(&fh, file_bytes, sizeof(fh));
+        const bool swap = (magic == FAT_CIGAM);
+        const uint32_t nfat = swap ? bswap32(fh.nfat_arch) : fh.nfat_arch;
+        if (nfat > 16u || file_sz < sizeof(fat_header) + nfat * sizeof(fat_arch)) return false;
+        for (uint32_t i = 0; i < nfat; ++i) {
+            fat_arch fa{};
+            std::memcpy(&fa, file_bytes + sizeof(fat_header) + i * sizeof(fat_arch), sizeof(fa));
+            const cpu_type_t cputype = static_cast<cpu_type_t>(swap ? bswap32(static_cast<uint32_t>(fa.cputype)) : static_cast<uint32_t>(fa.cputype));
+            const uint32_t offset = swap ? bswap32(fa.offset) : fa.offset;
+            const uint32_t size   = swap ? bswap32(fa.size)   : fa.size;
+            if (cputype == CPU_TYPE_ARM64 && static_cast<uint64_t>(offset) + size <= file_sz) {
+                *out_slice_off = offset;
+                *out_slice_sz  = size;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (magic == MH_MAGIC_64) {
+        *out_slice_off = 0u;
+        *out_slice_sz  = file_sz;
+        return true;
+    }
+    return false;
+}
+
+static bool map_macho_text_rva(const uint8_t* slice,
+                               size_t         slice_sz,
+                               uint32_t       rva,
+                               uint32_t       len,
+                               uint32_t*      out_file_off) {
+    if (!slice || slice_sz < sizeof(mach_header_64)) return false;
+    mach_header_64 mh{};
+    std::memcpy(&mh, slice, sizeof(mh));
+    if (mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64) return false;
+
+    size_t cmd_off = sizeof(mach_header_64);
+    if (cmd_off + mh.sizeofcmds > slice_sz) return false;
+    for (uint32_t i = 0; i < mh.ncmds; ++i) {
+        if (cmd_off + sizeof(load_command) > slice_sz) break;
+        load_command lc{};
+        std::memcpy(&lc, slice + cmd_off, sizeof(lc));
+        if (lc.cmd == LC_SEGMENT_64 && lc.cmdsize >= sizeof(segment_command_64)) {
+            segment_command_64 seg{};
+            std::memcpy(&seg, slice + cmd_off, sizeof(seg));
+            if (std::strncmp(seg.segname, "__TEXT", 16) == 0) {
+                if (static_cast<uint64_t>(rva) + len <= seg.filesize) {
+                    *out_file_off = static_cast<uint32_t>(seg.fileoff + rva);
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (lc.cmdsize < sizeof(load_command)) break;
+        cmd_off += lc.cmdsize;
+    }
+    return false;
+}
+
+// ============================================================================
+// Test 1: ARM64 Yield/Backoff SpinWaitTask Logic
+// ============================================================================
+static void test_zen_spin_wait_macos() {
+    std::printf("\n[TEST 1] ARM64 spin-wait backoff (zen_spin_wait_state)\n");
+
+    volatile uint8_t state = 2;
+    CHECK(mts::zen_spin_wait_state(&state) == 0, "immediate exit on state==2");
+    state = 3;
+    CHECK(mts::zen_spin_wait_state(&state) == 0, "immediate exit on state==3");
+    CHECK(mts::zen_spin_wait_state(nullptr) == 0, "safe on nullptr");
+
+    volatile uint8_t fast_state = 1;
+    std::atomic<bool> ready{false};
+    std::thread peer_fast([&]() {
+        ready.store(true, std::memory_order_release);
+        const int64_t target = test_qpc_now() + (test_qpc_freq() / 20000); // ~50 us
+        while (test_qpc_now() < target) mts::mts_cpu_relax();
+        fast_state = 2;
+    });
+    while (!ready.load(std::memory_order_acquire)) mts::mts_cpu_relax();
+    const uint64_t fast_yields = mts::zen_spin_wait_state(&fast_state, 45u, 1024u);
+    peer_fast.join();
+    std::printf("  Fast completion (~50 us): yields=%llu\n", static_cast<unsigned long long>(fast_yields));
+    CHECK(fast_yields == 0, "50 us wait completes in user-mode relax loop (0 yields)");
+
+    volatile uint8_t slow_state = 1;
+    ready.store(false);
+    std::thread peer_slow([&]() {
+        ready.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        slow_state = 2;
+    });
+    while (!ready.load(std::memory_order_acquire)) mts::mts_cpu_relax();
+    const uint64_t slow_yields = mts::zen_spin_wait_state(&slow_state, 45u, 1024u);
+    peer_slow.join();
+    std::printf("  Slow completion (~5 ms): yields=%llu\n", static_cast<unsigned long long>(slow_yields));
+    CHECK(slow_yields > 0 && slow_state == 2, "5 ms wait uses throttled yield fallback and exits cleanly");
+}
+
+// ============================================================================
+// Test 2: MidTickRenderGate Hz Limiter
+// ============================================================================
+static void test_midtick_render_gate_macos() {
+    std::printf("\n[TEST 2] MidTickRenderGate Hz limiter\n");
+
+    const int64_t freq = test_qpc_freq();
+    mts::MidTickRenderGate gate;
+
+    gate.configure(-1, freq);
+    CHECK(gate.should_allow_peek(test_qpc_now()) && gate.try_acquire(test_qpc_now()), "hz=-1 allows unconditionally");
+
+    gate.configure(0, freq);
+    for (int i = 0; i < 1000; ++i) {
+        CHECK(!gate.should_allow_peek(test_qpc_now()), "hz=0 peek false");
+        gate.try_acquire(test_qpc_now());
+    }
+    CHECK(gate.allowed_count == 0 && gate.throttled_count == 1000, "hz=0 blocks 100%");
+
+    gate.configure(20, freq);
+    const int64_t start = test_qpc_now();
+    const int64_t end   = start + (freq * 310) / 1000;
+    int64_t prev_allowed = 0;
+    bool spacing_ok = true;
+
+    while (test_qpc_now() < end) {
+        const int64_t now = test_qpc_now();
+        if (gate.try_acquire(now)) {
+            if (prev_allowed != 0 && (now - prev_allowed) < gate.min_interval_qpc) {
+                spacing_ok = false;
+            }
+            prev_allowed = now;
+        }
+        sched_yield();
+    }
+    std::printf("  20 Hz over 310 ms: allowed=%llu throttled=%llu spacing_ok=%d\n",
+                static_cast<unsigned long long>(gate.allowed_count),
+                static_cast<unsigned long long>(gate.throttled_count),
+                spacing_ok ? 1 : 0);
+    CHECK(spacing_ok, "20 Hz enforces exact minimum QPC interval between renders");
+    CHECK(gate.allowed_count >= 5 && gate.allowed_count <= 8, "20 Hz allows ~6-7 renders in 310 ms");
+    CHECK(gate.throttled_count > 100, "20 Hz throttles excess mid-tick calls");
+}
+
+// ============================================================================
+// Test 3: Smart Wakeup Engine (macOS libc++ 0x78 CPdxSignal layout)
+// ============================================================================
+struct MockWakeEnvMacos {
+    static std::atomic<uint64_t> locks;
+    static std::atomic<uint64_t> unlocks;
+    static std::atomic<uint64_t> signals;
+
+    static void reset() {
+        locks.store(0);
+        unlocks.store(0);
+        signals.store(0);
+    }
+    static int mtx_lock(void*)   { locks.fetch_add(1); return 0; }
+    static int mtx_unlock(void*) { unlocks.fetch_add(1); return 0; }
+    static int cnd_signal(void*) { signals.fetch_add(1); return 0; }
+};
+std::atomic<uint64_t> MockWakeEnvMacos::locks{0};
+std::atomic<uint64_t> MockWakeEnvMacos::unlocks{0};
+std::atomic<uint64_t> MockWakeEnvMacos::signals{0};
+
+static void test_smart_wakeup_engine_macos() {
+    std::printf("\n[TEST 3] Smart CPdxTaskSubQueue wakeup engine (macOS libc++ 0x78 stride)\n");
+
+    constexpr size_t kSlotStride = 0x78u;
+    constexpr size_t kSlotState  = 0x70u;
+
+    alignas(128) uint8_t subqueue[0x300] = {};
+    alignas(128) uint8_t wait_slots[16 * kSlotStride] = {};
+    alignas(128) uint8_t shared_container[0x200] = {};
+    alignas(128) uint8_t workers[16][0x80] = {};
+
+    const int32_t kN = 7;
+    *reinterpret_cast<uint8_t**>(subqueue + 0x00)  = wait_slots;
+    *reinterpret_cast<int32_t*>(subqueue + 0x18)   = kN;
+    *reinterpret_cast<uint8_t**>(subqueue + 0x2d8) = shared_container;
+    for (int i = 0; i < kN; ++i) {
+        *reinterpret_cast<uint8_t**>(subqueue + 0xc8 + i * 8) = workers[i];
+    }
+
+    mts::WakeSyncCallbacks cb{&MockWakeEnvMacos::mtx_lock, &MockWakeEnvMacos::mtx_unlock, &MockWakeEnvMacos::cnd_signal};
+
+    // 3A. Main-thread half-wakeup fix + redundant SubmitBatchTask loop elimination
+    for (int i = 0; i < kN; ++i) wait_slots[i * kSlotStride + kSlotState] = 1;
+    *reinterpret_cast<uint32_t*>(shared_container + 0x80) = 7;
+    *reinterpret_cast<uint32_t*>(shared_container + 0xc0) = 0;
+    MockWakeEnvMacos::reset();
+    mts::WakeSmartStats st{};
+    for (int c = 0; c < 4; ++c) {
+        mts::wake_subqueue_smart_impl(subqueue, 0, false, -1, cb, &st);
+    }
+    CHECK(st.sleeping_woken == 7, "Main 7-task wakes ALL 7 sleeping workers (fixes N/2 half-wakeup)");
+    CHECK(MockWakeEnvMacos::locks.load() == 7 && MockWakeEnvMacos::unlocks.load() == 7,
+          "Calls 2..4 acquire 0 mutexes");
+    CHECK(st.skipped_redundant == 3, "3 redundant calls short-circuited");
+
+    // 3B. Nested worker submit: Worker 0 submits 5 tasks while Workers 1..6 sleep
+    for (int i = 0; i < kN; ++i) wait_slots[i * kSlotStride + kSlotState] = (i == 0) ? 0 : 1;
+    *reinterpret_cast<uint32_t*>(shared_container + 0x80) = 12;
+    *reinterpret_cast<uint32_t*>(shared_container + 0xc0) = 7;
+    MockWakeEnvMacos::reset();
+    st = mts::WakeSmartStats{};
+    mts::wake_subqueue_smart_impl(subqueue, 0, true, 0, cb, &st);
+    CHECK(st.nested_woken == 5 && MockWakeEnvMacos::signals.load() == 5,
+          "Nested submit wakes exact 5 sleeping peers");
+    CHECK(wait_slots[0 * kSlotStride + kSlotState] == 0, "Nested submit never wakes self (W0)");
+
+    // 3C. Busy vs transitioning preference
+    for (int i = 0; i < kN; ++i) {
+        wait_slots[i * kSlotStride + kSlotState] = 0;
+        workers[i][0x14] = (i == 1) ? 0 : 1;
+    }
+    *reinterpret_cast<uint32_t*>(shared_container + 0x80) = 13;
+    *reinterpret_cast<uint32_t*>(shared_container + 0xc0) = 12;
+    MockWakeEnvMacos::reset();
+    st = mts::WakeSmartStats{};
+    mts::wake_subqueue_smart_impl(subqueue, 0, false, -1, cb, &st);
+    CHECK(wait_slots[1 * kSlotStride + kSlotState] == 2 && wait_slots[0 * kSlotStride + kSlotState] == 0,
+          "Pass 3 prefers idle/transitioning W1 over busy W0");
+
+    // 3D. Broadcast mode==1 skips already-waking slots
+    wait_slots[0 * kSlotStride + kSlotState] = 2;
+    wait_slots[1 * kSlotStride + kSlotState] = 2;
+    wait_slots[2 * kSlotStride + kSlotState] = 2;
+    wait_slots[3 * kSlotStride + kSlotState] = 1;
+    wait_slots[4 * kSlotStride + kSlotState] = 1;
+    wait_slots[5 * kSlotStride + kSlotState] = 0;
+    wait_slots[6 * kSlotStride + kSlotState] = 0;
+    MockWakeEnvMacos::reset();
+    st = mts::WakeSmartStats{};
+    mts::wake_subqueue_smart_impl(subqueue, 1, false, -1, cb, &st);
+    CHECK(MockWakeEnvMacos::locks.load() == 4 && MockWakeEnvMacos::signals.load() == 2 && st.skipped_redundant == 3,
+          "mode==1 skips 3 already-waking slots, locks 4, signals 2 sleeping");
+}
+
+// ============================================================================
+// Test 4: QoS Cluster Topology Policy & Disabled x64 TTAS Contract
+// ============================================================================
+static void test_macos_qos_and_bn_policy() {
+    std::printf("\n[TEST 4] macOS ARM64 QoS worker-cap policy & x64-only TTAS bypass\n");
+    CHECK(mts::run_scheduler_macos_policy_selftest(),
+          "Merged perf_cores + QoS hooks + BelowNormal cap + thread count clamp behave as specified");
+    const uint8_t* exp = nullptr;
+    const uint8_t* pat = nullptr;
+    size_t len = 0;
+    CHECK(!mts::get_ttas_markdirty_patch(&exp, &pat, &len),
+          "TTAS x64 SpinWait patch intentionally disabled (returns false) on ARM64");
+}
+
+// ============================================================================
+// Test 5: Static Mach-O ARM64 Verification of ALL 14 Scheduler RVAs
+// ============================================================================
+static void test_stellaris_macho_signatures() {
+    std::printf("\n[TEST 5] Static Mach-O ARM64 verification of ALL 14 scheduler RVAs\n");
+
+    const mts::SchedHookVerifyEntry* table = nullptr;
+    const size_t count = mts::get_scheduler_verify_table(&table);
+    CHECK(count == 14, "Verify table contains all 14 Cygnus ARM64 scheduler RVAs");
+
+    bool aligned_ok = true;
+    bool no_overlap = true;
+    for (size_t i = 0; i < count; ++i) {
+        if ((table[i].rva & 3u) != 0u || table[i].is_code_patch || table[i].len != 16u) {
+            aligned_ok = false;
+        }
+        for (size_t j = i + 1; j < count; ++j) {
+            const uint32_t a0 = table[i].rva;
+            const uint32_t a1 = a0 + static_cast<uint32_t>(table[i].len);
+            const uint32_t b0 = table[j].rva;
+            const uint32_t b1 = b0 + static_cast<uint32_t>(table[j].len);
+            if (a0 < b1 && b0 < a1) {
+                std::printf("  [FAIL] RVA overlap: %s [0x%08x..0x%08x) vs %s [0x%08x..0x%08x)\n",
+                            table[i].name, a0, a1, table[j].name, b0, b1);
+                no_overlap = false;
+            }
+        }
+    }
+    CHECK(aligned_ok, "All 14 scheduler RVAs 4B-aligned with 16B ARM64 prologues");
+    CHECK(no_overlap, "ZERO RVA overlap across all 14 scheduler targets");
+
+    std::string bin_path;
+    if (const char* env_bin = std::getenv("MTS_TEST_STELLARIS_BIN"); env_bin && env_bin[0]) {
+        bin_path = env_bin;
+    } else if (const char* home = std::getenv("HOME"); home && home[0]) {
+        bin_path = std::string(home) +
+                   "/Library/Application Support/Steam/steamapps/common/Stellaris/"
+                   "stellaris.app/Contents/MacOS/stellaris.orig";
+    }
+
+    FILE* fp = (!bin_path.empty()) ? std::fopen(bin_path.c_str(), "rb") : nullptr;
+    if (!fp && bin_path.size() > 5u && bin_path.compare(bin_path.size() - 5u, 5u, ".orig") == 0) {
+        bin_path.resize(bin_path.size() - 5u);
+        fp = std::fopen(bin_path.c_str(), "rb");
+    }
+    if (!fp) {
+        std::printf("  [NOTE] stellaris binary not found (%s); skipping offline Mach-O byte comparison\n",
+                    bin_path.empty() ? "unset" : bin_path.c_str());
+        return;
+    }
+
+    std::fseek(fp, 0, SEEK_END);
+    const long fsz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    std::vector<uint8_t> raw(static_cast<size_t>(fsz > 0 ? fsz : 0));
+    if (raw.empty() || std::fread(raw.data(), 1, raw.size(), fp) != raw.size()) {
+        std::fclose(fp);
+        CHECK(false, "Read Mach-O binary");
+        return;
+    }
+    std::fclose(fp);
+
+    size_t slice_off = 0;
+    size_t slice_sz  = 0;
+    CHECK(extract_arm64_slice(raw.data(), raw.size(), &slice_off, &slice_sz),
+          "Locate ARM64 Mach-O slice");
+    if (slice_sz == 0u) return;
+
+    const uint8_t* arm64_slice = raw.data() + slice_off;
+    size_t matched = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t foff = 0;
+        const bool mapped = map_macho_text_rva(arm64_slice, slice_sz, table[i].rva,
+                                               static_cast<uint32_t>(table[i].len), &foff);
+        const bool ok = mapped && (static_cast<size_t>(foff) + table[i].len <= slice_sz) &&
+                        (std::memcmp(arm64_slice + foff, table[i].expected_bytes, table[i].len) == 0);
+        if (ok) ++matched;
+        else std::printf("  [FAIL] Mach-O byte mismatch for %s @ 0x%08x\n", table[i].name, table[i].rva);
+        CHECK(ok, table[i].name);
+    }
+    std::printf("  Verified %zu / %zu ARM64 RVAs byte-for-byte against Mach-O __TEXT\n", matched, count);
+}
+
+// ============================================================================
+// Test 6: Disabled JSON Contract
+// ============================================================================
+static void test_disabled_json_macos() {
+    std::printf("\n[TEST 6] Module disabled JSON contract\n");
+    mts::MtContext ctx{};
+    mts::OptModuleResult r = mts::init_opt_scheduler(ctx);
+    CHECK(!r.enabled && !r.installed && r.hooks_ok == 0 && r.hooks_failed == 0,
+          "Disabled init returns clean OptModuleResult");
+
+    char buf[256] = {};
+    size_t pos = 0;
+    mts::append_opt_scheduler_json(buf, sizeof(buf), &pos);
+    std::printf("  Disabled JSON: %s\n", buf);
+    CHECK(std::strcmp(buf, "{\"enabled\": false}") == 0, "Disabled JSON matches exact contract");
+}
+
+// ============================================================================
+// Test 7: Live ARM64 Detour Install / Invoke / Uninstall Smoke Test
+// ============================================================================
+static std::atomic<int> g_arm64_detour_hits{0};
+using Arm64JitFn = uint64_t (*)(uint64_t);
+static Arm64JitFn g_arm64_orig = nullptr;
+
+static uint64_t hk_arm64_test(uint64_t x) {
+    g_arm64_detour_hits.fetch_add(1, std::memory_order_relaxed);
+    return g_arm64_orig(x) + 1000ULL;
+}
+
+static void test_arm64_live_detour_smoke() {
+    std::printf("\n[TEST 7] Live ARM64 detour install + trampoline call + clean uninstall\n");
+
+    auto* page = static_cast<uint8_t*>(::mmap(
+        nullptr, 16384u, PROT_READ | PROT_WRITE | PROT_EXEC,
+        MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0));
+    CHECK(page != MAP_FAILED && page != nullptr, "mmap MAP_JIT page");
+    if (page == MAP_FAILED || !page) return;
+
+    const uint32_t code[6] = {
+        0x91000400u, // add x0, x0, #1
+        0x91000800u, // add x0, x0, #2
+        0x91000C00u, // add x0, x0, #3
+        0x91001000u, // add x0, x0, #4
+        0x91001400u, // add x0, x0, #5
+        0xD65F03C0u  // ret
+    };
+    pthread_jit_write_protect_np(0);
+    std::memcpy(page, code, sizeof(code));
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(page, sizeof(code));
+
+    auto fn = reinterpret_cast<Arm64JitFn>(page);
+    CHECK(fn(5ULL) == 20ULL, "Baseline JIT fn(5) == 20");
+
+    mts::hook_engine_init(reinterpret_cast<uintptr_t>(page));
+    void* tramp = nullptr;
+    g_arm64_detour_hits.store(0);
+    const bool ok = mts::mts_install_detour(
+        "Test_ARM64_Sched_Smoke",
+        reinterpret_cast<uintptr_t>(page),
+        reinterpret_cast<void*>(&hk_arm64_test),
+        &tramp,
+        reinterpret_cast<const uint8_t*>(code),
+        16u);
+    CHECK(ok && tramp != nullptr, "mts_install_detour succeeded on 16B ARM64 prologue");
+    g_arm64_orig = reinterpret_cast<Arm64JitFn>(tramp);
+    CHECK(fn(5ULL) == 1020ULL && g_arm64_detour_hits.load() == 1,
+          "Detoured fn(5) returned 1020 with 1 hit");
+
+    mts::mts_uninstall_all_detours();
+    CHECK(fn(5ULL) == 20ULL, "mts_uninstall_all_detours restored baseline fn(5) == 20");
+    ::munmap(page, 16384u);
+}
+
+} // namespace
+
+int main() {
+    std::printf("=== MultiThreadStellaris opt_scheduler macOS ARM64 Verification Suite ===\n");
+    test_zen_spin_wait_macos();
+    test_midtick_render_gate_macos();
+    test_smart_wakeup_engine_macos();
+    test_macos_qos_and_bn_policy();
+    test_stellaris_macho_signatures();
+    test_disabled_json_macos();
+    test_arm64_live_detour_smoke();
+
+    std::printf("\n=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}
+
+#endif // _WIN32 / __APPLE__
